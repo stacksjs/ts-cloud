@@ -167,55 +167,18 @@ export class PorkbunProvider implements DnsProvider {
   private static readonly ADDRESS_TYPES = new Set(['A', 'AAAA'])
 
   /**
-   * Remove any `ALIAS`/`CNAME` occupying `record.name` before writing an
-   * address record there.
-   *
-   * Porkbun accepts `POST /dns/create` for an apex `A` while its parking
-   * `ALIAS` still owns that name, answers `SUCCESS`, and then silently
-   * discards the record — nothing is created and nothing is reported. A deploy
-   * therefore logged a successful DNS reconciliation while the domain stayed
-   * parked, which is indistinguishable from slow propagation until someone
-   * digs the zone by hand.
-   *
-   * Only conflicting ALIAS/CNAME entries on the SAME name are touched; MX, TXT,
-   * NS and records on other names are left alone.
+   * Verify an address write. Alias replacement requires readback of the
+   * same record ID. Ordinary creates still tolerate a failed lookup.
    */
-  private async clearConflictingAliases(domain: string, record: DnsRecord): Promise<string[]> {
-    if (!PorkbunProvider.ADDRESS_TYPES.has(record.type))
-      return []
-
+  private async addressRecordExists(domain: string, record: DnsRecord, replacedId?: string): Promise<boolean> {
     const rootDomain = this.getRootDomain(domain)
     const subdomain = this.getSubdomain(record.name, rootDomain)
     const listed = await this.listRecords(domain)
     if (!listed.success)
-      return [`could not list records to clear ALIAS/CNAME conflicts: ${listed.message ?? 'unknown provider error'}`]
-
-    const warnings: string[] = []
-    for (const existing of listed.records) {
-      if (existing.type !== 'ALIAS' && existing.type !== 'CNAME')
-        continue
-      if (this.getSubdomain(existing.name, rootDomain) !== subdomain)
-        continue
-      const removed = await this.deleteRecord(domain, existing)
-      if (!removed.success)
-        warnings.push(`could not remove conflicting ${existing.type} on ${existing.name}: ${removed.message ?? 'unknown provider error'}`)
-    }
-    return warnings
-  }
-
-  /**
-   * Confirm an address record actually exists after a create that reported
-   * success — see {@link clearConflictingAliases} for why a `SUCCESS` from
-   * Porkbun is not sufficient evidence that anything was written.
-   */
-  private async addressRecordExists(domain: string, record: DnsRecord): Promise<boolean> {
-    const rootDomain = this.getRootDomain(domain)
-    const subdomain = this.getSubdomain(record.name, rootDomain)
-    const listed = await this.listRecords(domain)
-    if (!listed.success)
-      return true // cannot disprove it; do not fail the deploy on a list error
+      return replacedId === undefined
     return listed.records.some(r =>
-      r.type === record.type
+      (replacedId === undefined || r.id === replacedId)
+      && r.type === record.type
       && this.getSubdomain(r.name, rootDomain) === subdomain
       && r.content === record.content,
     )
@@ -248,18 +211,32 @@ export class PorkbunProvider implements DnsProvider {
         body.content = `${record.weight} ${record.port} ${record.content}`
       }
 
-      const conflicts = await this.clearConflictingAliases(domain, record)
+      if (PorkbunProvider.ADDRESS_TYPES.has(record.type)) {
+        const listed = await this.listRecords(domain)
+        const aliases = listed.records.filter(existing =>
+          (existing.type === 'ALIAS' || existing.type === 'CNAME')
+          && this.getSubdomain(existing.name, rootDomain) === subdomain,
+        )
+        if (aliases.length > 0) {
+          const alias = aliases[0]!
+          if (aliases.length !== 1 || !alias.id) {
+            return { success: false, message: `Cannot identify a single conflicting ALIAS/CNAME on ${record.name}` }
+          }
+
+          // A rejected edit preserves the current record. Retries target
+          // the same ID when Porkbun has already accepted the change.
+          await this.request(`/dns/edit/${rootDomain}/${alias.id}`, body)
+          if (!(await this.addressRecordExists(domain, record, alias.id))) {
+            return { success: false, message: `Porkbun reported success but no ${record.type} record for ${record.name} was verified after alias replacement` }
+          }
+          return { success: true, id: alias.id, message: 'Conflicting alias replaced with address record' }
+        }
+      }
 
       const response = await this.request<PorkbunCreateRecordResponse>(`/dns/create/${rootDomain}`, body)
 
-      // Trust, then verify: Porkbun reports SUCCESS for writes it discards.
       if (PorkbunProvider.ADDRESS_TYPES.has(record.type) && !(await this.addressRecordExists(domain, record))) {
-        return {
-          success: false,
-          message: `Porkbun reported success but no ${record.type} record for ${record.name} exists${
-            conflicts.length > 0 ? ` (${conflicts.join('; ')})` : ''
-          }. A conflicting ALIAS/CNAME on the same name silently voids the write.`,
-        }
+        return { success: false, message: `Porkbun reported success but no ${record.type} record for ${record.name} exists` }
       }
 
       return {

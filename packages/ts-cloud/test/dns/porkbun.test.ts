@@ -98,7 +98,7 @@ describe('PorkbunProvider retries', () => {
   })
 })
 
-describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
+describe('PorkbunProvider address records with an existing alias', () => {
   /**
    * Fake Porkbun that reproduces the real behaviour: `/dns/create` for an
    * address record is accepted and reported SUCCESS, but the record is only
@@ -113,10 +113,11 @@ describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
         const body = init?.body ? JSON.parse(String(init.body)) : {}
         if (path.includes('/dns/retrieve/'))
           return Response.json({ status: 'SUCCESS', records: zone })
-        if (path.includes('/dns/delete/')) {
+        if (path.includes('/dns/edit/')) {
           const id = path.split('/').pop()!
-          const i = zone.findIndex(r => r.id === id)
-          if (i >= 0) zone.splice(i, 1)
+          const index = zone.findIndex(r => r.id === id)
+          expect(index).toBeGreaterThanOrEqual(0)
+          zone[index] = { ...zone[index]!, type: body.type, content: body.content, ttl: Number(body.ttl) }
           return Response.json({ status: 'SUCCESS' })
         }
         if (path.includes('/dns/create/')) {
@@ -134,7 +135,7 @@ describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
     return zone
   }
 
-  it('clears the parking ALIAS so the apex A record actually persists', async () => {
+  it('changes the parking ALIAS to an apex A record using the same ID', async () => {
     const zone = fakePorkbun([
       { id: '1', name: 'example.com', type: 'ALIAS', content: 'pixie.porkbun.com' } as DnsRecordResult,
       { id: '2', name: 'example.com', type: 'MX', content: 'mail.example.com' } as DnsRecordResult,
@@ -144,15 +145,15 @@ describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
       .upsertRecord('example.com', { name: 'example.com', type: 'A', content: '178.105.248.188', ttl: 300 })
 
     expect(result.success).toBe(true)
-    expect(zone.some(r => r.type === 'A' && r.content === '178.105.248.188')).toBe(true)
+    expect(result.id).toBe('1')
+    expect(zone.some(r => r.id === '1' && r.type === 'A' && r.content === '178.105.248.188')).toBe(true)
     // The conflicting ALIAS is gone; unrelated records are untouched.
     expect(zone.some(r => r.type === 'ALIAS')).toBe(false)
     expect(zone.some(r => r.type === 'MX')).toBe(true)
   })
 
   it('reports failure instead of success when the record did not persist', async () => {
-    // A zone whose ALIAS cannot be deleted — the write is voided and the
-    // deploy must hear about it rather than logging a green DNS step.
+    // The provider can acknowledge a write while leaving the old record.
     globalThis.fetch = Object.assign(
       async (url: string | URL | Request) => {
         const path = String(url)
@@ -162,8 +163,6 @@ describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
             records: [{ id: '1', name: 'example.com', type: 'ALIAS', content: 'pixie.porkbun.com' }],
           })
         }
-        if (path.includes('/dns/delete/'))
-          return Response.json({ status: 'ERROR', message: 'cannot delete' })
         return Response.json({ status: 'SUCCESS', id: 9 })
       },
       { preconnect: originalFetch.preconnect },
@@ -174,6 +173,76 @@ describe('PorkbunProvider apex A records vs the parking ALIAS', () => {
 
     expect(result.success).toBe(false)
     expect(result.message).toMatch(/ALIAS|no A record/i)
+  })
+
+  it('preserves the ALIAS if Porkbun rejects the replacement address', async () => {
+    const alias = { id: '1', name: 'example.com', type: 'ALIAS', content: 'pixie.porkbun.com', ttl: '600' }
+    const zone = [alias]
+    const writes: string[] = []
+    globalThis.fetch = Object.assign(
+      async (url: string | URL | Request) => {
+        const path = new URL(String(url)).pathname
+        if (path.endsWith('/dns/retrieve/example.com'))
+          return Response.json({ status: 'SUCCESS', records: zone })
+        writes.push(path)
+        if (path.endsWith('/dns/delete/example.com/1')) {
+          zone.splice(0, 1)
+          return Response.json({ status: 'SUCCESS' })
+        }
+        return Response.json({ status: 'ERROR', message: 'Invalid IP address' }, { status: 400 })
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+
+    const result = await new PorkbunProvider('k', 's', 5)
+      .upsertRecord('example.com', { name: 'example.com', type: 'A', content: '192.0.2.12' })
+
+    expect(result.success).toBe(false)
+    expect(zone).toEqual([alias])
+    expect(writes).toEqual(['/api/json/v3/dns/edit/example.com/1'])
+  })
+
+  it('requires registrar readback after replacing an alias', async () => {
+    const alias = { id: '1', name: 'example.com', type: 'ALIAS', content: 'pixie.porkbun.com', ttl: '600' }
+    let edited = false
+    globalThis.fetch = Object.assign(
+      async (url: string | URL | Request) => {
+        const path = new URL(String(url)).pathname
+        if (path.endsWith('/dns/retrieve/example.com')) {
+          return edited
+            ? Response.json({ status: 'ERROR', message: 'Lookup refused' }, { status: 400 })
+            : Response.json({ status: 'SUCCESS', records: [alias] })
+        }
+        expect(path).toBe('/api/json/v3/dns/edit/example.com/1')
+        edited = true
+        return Response.json({ status: 'SUCCESS' })
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+
+    const result = await new PorkbunProvider('k', 's', 5)
+      .upsertRecord('example.com', { name: 'example.com', type: 'A', content: '192.0.2.12' })
+
+    expect(result.success).toBe(false)
+    expect(result.message).toContain('after alias replacement')
+  })
+
+  it('changes a CNAME to AAAA without changing its ID or a wildcard', async () => {
+    const wildcard = { id: '2', name: '*.example.com', type: 'CNAME', content: 'pixie.porkbun.com' } as const
+    const zone = fakePorkbun([
+      { id: '1', name: 'www.example.com', type: 'CNAME', content: 'example.com' },
+      wildcard,
+    ])
+
+    const result = await new PorkbunProvider('k', 's', 5)
+      .createRecord('example.com', { name: 'www.example.com', type: 'AAAA', content: '2001:db8::12' })
+
+    expect(result.success).toBe(true)
+    expect(result.id).toBe('1')
+    expect(zone).toEqual([
+      { id: '1', name: 'www.example.com', type: 'AAAA', content: '2001:db8::12', ttl: 600 },
+      wildcard,
+    ])
   })
 
   it('leaves a CNAME alone when writing an unrelated TXT record', async () => {
