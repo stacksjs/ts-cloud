@@ -1,3 +1,27 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.157...v0.16.158)
+
+## ✨ Features
+
+- **bedrock**: forward Converse structured output configuration ([121f951](https://github.com/stacksjs/ts-cloud/commit/121f951)) _(by Chris <chris@stacksjs.com>)_
+- **deploy**: expose managed TLS hold capability ([d804247](https://github.com/stacksjs/ts-cloud/commit/d804247)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **deploy**: preserve tenant dashboard services during reconciliation ([0c9b0ea](https://github.com/stacksjs/ts-cloud/commit/0c9b0ea)) _(by Chris <chris@stacksjs.com>)_ ([#249](https://github.com/stacksjs/ts-cloud/issues/249))
+- **dns**: replace conflicting Porkbun aliases in place ([e4e9701](https://github.com/stacksjs/ts-cloud/commit/e4e9701)) _(by Chris <chris@stacksjs.com>)_
+- **deploy**: scope generated dashboards to their target host (#242) ([0066b67](https://github.com/stacksjs/ts-cloud/commit/0066b67)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#241](https://github.com/stacksjs/ts-cloud/issues/241), [#242](https://github.com/stacksjs/ts-cloud/issues/242), [#242](https://github.com/stacksjs/ts-cloud/issues/242))
+- **deploy**: enforce tenant TLS holds across gateway fragments ([949e33e](https://github.com/stacksjs/ts-cloud/commit/949e33e)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **deploy**: honor public TLS holds on managed gateways ([5f26f50](https://github.com/stacksjs/ts-cloud/commit/5f26f50)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.158 ([4df4d1d](https://github.com/stacksjs/ts-cloud/commit/4df4d1d)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.156...v0.16.157)
 
 ## 🐛 Bug Fixes
