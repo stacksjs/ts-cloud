@@ -518,39 +518,32 @@ export function buildManagementDashboardServiceReconciliationScript(
   const routeReconciliation = serverOwner
     ? [
         `export TS_CLOUD_DASHBOARD_KEEP_DOMAINS=${shellSingleQuote(JSON.stringify(desiredDomains))}`,
-        'rm -f /run/ts-cloud-dashboard-routes-changed',
-        `/usr/local/bin/bun --bun -e ${shellSingleQuote(`
-          const { chmodSync, existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs')
-          const { basename, join } = require('node:path')
+        `TS_CLOUD_DASHBOARD_ROUTES_CHANGED=$(/usr/local/bin/bun --bun -e ${shellSingleQuote(`
+          const { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs')
+          const { join } = require('node:path')
           const root = '/etc/rpx/sites.d'
-          const keep = new Set(JSON.parse(process.env.TS_CLOUD_DASHBOARD_KEEP_DOMAINS || '[]'))
-          let changed = false
-          for (const name of existsSync(root) ? readdirSync(root) : []) {
-            if (!name.endsWith('.json')) continue
-            const file = join(root, name)
-            let config
-            try { config = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
-            if (!Array.isArray(config.proxies)) continue
-            const project = basename(name, '.json')
-            const proxies = config.proxies.filter((route) => {
-              const domain = typeof route?.to === 'string' ? route.to.toLowerCase() : ''
-              if (!/^(?:dashboard|cloud)\\./.test(domain) || keep.has(domain)) return true
-              const siteName = domain.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-              return !existsSync('/var/www/' + project + '-' + siteName)
-            })
-            if (proxies.length === config.proxies.length) continue
-            const temporary = file + '.tmp-' + process.pid
-            const mode = statSync(file).mode & 0o777
-            writeFileSync(temporary, JSON.stringify({ ...config, proxies }, null, 2) + '\\n', { mode })
-            chmodSync(temporary, mode)
-            renameSync(temporary, file)
-            changed = true
-          }
-          if (changed) writeFileSync('/run/ts-cloud-dashboard-routes-changed', '')
-        `)}`,
-        'if [ -e /run/ts-cloud-dashboard-routes-changed ]; then',
+          const project = ${JSON.stringify(slug)}
+          const file = join(root, project + '.json')
+          const keep = new Set(JSON.parse(process.env.TS_CLOUD_DASHBOARD_KEEP_DOMAINS || '[]').map(domain => domain.toLowerCase()))
+          let config
+          try { config = JSON.parse(readFileSync(file, 'utf8')) } catch { process.exit(0) }
+          if (!Array.isArray(config.proxies)) process.exit(0)
+          const proxies = config.proxies.filter((route) => {
+            const domain = typeof route?.to === 'string' ? route.to.toLowerCase() : ''
+            if (!/^(?:dashboard|cloud)\\./.test(domain) || keep.has(domain)) return true
+            const siteName = domain.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+            return !existsSync('/var/www/' + project + '-' + siteName)
+          })
+          if (proxies.length === config.proxies.length) process.exit(0)
+          const temporary = file + '.tmp-' + process.pid
+          const mode = statSync(file).mode & 0o777
+          writeFileSync(temporary, JSON.stringify({ ...config, proxies }, null, 2) + '\\n', { mode })
+          chmodSync(temporary, mode)
+          renameSync(temporary, file)
+          process.stdout.write('1')
+        `)})`,
+        'if [ "$TS_CLOUD_DASHBOARD_ROUTES_CHANGED" = 1 ]; then',
         '  systemctl restart rpx-gateway.service',
-        '  rm -f /run/ts-cloud-dashboard-routes-changed',
         'fi',
       ]
     : []
@@ -558,7 +551,6 @@ export function buildManagementDashboardServiceReconciliationScript(
   return [
     'set -euo pipefail',
     `TS_CLOUD_DASHBOARD_PREFIX=${shellSingleQuote(prefix)}`,
-    `TS_CLOUD_DASHBOARD_SERVER_OWNER=${serverOwner ? '1' : '0'}`,
     `TS_CLOUD_DASHBOARD_DESIRED=${shellSingleQuote(` ${desiredUnits.join(' ')} `)}`,
     // A dashboard owns its app, zero-downtime instances and watchdog together.
     // Stop an obsolete watchdog before removing its service, including when a
@@ -584,10 +576,7 @@ export function buildManagementDashboardServiceReconciliationScript(
     '  [ -e "$TS_CLOUD_UNIT_FILE" ] || continue',
     '  TS_CLOUD_UNIT=$(basename "$TS_CLOUD_UNIT_FILE")',
     '  case "$TS_CLOUD_UNIT" in',
-    '    *-dashboard-*.service|*-dashboard-*-liveness.timer)',
-    '      if [ "$TS_CLOUD_DASHBOARD_SERVER_OWNER" != 1 ]; then',
-    '        case "$TS_CLOUD_UNIT" in "$TS_CLOUD_DASHBOARD_PREFIX"*) ;; *) continue ;; esac',
-    '      fi',
+    '    "$TS_CLOUD_DASHBOARD_PREFIX"*.service|"$TS_CLOUD_DASHBOARD_PREFIX"*-liveness.timer)',
     '      TS_CLOUD_FAMILY="${TS_CLOUD_UNIT%.service}"',
     '      TS_CLOUD_FAMILY="${TS_CLOUD_FAMILY%.timer}"',
     '      TS_CLOUD_FAMILY="${TS_CLOUD_FAMILY%%@*}"',
@@ -606,12 +595,11 @@ export function buildManagementDashboardServiceReconciliationScript(
 async function reconcileManagementDashboardServices(
   driver: CloudDriver,
   options: DeployAllSitesOptions,
-  desiredSiteNames: string[],
   logger: ComputeDeployLogger,
 ): Promise<boolean> {
   const { config, environment } = options
   const slug = config.project.slug
-  const dashboardSites = options.rpxConfig?.sites ?? config.sites
+  const configuredSites = options.rpxConfig?.sites ?? config.sites ?? {}
   const stackName = resolveProjectStackName(config, environment)
   const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName })
   if (targets.length === 0) return true
@@ -620,10 +608,10 @@ async function reconcileManagementDashboardServices(
     targets,
     commands: buildManagementDashboardServiceReconciliationScript(
       slug,
-      desiredSiteNames,
+      Object.keys(configuredSites),
       !config.cloud?.attachTo,
-      desiredSiteNames
-        .map(siteName => dashboardSites?.[siteName]?.domain)
+      Object.values(configuredSites)
+        .map(site => site.domain)
         .filter((domain): domain is string => typeof domain === 'string'),
     ),
     comment: `ts-cloud reconcile management dashboard ${slug}`,
@@ -842,7 +830,7 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
     ensureManagementDashboard(options.rpxConfig, { cwd, environment, logger: { info: () => {}, warn: () => {} } })
   if (
     autoDashboard &&
-    !(await reconcileManagementDashboardServices(driver, options, managementDashboardSiteNames(options.rpxConfig ?? config), logger))
+    !(await reconcileManagementDashboardServices(driver, options, logger))
   )
     return false
 
