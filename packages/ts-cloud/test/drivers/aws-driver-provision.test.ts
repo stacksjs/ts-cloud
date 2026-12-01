@@ -15,7 +15,9 @@ import { AwsDriver } from '../../src/drivers/aws/driver'
 import { awsBoxRoleName, buildBoxInlinePolicy, ensureBoxInstanceProfile, removeBoxInstanceProfile, SSM_CORE_POLICY_ARN } from '../../src/drivers/aws/instance-profile'
 import { ensureStagingBucket, STAGING_RELEASE_EXPIRY_DAYS } from '../../src/drivers/aws/staging-bucket'
 import { resolveAwsInstanceType } from '@ts-cloud/core'
-import { awsRootBlockDeviceMappings } from '../../src/drivers/aws/provision'
+import type { ElasticIpApi } from '../../src/drivers/aws/elastic-ip'
+import { releaseElasticIp } from '../../src/drivers/aws/elastic-ip'
+import { awsComputeIngressRules, awsRootBlockDeviceMappings, planAwsIngressChanges } from '../../src/drivers/aws/provision'
 import { assertImageArchitecture, awsInstanceArchitecture, ubuntuImageParameter } from '../../src/drivers/aws/provision'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
 
@@ -290,5 +292,77 @@ describe('instance size and root disk', () => {
     expect(awsRootBlockDeviceMappings({ size: 40, type: 'gp3', iops: 6000, throughput: 250, encrypted: false }, image)[0]!.Ebs).toEqual({ VolumeSize: 40, VolumeType: 'gp3', Iops: 6000, Throughput: 250, Encrypted: false, DeleteOnTermination: true })
     expect(() => awsRootBlockDeviceMappings({ size: 4 }, image)).toThrow(/4 GB, but image ami-1 needs a root volume of at least 8 GB/)
     expect(() => awsRootBlockDeviceMappings({ type: 'gp2', throughput: 200 }, image)).toThrow(/Only gp3/)
+  })
+})
+
+describe('network access: ingress and Elastic IP', () => {
+  const tsConfig = (compute: NonNullable<CloudConfig['infrastructure']>['compute'], sites?: CloudConfig['sites']): CloudConfig => ({ ...config(compute), sites })
+
+  it('opens only 80 and 443 by default, and SSH when asked', () => {
+    const ports = (rules: { port: number }[]) => rules.map(rule => rule.port).sort((a, b) => a - b)
+    expect(ports(awsComputeIngressRules(tsConfig({})))).toEqual([80, 443])
+    expect(awsComputeIngressRules(tsConfig({ allowSsh: true }))).toContainEqual({ port: 22, protocol: 'tcp', cidr: '0.0.0.0/0' })
+  })
+
+  it('uses declared source ranges per port', () => {
+    const rules = awsComputeIngressRules(tsConfig({ ingress: [{ port: 22, cidrs: ['198.51.100.7/32'] }, { port: 443, cidrs: ['203.0.113.0/24', '2001:db8::/32'] }] }))
+    expect(rules).toContainEqual({ port: 22, protocol: 'tcp', cidr: '198.51.100.7/32' })
+    expect(rules.filter(rule => rule.port === 443).map(rule => rule.cidr)).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+    expect(() => awsComputeIngressRules(tsConfig({ ingress: [{ port: 22, cidrs: ['office'] }] }))).toThrow(/not a CIDR/)
+  })
+
+  it('does not publish site ports behind the rpx gateway', () => {
+    const sites: CloudConfig['sites'] = { api: { root: '.', deploy: 'server', start: 'bun run api.ts', port: 3001, domain: 'api.acme.test' } }
+    expect(awsComputeIngressRules(tsConfig({ proxy: { engine: 'rpx' } }, sites)).map(rule => rule.port)).not.toContain(3001)
+    expect(awsComputeIngressRules(tsConfig({}, sites)).map(rule => rule.port)).toContain(3001)
+  })
+
+  it('plans revokes for rules no longer declared and authorizes only what is missing', () => {
+    const existing = [
+      { IpProtocol: 'tcp', FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: '0.0.0.0/0' }] },
+      { IpProtocol: 'tcp', FromPort: 80, ToPort: 80, IpRanges: [{ CidrIp: '0.0.0.0/0' }] },
+      { IpProtocol: 'tcp', FromPort: 5432, ToPort: 5432, UserIdGroupPairs: [{ GroupId: 'sg-other' }] },
+    ]
+    const changes = planAwsIngressChanges(existing, awsComputeIngressRules(tsConfig({})))
+    expect(changes.revoke).toEqual([{ IpProtocol: 'tcp', FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: '0.0.0.0/0' }] }])
+    expect(changes.authorize).toEqual([{ IpProtocol: 'tcp', FromPort: 443, ToPort: 443, IpRanges: [{ CidrIp: '0.0.0.0/0' }] }])
+  })
+
+  it('allocates a tagged Elastic IP, associates it and reports it as the box address', async () => {
+    const aws = fakeAws(freshAccountHandlers({
+      ec2: {
+        describeAddresses: () => ({ Addresses: [] }),
+        allocateAddress: () => ({ AllocationId: 'eipalloc-1', PublicIp: '198.51.100.20' }),
+      },
+    }))
+    const outputs = await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(outputs.appPublicIp).toBe('198.51.100.20')
+    expect(aws.callsTo('ec2', 'allocateAddress')[0]!.args[0].TagSpecifications[0].Tags).toContainEqual({ Key: 'Project', Value: 'acme' })
+    expect(aws.callsTo('ec2', 'associateAddress')[0]!.args[0]).toEqual({ AllocationId: 'eipalloc-1', InstanceId: 'i-new', AllowReassociation: true })
+  })
+
+  it('reuses the tagged address and revokes removed rules when the box already exists', async () => {
+    const tags = [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'Role', Value: 'app' }, { Key: 'ManagedBy', Value: 'ts-cloud' }]
+    const aws = fakeAws(freshAccountHandlers({
+      ec2: {
+        describeInstances: () => ({ Reservations: [{ Instances: [{ InstanceId: 'i-live', VpcId: 'vpc-1', PublicIpAddress: '198.51.100.20', Tags: tags }] }] }),
+        describeSecurityGroups: () => ({ SecurityGroups: [{ GroupId: 'sg-1', IpPermissions: [{ IpProtocol: 'tcp', FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: '0.0.0.0/0' }] }] }] }),
+        describeAddresses: () => ({ Addresses: [{ AllocationId: 'eipalloc-1', PublicIp: '198.51.100.20', InstanceId: 'i-live', Tags: tags }] }),
+      },
+    }))
+    const outputs = await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(outputs.appPublicIp).toBe('198.51.100.20')
+    expect(aws.callsTo('ec2', 'allocateAddress')).toHaveLength(0)
+    expect(aws.callsTo('ec2', 'associateAddress')).toHaveLength(0)
+    expect(aws.callsTo('ec2', 'runInstances')).toHaveLength(0)
+    expect(aws.callsTo('ec2', 'revokeSecurityGroupIngress')[0]!.args[0].IpPermissions).toEqual([{ IpProtocol: 'tcp', FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: '0.0.0.0/0' }] }])
+  })
+
+  it('releases only a ts-cloud address on teardown', async () => {
+    const tags = [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'ManagedBy', Value: 'ts-cloud' }]
+    const aws = fakeAws({ ec2: { describeAddresses: () => ({ Addresses: [{ AllocationId: 'eipalloc-1', AssociationId: 'eipassoc-1', PublicIp: '198.51.100.20', Tags: tags }] }) } })
+    expect(await releaseElasticIp(aws.client<ElasticIpApi>('ec2')('us-east-1'), 'acme', 'production')).toEqual(['elastic IP 198.51.100.20'])
+    expect(aws.callsTo('ec2', 'disassociateAddress')[0]!.args[0]).toEqual({ AssociationId: 'eipassoc-1' })
+    expect(aws.callsTo('ec2', 'releaseAddress')[0]!.args[0]).toEqual({ AllocationId: 'eipalloc-1' })
   })
 })

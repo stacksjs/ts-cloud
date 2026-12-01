@@ -54,4 +54,14 @@ describe('EC2 launch options', () => {
     expect(sent[0]).toMatchObject({ 'Action': 'DescribeImages', 'ImageId.1': 'ami-1' })
     expect(Images).toEqual([{ ImageId: 'ami-1', Name: undefined, Architecture: 'arm64', RootDeviceName: '/dev/sda1', BlockDeviceMappings: [{ DeviceName: '/dev/sda1', Ebs: { SnapshotId: 'snap-1', VolumeSize: 8, VolumeType: 'gp3' } }] }])
   })
+
+  test('revokes ingress and disassociates and releases Elastic IPs', async () => {
+    const { ec2, sent } = capture({})
+    await ec2.revokeSecurityGroupIngress({ GroupId: 'sg-1', IpPermissions: [{ IpProtocol: 'tcp', FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: '0.0.0.0/0' }] }] })
+    await ec2.disassociateAddress({ AssociationId: 'eipassoc-1' })
+    await ec2.releaseAddress({ AllocationId: 'eipalloc-1' })
+    expect(sent[0]).toMatchObject({ 'Action': 'RevokeSecurityGroupIngress', 'GroupId': 'sg-1', 'IpPermissions.1.FromPort': '22', 'IpPermissions.1.IpRanges.1.CidrIp': '0.0.0.0/0' })
+    expect(sent[1]).toMatchObject({ Action: 'DisassociateAddress', AssociationId: 'eipassoc-1' })
+    expect(sent[2]).toMatchObject({ Action: 'ReleaseAddress', AllocationId: 'eipalloc-1' })
+  })
 })

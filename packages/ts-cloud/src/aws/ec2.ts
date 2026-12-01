@@ -1611,6 +1611,23 @@ export class EC2Client {
     }
   }
 
+  /** Remove inbound rules from a security group. */
+  async revokeSecurityGroupIngress(options: { GroupId: string; IpPermissions: IpPermission[] }): Promise<void> {
+    const params: Record<string, string> = { Action: 'RevokeSecurityGroupIngress', Version: '2016-11-15', GroupId: options.GroupId }
+    this.encodeIpPermissions(params, options.IpPermissions)
+    await this.send(params)
+  }
+
+  /** Detach an Elastic IP from whatever it is associated with. */
+  async disassociateAddress(options: { AssociationId: string }): Promise<void> {
+    await this.send({ Action: 'DisassociateAddress', Version: '2016-11-15', AssociationId: options.AssociationId })
+  }
+
+  /** Release an Elastic IP back to AWS. */
+  async releaseAddress(options: { AllocationId: string }): Promise<void> {
+    await this.send({ Action: 'ReleaseAddress', Version: '2016-11-15', AllocationId: options.AllocationId })
+  }
+
   /** Send one EC2 Query API call. */
   private async send(params: Record<string, string>): Promise<any> {
     return this.client.request({

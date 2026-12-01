@@ -16,7 +16,8 @@ import type { BoxIamApi } from './instance-profile'
 import type { StagingBucketApi } from './staging-bucket'
 import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
-import { assertImageArchitecture, awsErrorIs, awsRootBlockDeviceMappings, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
+import { ensureElasticIp, releaseElasticIp } from './elastic-ip'
+import { assertImageArchitecture, awsErrorIs, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -125,11 +126,23 @@ export class AwsDriver implements CloudDriver {
     const existing = await this.findComputeTargets({ slug, environment, role: 'app', region, stackName })
     if (existing.length > 0) {
       const first = existing[0]
-      await this.recordState(stackName, { region, instanceId: first.id, publicIp: first.publicIp, deployBucketName })
+      // Network access is reconciled on every provision, so a removed ingress
+      // rule is revoked and the address survives a replaced instance. Only on
+      // a box this project owns: a pinned shared box belongs to its owner.
+      const instance = (await ec2.describeInstances({ InstanceIds: [first.id] })).Reservations?.[0]?.Instances?.[0]
+      let publicIp = first.publicIp
+      let elasticIpAllocationId: string | undefined
+      if (instance?.VpcId && matchesAwsProjectTags(instance.Tags, slug, environment)) {
+        await this.ensureSecurityGroup(ec2, config, environment, instance.VpcId)
+        const address = await ensureElasticIp(ec2, slug, environment, first.id)
+        publicIp = address.publicIp
+        elasticIpAllocationId = address.allocationId
+      }
+      await this.recordState(stackName, { region, instanceId: first.id, publicIp, deployBucketName, elasticIpAllocationId })
       return {
         deployBucketName,
         appInstanceId: first.id,
-        appPublicIp: first.publicIp,
+        appPublicIp: publicIp,
         appPublicIpv6: first.publicIpv6,
         sshUser: 'ubuntu',
         deployStoragePath: '/var/ts-cloud/staging',
@@ -176,42 +189,7 @@ export class AwsDriver implements CloudDriver {
       // eslint-disable-next-line no-console
       console.warn('ts-cloud: no public subnet found; the instance may not get a public IP (deploys/SSL need one).')
 
-    // Security group scoped to the VPC (a same-named SG in another VPC must not
-    // be reused). Reconcile ingress rules every time so config changes apply.
-    const sgName = awsSecurityGroupName(slug, environment)
-    const found = await ec2.describeSecurityGroups({
-      Filters: [
-        { Name: 'group-name', Values: [sgName] },
-        { Name: 'vpc-id', Values: [vpc.VpcId] },
-      ],
-    })
-    let groupId = found.SecurityGroups?.[0]?.GroupId
-    if (!groupId) {
-      const created = await ec2.createSecurityGroup({
-        GroupName: sgName,
-        Description: `ts-cloud ${slug}/${environment} app`,
-        VpcId: vpc.VpcId,
-        // Tagged so teardown can tell a group ts-cloud created from one it
-        // merely found under the same name.
-        TagSpecifications: [{ ResourceType: 'security-group', Tags: awsResourceTags(slug, environment) }],
-      })
-      groupId = created.GroupId
-    }
-    // Authorize desired ingress; ignore "already exists" so this is idempotent.
-    const rules = awsComputeIngressRules(config, environment)
-    await ec2
-      .authorizeSecurityGroupIngress({
-        GroupId: groupId!,
-        IpPermissions: rules.map((r) => ({
-          IpProtocol: r.protocol,
-          FromPort: r.port,
-          ToPort: r.port,
-          IpRanges: [{ CidrIp: r.cidr }],
-        })),
-      })
-      .catch((e: unknown) => {
-        if (!/InvalidPermission\.Duplicate/.test(e instanceof Error ? e.message : '')) throw e
-      })
+    const groupId = await this.ensureSecurityGroup(ec2, config, environment, vpc.VpcId)
 
     const userData = encodeUserData(buildAwsUserData(config, environment))
 
@@ -225,7 +203,7 @@ export class AwsDriver implements CloudDriver {
       InstanceType: instanceType,
       MinCount: 1,
       MaxCount: 1,
-      SecurityGroupIds: groupId ? [groupId] : undefined,
+      SecurityGroupIds: [groupId],
       SubnetId: subnetId,
       UserData: userData,
       IamInstanceProfile: { Name: profile.name },
@@ -245,15 +223,57 @@ export class AwsDriver implements CloudDriver {
 
     const running = await ec2.waitForInstanceState(instanceId, 'running')
     if (!running) throw new Error(`Instance ${instanceId} did not reach 'running' before timeout`)
-    await this.recordState(stackName, { region, instanceId, publicIp: running.PublicIpAddress, deployBucketName, instanceProfile: profile.name })
+    // A stable address that outlives this instance (stop/start, replacement).
+    const address = await ensureElasticIp(ec2, slug, environment, instanceId)
+    await this.recordState(stackName, { region, instanceId, publicIp: address.publicIp, deployBucketName, instanceProfile: profile.name, elasticIpAllocationId: address.allocationId })
     return {
       deployBucketName,
       appInstanceId: instanceId,
-      appPublicIp: running.PublicIpAddress,
+      appPublicIp: address.publicIp,
       appPublicIpv6: normalizePublicIpv6(running.Ipv6Address),
       sshUser: 'ubuntu',
       deployStoragePath: '/var/ts-cloud/staging',
     }
+  }
+
+  /**
+   * Find or create the app security group in `vpcId` and reconcile its
+   * inbound rules to config: missing rules are authorized and rules no
+   * longer declared are revoked. A same-named group in another VPC is never
+   * reused.
+   */
+  private async ensureSecurityGroup(ec2: EC2Client, config: CloudConfig, environment: string, vpcId: string): Promise<string> {
+    const slug = config.project.slug
+    const sgName = awsSecurityGroupName(slug, environment)
+    const found = await ec2.describeSecurityGroups({
+      Filters: [
+        { Name: 'group-name', Values: [sgName] },
+        { Name: 'vpc-id', Values: [vpcId] },
+      ],
+    })
+    const group = found.SecurityGroups?.[0]
+    let groupId = group?.GroupId
+    if (!groupId) {
+      const created = await ec2.createSecurityGroup({
+        GroupName: sgName,
+        Description: `ts-cloud ${slug}/${environment} app`,
+        VpcId: vpcId,
+        // Tagged so teardown can tell a group ts-cloud created from one it
+        // merely found under the same name.
+        TagSpecifications: [{ ResourceType: 'security-group', Tags: awsResourceTags(slug, environment) }],
+      })
+      groupId = created.GroupId
+      if (!groupId) throw new Error(`CreateSecurityGroup returned no id for ${sgName}`)
+    }
+    const changes = planAwsIngressChanges(group?.IpPermissions ?? [], awsComputeIngressRules(config, environment))
+    if (changes.revoke.length > 0)
+      await ec2.revokeSecurityGroupIngress({ GroupId: groupId, IpPermissions: changes.revoke })
+    if (changes.authorize.length > 0) {
+      await ec2.authorizeSecurityGroupIngress({ GroupId: groupId, IpPermissions: changes.authorize }).catch((e: unknown) => {
+        if (!awsErrorIs(e, 'InvalidPermission.Duplicate')) throw e
+      })
+    }
+    return groupId
   }
 
   /** Merge what provisioning learned into the stack's driver state. */
@@ -334,6 +354,9 @@ export class AwsDriver implements CloudDriver {
         }
       }
     }
+
+    // The address is released once its instance is gone.
+    destroyed.push(...await releaseElasticIp(ec2, slug, environment))
 
     // The role and profile go once nothing runs as them. A configured profile
     // was never ts-cloud's, and one not tagged for this project is left alone.

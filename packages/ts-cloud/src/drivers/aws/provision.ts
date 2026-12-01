@@ -9,9 +9,11 @@
  * driver; this module builds the inputs.
  */
 import type { CloudConfig, ComputeConfig } from '@ts-cloud/core'
+import type { IpPermission } from '../../aws/ec2'
 import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
-import { buildRpxConfig, buildRpxProvisionScript } from '../shared/rpx-gateway'
+import { buildRpxConfig, buildRpxProvisionScript, usesRpxProxy } from '../shared/rpx-gateway'
+import { sftpFirewallPorts } from '../shared/sftp-provision'
 import { buildUbuntuBootstrapScript } from '../shared/ubuntu-bootstrap'
 
 /** The EC2 architecture an instance type runs, in the vocabulary `DescribeImages` reports. */
@@ -49,27 +51,101 @@ export function assertImageArchitecture(imageId: string, imageArchitecture: stri
 /** A security-group ingress rule. */
 export interface AwsIngressRule {
   port: number
-  protocol: 'tcp'
+  protocol: 'tcp' | 'udp'
   cidr: string
 }
 
+const WORLD = ['0.0.0.0/0']
+
 /**
- * Ingress rules for a PHP/app box: SSH (deploy fallback), HTTP, HTTPS, and any
- * extra app ports any site declares. Deploys themselves run over SSM.
+ * Inbound rules for the app box's security group.
+ *
+ * - 80 and 443 are open to the world.
+ * - SSH (22) is closed by default: deploys run over SSM, and shell access is
+ *   Session Manager. `compute.allowSsh: true` opens it to the world.
+ * - Site ports are published only when nothing fronts them. Behind the rpx
+ *   gateway every upstream is reached over loopback, and publishing those
+ *   ports would bypass TLS and every gateway policy (the Hetzner firewall
+ *   makes the same call).
+ * - Declared operator ports (`compute.firewall.allowedPorts`), the SFTP
+ *   server and exposed mail ports are open to the world.
+ * - `compute.ingress` replaces the sources of its ports, or opens a closed
+ *   port to the sources it names.
  */
 export function awsComputeIngressRules(config: CloudConfig, environment?: string): AwsIngressRule[] {
-  const rules: AwsIngressRule[] = [
-    { port: 22, protocol: 'tcp', cidr: '0.0.0.0/0' },
-    { port: 80, protocol: 'tcp', cidr: '0.0.0.0/0' },
-    { port: 443, protocol: 'tcp', cidr: '0.0.0.0/0' },
-  ]
-  const extra = new Set<number>()
-  for (const site of Object.values(config.sites || {})) {
-    if (site && typeof site.port === 'number' && ![22, 80, 443].includes(site.port)) extra.add(site.port)
+  const compute = config.infrastructure?.compute ?? {}
+  const sources = new Map<string, string[]>()
+  const open = (port: number, cidrs: string[] = WORLD, protocol: 'tcp' | 'udp' = 'tcp'): void => {
+    sources.set(`${protocol}:${port}`, cidrs)
   }
-  for (const port of mailFirewallPorts(resolveMailService(config, { environment }))) extra.add(port)
-  for (const port of extra) rules.push({ port, protocol: 'tcp', cidr: '0.0.0.0/0' })
-  return rules
+  open(80)
+  open(443)
+  if (compute.allowSsh === true) open(22)
+  if (!usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })) {
+    for (const site of Object.values(config.sites || {})) {
+      if (site && typeof site.port === 'number' && site.port !== 22) open(site.port)
+    }
+  }
+  for (const port of compute.firewall?.allowedPorts ?? []) open(port)
+  for (const port of sftpFirewallPorts(config.infrastructure?.sftp)) open(port)
+  for (const port of mailFirewallPorts(resolveMailService(config, { environment }))) open(port)
+
+  for (const rule of compute.ingress ?? []) {
+    if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535)
+      throw new Error(`compute.ingress: invalid port ${rule.port}`)
+    for (const cidr of rule.cidrs) {
+      if (!/^[\d.]+\/\d{1,2}$/.test(cidr) && !/^[\da-f:]+\/\d{1,3}$/i.test(cidr))
+        throw new Error(`compute.ingress: ${cidr} (port ${rule.port}) is not a CIDR`)
+    }
+    // An entry with no sources closes the port.
+    if (rule.cidrs.length === 0) sources.delete(`${rule.protocol ?? 'tcp'}:${rule.port}`)
+    else open(rule.port, [...new Set(rule.cidrs)], rule.protocol ?? 'tcp')
+  }
+
+  return [...sources].flatMap(([key, cidrs]) => {
+    const [protocol, port] = key.split(':') as ['tcp' | 'udp', string]
+    return cidrs.map(cidr => ({ port: Number(port), protocol, cidr }))
+  })
+}
+
+/** The rule changes that bring a security group to the desired ingress. */
+export interface AwsIngressChanges {
+  authorize: IpPermission[]
+  revoke: IpPermission[]
+}
+
+/**
+ * Diff a group's current inbound rules against the desired ones. Only CIDR
+ * rules are considered; rules that reference other security groups were not
+ * written by ts-cloud and are left alone.
+ */
+export function planAwsIngressChanges(existing: IpPermission[], desired: AwsIngressRule[]): AwsIngressChanges {
+  const key = (protocol: string, from: number | undefined, to: number | undefined, cidr: string): string => `${protocol}|${from ?? ''}|${to ?? ''}|${cidr}`
+  const wanted = new Map(desired.map(rule => [key(rule.protocol, rule.port, rule.port, rule.cidr), rule]))
+  const present = new Set<string>()
+  const revoke: IpPermission[] = []
+  for (const permission of existing) {
+    const protocol = permission.IpProtocol ?? ''
+    for (const range of permission.IpRanges ?? []) {
+      if (!range.CidrIp) continue
+      const k = key(protocol, permission.FromPort, permission.ToPort, range.CidrIp)
+      if (wanted.has(k)) present.add(k)
+      else revoke.push({ IpProtocol: protocol, FromPort: permission.FromPort, ToPort: permission.ToPort, IpRanges: [{ CidrIp: range.CidrIp }] })
+    }
+    for (const range of permission.Ipv6Ranges ?? []) {
+      if (!range.CidrIpv6) continue
+      const k = key(protocol, permission.FromPort, permission.ToPort, range.CidrIpv6)
+      if (wanted.has(k)) present.add(k)
+      else revoke.push({ IpProtocol: protocol, FromPort: permission.FromPort, ToPort: permission.ToPort, Ipv6Ranges: [{ CidrIpv6: range.CidrIpv6 }] })
+    }
+  }
+  const authorize = [...wanted].filter(([k]) => !present.has(k)).map(([, rule]) => ({
+    IpProtocol: rule.protocol,
+    FromPort: rule.port,
+    ToPort: rule.port,
+    ...(rule.cidr.includes(':') ? { Ipv6Ranges: [{ CidrIpv6: rule.cidr }] } : { IpRanges: [{ CidrIp: rule.cidr }] }),
+  }))
+  return { authorize, revoke }
 }
 
 /**

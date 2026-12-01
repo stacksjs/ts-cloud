@@ -59,6 +59,8 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
       createSecurityGroup: () => ({ GroupId: 'sg-1' }),
       describeImages: (options: { ImageIds: string[] }) => ({ Images: options.ImageIds.map(id => ({ ImageId: id, Architecture: 'x86_64', RootDeviceName: '/dev/sda1', BlockDeviceMappings: [{ DeviceName: '/dev/sda1', Ebs: { VolumeSize: 8 } }] })) }),
       runInstances: () => ({ Instances: [{ InstanceId: 'i-new' }] }),
+      describeAddresses: () => ({ Addresses: [] }),
+      allocateAddress: () => ({ AllocationId: 'eipalloc-new', PublicIp: '198.51.100.99' }),
       waitForInstanceState: () => ({ InstanceId: 'i-new', PublicIpAddress: '203.0.113.10', Placement: { AvailabilityZone: 'us-east-1a' } }),
     },
     ssm: {

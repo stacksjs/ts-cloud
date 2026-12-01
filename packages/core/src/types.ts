@@ -3858,6 +3858,21 @@ export interface ComputeConfig {
   allowSsh?: boolean
 
   /**
+   * Source ranges for inbound ports on the AWS security group (lightweight
+   * EC2 path). Each entry replaces the default sources of its port, or opens
+   * a port that is otherwise closed. Removing an entry revokes its rules on
+   * the next provision.
+   *
+   * By default 80 and 443 are open to the world, SSH (22) is closed (deploys
+   * run over SSM; `allowSsh: true` opens it to the world), and site ports are
+   * only published when no rpx gateway fronts them.
+   *
+   * @example
+   * ingress: [{ port: 22, cidrs: ['198.51.100.7/32'] }]
+   */
+  ingress?: ComputeIngressRule[]
+
+  /**
    * Reverse-proxy gateway to provision on the box. When set to an engine,
    * `buddy deploy` generates the gateway's route config from the `sites` model
    * (mapping each non-bucket site to a route by `domain`/`path`) and installs +
@@ -4000,6 +4015,15 @@ export interface ComputeConfig {
    * Omit for the defaults.
    */
   hostCleanup?: boolean | ComputeHostCleanupConfig
+}
+
+/** Inbound access to one port. See {@link ComputeConfig.ingress}. */
+export interface ComputeIngressRule {
+  port: number
+  /** Source CIDRs, IPv4 (`203.0.113.0/24`) or IPv6 (`2001:db8::/32`). */
+  cidrs: string[]
+  /** @default 'tcp' */
+  protocol?: 'tcp' | 'udp'
 }
 
 /** Persistent Linux block storage managed by the compute owner. */

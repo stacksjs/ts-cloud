@@ -26,10 +26,10 @@ const phpConfig: CloudConfig = {
 }
 
 describe('awsComputeIngressRules', () => {
-  it('opens SSH/HTTP/HTTPS plus app ports', () => {
+  it('opens HTTP/HTTPS plus app ports, and keeps SSH closed by default', () => {
     const rules = awsComputeIngressRules(phpConfig)
     const ports = rules.map((r) => r.port).sort((a, b) => a - b)
-    expect(ports).toContain(22)
+    expect(ports).not.toContain(22)
     expect(ports).toContain(80)
     expect(ports).toContain(443)
     expect(ports).toContain(6001)

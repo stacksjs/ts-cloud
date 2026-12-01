@@ -97,6 +97,7 @@ function fakeAws(byRegion: Record<string, { instances?: FakeInstance[]; groups?:
           ),
         }
       },
+      describeAddresses: async () => ({ Addresses: [] }),
       deleteSecurityGroup: async (groupId: string) => {
         state.deletedGroups.push(groupId)
       },
