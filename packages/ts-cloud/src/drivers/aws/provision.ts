@@ -9,16 +9,42 @@
  * driver; this module builds the inputs.
  */
 import type { CloudConfig } from '@ts-cloud/core'
-import { mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
 import { buildRpxConfig, buildRpxProvisionScript } from '../shared/rpx-gateway'
 import { buildUbuntuBootstrapScript } from '../shared/ubuntu-bootstrap'
 
+/** The EC2 architecture an instance type runs, in the vocabulary `DescribeImages` reports. */
+export function awsInstanceArchitecture(instanceType: string): 'arm64' | 'x86_64' {
+  return isArmInstanceType(instanceType) ? 'arm64' : 'x86_64'
+}
+
 /**
- * SSM public parameter for the latest Canonical Ubuntu 24.04 (Noble) AMI —
- * region-agnostic, so we never hardcode region-specific AMI ids.
+ * SSM public parameter for the latest Canonical Ubuntu 24.04 (Noble) AMI of the
+ * instance type's architecture — region-agnostic, so we never hardcode
+ * region-specific AMI ids. Canonical names the architectures `arm64` and
+ * `amd64`; EC2 refuses to launch a Graviton type (m7g, c7g, t4g, ...) from an
+ * amd64 image, so the type decides which one.
  */
-export const UBUNTU_AMI_SSM_PARAM = '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id'
+export function ubuntuImageParameter(instanceType: string): string {
+  const arch = isArmInstanceType(instanceType) ? 'arm64' : 'amd64'
+  return `/aws/service/canonical/ubuntu/server/24.04/stable/current/${arch}/hvm/ebs-gp3/ami-id`
+}
+
+/**
+ * Refuse an explicitly configured image whose architecture the instance type
+ * cannot boot, before `RunInstances` turns it into an opaque EC2 error.
+ */
+export function assertImageArchitecture(imageId: string, imageArchitecture: string | undefined, instanceType: string): void {
+  if (!imageArchitecture) return
+  const wanted = awsInstanceArchitecture(instanceType)
+  if (imageArchitecture !== wanted) {
+    throw new Error(
+      `compute.image ${imageId} is built for ${imageArchitecture}, but instance type ${instanceType} needs a ${wanted} image. `
+      + `Use an ${wanted} image, or pick an instance type of the image's architecture.`,
+    )
+  }
+}
 
 /** A security-group ingress rule. */
 export interface AwsIngressRule {
@@ -84,7 +110,7 @@ export function encodeUserData(userData: string): string {
 
 /**
  * Resolve the AMI to boot: an explicit `compute.image` (a golden AMI), else the
- * caller resolves {@link UBUNTU_AMI_SSM_PARAM} via SSM. Returns the explicit id
+ * caller resolves {@link ubuntuImageParameter} via SSM. Returns the explicit id
  * or `null` to signal "resolve Ubuntu via SSM".
  */
 export function resolveAwsImageId(config: CloudConfig): string | null {

@@ -47,4 +47,11 @@ describe('EC2 launch options', () => {
     await ec2.deleteKeyPair('build')
     expect(sent[1]).toMatchObject({ Action: 'DeleteKeyPair', KeyName: 'build' })
   })
+
+  test('describeImages reads the architecture, root device and root snapshot size', async () => {
+    const { ec2, sent } = capture({ DescribeImagesResponse: { imagesSet: { item: { imageId: 'ami-1', architecture: 'arm64', rootDeviceName: '/dev/sda1', blockDeviceMapping: { item: [{ deviceName: '/dev/sda1', ebs: { snapshotId: 'snap-1', volumeSize: '8', volumeType: 'gp3' } }] } } } } })
+    const { Images } = await ec2.describeImages({ ImageIds: ['ami-1'] })
+    expect(sent[0]).toMatchObject({ 'Action': 'DescribeImages', 'ImageId.1': 'ami-1' })
+    expect(Images).toEqual([{ ImageId: 'ami-1', Name: undefined, Architecture: 'arm64', RootDeviceName: '/dev/sda1', BlockDeviceMappings: [{ DeviceName: '/dev/sda1', Ebs: { SnapshotId: 'snap-1', VolumeSize: 8, VolumeType: 'gp3' } }] }])
+  })
 })

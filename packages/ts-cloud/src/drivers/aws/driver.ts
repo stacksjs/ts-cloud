@@ -9,7 +9,7 @@ import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { EC2Client } from '../../aws/ec2'
 import { S3Client } from '../../aws/s3'
 import { SSMClient } from '../../aws/ssm'
-import { awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, UBUNTU_AMI_SSM_PARAM } from './provision'
+import { assertImageArchitecture, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -20,6 +20,8 @@ export interface AwsDriverOptions {
   ec2Client?: (region: string) => EC2Client
   /** Build the CloudFormation client for a region. Same purpose as {@link ec2Client}. */
   cfnClient?: (region: string) => CloudFormationClient
+  /** Build the SSM client for a region (image lookup, Run Command). Same purpose as {@link ec2Client}. */
+  ssmClient?: (region: string) => SSMClient
 }
 
 /**
@@ -47,11 +49,13 @@ export class AwsDriver implements CloudDriver {
 
   private readonly ec2Client: (region: string) => EC2Client
   private readonly cfnClient: (region: string) => CloudFormationClient
+  private readonly ssmClient: (region: string) => SSMClient
 
   constructor(options: AwsDriverOptions = {}) {
     this.region = options.region || 'us-east-1'
     this.ec2Client = options.ec2Client ?? ((region) => new EC2Client(region))
     this.cfnClient = options.cfnClient ?? ((region) => new CloudFormationClient(region))
+    this.ssmClient = options.ssmClient ?? ((region) => new SSMClient(region))
   }
 
   private resolveRegion(config: CloudConfig): string {
@@ -90,13 +94,21 @@ export class AwsDriver implements CloudDriver {
       }
     }
 
-    // AMI: explicit golden image, else latest Canonical Ubuntu 24.04 via SSM.
+    const instanceType = compute.server?.instanceType || 't3.small'
+
+    // AMI: explicit golden image, else latest Canonical Ubuntu 24.04 via SSM,
+    // in the architecture the instance type runs.
     let imageId = resolveAwsImageId(config)
-    if (!imageId) {
-      const ssm = new SSMClient(region)
-      const param = await ssm.getParameter({ Name: UBUNTU_AMI_SSM_PARAM })
+    if (imageId) {
+      const image = (await ec2.describeImages({ ImageIds: [imageId] })).Images?.[0]
+      if (!image) throw new Error(`compute.image ${imageId} was not found in ${region}`)
+      assertImageArchitecture(imageId, image.Architecture, instanceType)
+    }
+    else {
+      const parameter = ubuntuImageParameter(instanceType)
+      const param = await this.ssmClient(region).getParameter({ Name: parameter })
       imageId = param.Parameter?.Value ?? null
-      if (!imageId) throw new Error('Could not resolve the Ubuntu 24.04 AMI from SSM')
+      if (!imageId) throw new Error(`Could not resolve the Ubuntu 24.04 AMI from SSM parameter ${parameter}`)
     }
 
     // A VPC + a subnet to launch into. Prefer a subnet that auto-assigns a
@@ -149,7 +161,6 @@ export class AwsDriver implements CloudDriver {
       })
 
     const userData = encodeUserData(buildAwsUserData(config, environment))
-    const instanceType = compute.server?.instanceType || 't3.small'
 
     const run = await ec2.runInstances({
       ImageId: imageId,
@@ -370,7 +381,7 @@ export class AwsDriver implements CloudDriver {
 
   async runRemoteDeploy(options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {
     const region = this.region
-    const ssm = new SSMClient(region)
+    const ssm = this.ssmClient(region)
 
     if (options.targets.length > 0) {
       const sendResult = await ssm.sendCommand({

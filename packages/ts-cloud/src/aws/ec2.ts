@@ -121,6 +121,18 @@ export interface Address {
   Tags?: { Key?: string; Value?: string }[]
 }
 
+export interface Image {
+  ImageId?: string
+  Name?: string
+  /** `arm64`, `x86_64`, `i386`, `x86_64_mac` or `arm64_mac`. */
+  Architecture?: string
+  RootDeviceName?: string
+  BlockDeviceMappings?: {
+    DeviceName?: string
+    Ebs?: { SnapshotId?: string; VolumeSize?: number; VolumeType?: string }
+  }[]
+}
+
 export interface ConsoleOutput {
   InstanceId?: string
   Output?: string
@@ -1566,6 +1578,59 @@ export class EC2Client {
         Endpoint: r.regionEndpoint,
       })),
     }
+  }
+
+  /**
+   * Describe machine images: their architecture, root device and the size of
+   * the root snapshot, which is the smallest root volume they boot with.
+   */
+  async describeImages(options: { ImageIds: string[] }): Promise<{ Images?: Image[] }> {
+    const params: Record<string, string> = { Action: 'DescribeImages', Version: '2016-11-15' }
+    options.ImageIds.forEach((id, i) => {
+      params[`ImageId.${i + 1}`] = id
+    })
+    const result = await this.send(params)
+    const response = result.DescribeImagesResponse || result
+    return {
+      Images: this.parseArray(response.imagesSet?.item).map((image: any) => ({
+        ImageId: image.imageId,
+        Name: image.name,
+        Architecture: image.architecture,
+        RootDeviceName: image.rootDeviceName,
+        BlockDeviceMappings: this.parseArray(image.blockDeviceMapping?.item).map((mapping: any) => ({
+          DeviceName: mapping.deviceName,
+          Ebs: mapping.ebs
+            ? {
+                SnapshotId: mapping.ebs.snapshotId,
+                VolumeSize: mapping.ebs.volumeSize !== undefined ? Number(mapping.ebs.volumeSize) : undefined,
+                VolumeType: mapping.ebs.volumeType,
+              }
+            : undefined,
+        })),
+      })),
+    }
+  }
+
+  /** Send one EC2 Query API call. */
+  private async send(params: Record<string, string>): Promise<any> {
+    return this.client.request({
+      service: 'ec2',
+      region: this.region,
+      method: 'POST',
+      path: '/',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+    })
+  }
+
+  /** Encode `Filter.N.Name` / `Filter.N.Value.M`. */
+  private encodeFilters(params: Record<string, string>, filters?: { Name: string; Values: string[] }[]): void {
+    filters?.forEach((filter, i) => {
+      params[`Filter.${i + 1}.Name`] = filter.Name
+      filter.Values.forEach((value, j) => {
+        params[`Filter.${i + 1}.Value.${j + 1}`] = value
+      })
+    })
   }
 
   /**

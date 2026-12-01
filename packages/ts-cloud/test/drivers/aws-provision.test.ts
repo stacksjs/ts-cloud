@@ -5,7 +5,7 @@ import {
   buildAwsUserData,
   encodeUserData,
   resolveAwsImageId,
-  UBUNTU_AMI_SSM_PARAM,
+  ubuntuImageParameter,
 } from '../../src/drivers/aws/provision'
 
 const phpConfig: CloudConfig = {
@@ -111,7 +111,7 @@ describe('resolveAwsImageId', () => {
   it('returns the explicit golden AMI, else null (resolve Ubuntu via SSM)', () => {
     expect(resolveAwsImageId({ ...phpConfig, infrastructure: { compute: { image: 'ami-xyz' } } })).toBe('ami-xyz')
     expect(resolveAwsImageId(phpConfig)).toBeNull()
-    expect(UBUNTU_AMI_SSM_PARAM).toContain('ubuntu/server/24.04')
+    expect(ubuntuImageParameter('t3.small')).toContain('ubuntu/server/24.04')
   })
 })
 
