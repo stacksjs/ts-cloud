@@ -6,6 +6,7 @@
 
 import type { CloudFormationClient } from '../../src/aws/cloudformation'
 import type { EC2Client } from '../../src/aws/ec2'
+import type { BoxIamApi } from '../../src/drivers/aws/instance-profile'
 import type { CloudConfig } from '@ts-cloud/core'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { mkdir, rm } from 'node:fs/promises'
@@ -36,6 +37,8 @@ interface FakeAws {
    * driver's fallback would reach the real AWS API from a unit test.
    */
   cfnClient: (region: string) => CloudFormationClient
+  /** An account with no ts-cloud box role, so teardown has no IAM to remove. */
+  iamClient: () => BoxIamApi
 }
 
 /** An EC2 API whose contents differ per region, so a wrong region shows up. */
@@ -52,6 +55,12 @@ function fakeAws(byRegion: Record<string, { instances?: FakeInstance[]; groups?:
           throw new Error('Stack with id my-app-production does not exist')
         },
       }) as unknown as CloudFormationClient,
+    iamClient: () =>
+      ({
+        listRoleTags: async () => {
+          throw new Error('NoSuchEntity: The role with name my-app-production-box cannot be found.')
+        },
+      }) as unknown as BoxIamApi,
   }
 
   state.ec2Client = (region: string): EC2Client => {
@@ -139,7 +148,7 @@ describe('AwsDriver.destroyCompute', () => {
     const aws = fakeAws({
       'us-east-1': { instances: [instance('i-1', 'vpc-app')], groups: [ourGroup('sg-1', 'vpc-app')] },
     })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     const result = await driver.destroyCompute!({ config: config('us-east-1'), environment: 'production' })
 
@@ -155,7 +164,7 @@ describe('AwsDriver.destroyCompute', () => {
       'eu-central-1': { instances: [instance('i-eu', 'vpc-eu')], groups: [ourGroup('sg-eu', 'vpc-eu')] },
       'us-east-1': { instances: [instance('i-us', 'vpc-us')], groups: [ourGroup('sg-us', 'vpc-us')] },
     })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     await driver.destroyCompute!({ config: config('eu-central-1'), environment: 'production' })
 
@@ -174,7 +183,7 @@ describe('AwsDriver.destroyCompute', () => {
         ],
       },
     })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     await driver.destroyCompute!({ config: config('us-east-1'), environment: 'production' })
 
@@ -195,7 +204,7 @@ describe('AwsDriver.destroyCompute', () => {
         ],
       },
     })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     const result = await driver.destroyCompute!({ config: config('us-east-1'), environment: 'production' })
 
@@ -205,7 +214,7 @@ describe('AwsDriver.destroyCompute', () => {
 
   it('reports nothing when the project has nothing left', async () => {
     const aws = fakeAws({ 'us-east-1': {} })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     const result = await driver.destroyCompute!({ config: config('us-east-1'), environment: 'production' })
 
@@ -219,7 +228,7 @@ describe('AwsDriver.destroyCompute', () => {
     const aws = fakeAws({
       'us-east-1': { groups: [{ GroupId: 'sg-legacy', GroupName: 'my-app-production-app-sg', VpcId: 'vpc-app' }] },
     })
-    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient })
+    const driver = new AwsDriver({ region: 'us-east-1', ec2Client: aws.ec2Client, cfnClient: aws.cfnClient, iamClient: aws.iamClient })
 
     const result = await driver.destroyCompute!({ config: config('us-east-1'), environment: 'production' })
 

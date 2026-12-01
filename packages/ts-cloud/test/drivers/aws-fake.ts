@@ -64,6 +64,16 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
     ssm: {
       getParameter: () => ({ Parameter: { Value: 'ami-ubuntu' } }),
     },
+    iam: {
+      getRole: () => {
+        throw new Error('NoSuchEntity: The role cannot be found.')
+      },
+      getInstanceProfile: () => {
+        throw new Error('NoSuchEntity: Instance Profile cannot be found.')
+      },
+      listInstanceProfilesForRole: () => ({ InstanceProfiles: [] }),
+      listRoleTags: () => ({ Tags: [] }),
+    },
     cfn: {
       getStackOutputs: () => {
         throw new Error('Stack with id acme-production does not exist')

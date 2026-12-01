@@ -7,9 +7,12 @@ import { CloudFormationClient } from '../../aws/cloudformation'
 import { normalizePublicIpv6 } from '../../deploy/server-dns'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { EC2Client } from '../../aws/ec2'
+import { IAMClient } from '../../aws/iam'
 import { S3Client } from '../../aws/s3'
 import { SSMClient } from '../../aws/ssm'
-import { assertImageArchitecture, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
+import type { BoxIamApi } from './instance-profile'
+import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
+import { assertImageArchitecture, awsErrorIs, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -22,7 +25,19 @@ export interface AwsDriverOptions {
   cfnClient?: (region: string) => CloudFormationClient
   /** Build the SSM client for a region (image lookup, Run Command). Same purpose as {@link ec2Client}. */
   ssmClient?: (region: string) => SSMClient
+  /** Build the IAM client (global; signed in us-east-1). Same purpose as {@link ec2Client}. */
+  iamClient?: () => BoxIamApi
+  /** Wait between retries. Tests pass one that returns at once. */
+  sleep?: (ms: number) => Promise<void>
 }
+
+/**
+ * How long RunInstances keeps being retried while a just-created instance
+ * profile propagates through IAM: EC2 refuses a profile seconds old with
+ * "Invalid IAM Instance Profile name" although it exists.
+ */
+const PROFILE_PROPAGATION_ATTEMPTS = 12
+const PROFILE_PROPAGATION_DELAY_MS = 5000
 
 /**
  * Local-state pin (parity with the Hetzner driver's shared-box support): a
@@ -50,12 +65,16 @@ export class AwsDriver implements CloudDriver {
   private readonly ec2Client: (region: string) => EC2Client
   private readonly cfnClient: (region: string) => CloudFormationClient
   private readonly ssmClient: (region: string) => SSMClient
+  private readonly iamClient: () => BoxIamApi
+  private readonly sleep: (ms: number) => Promise<void>
 
   constructor(options: AwsDriverOptions = {}) {
     this.region = options.region || 'us-east-1'
     this.ec2Client = options.ec2Client ?? ((region) => new EC2Client(region))
     this.cfnClient = options.cfnClient ?? ((region) => new CloudFormationClient(region))
     this.ssmClient = options.ssmClient ?? ((region) => new SSMClient(region))
+    this.iamClient = options.iamClient ?? (() => new IAMClient('us-east-1'))
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   }
 
   private resolveRegion(config: CloudConfig): string {
@@ -68,9 +87,10 @@ export class AwsDriver implements CloudDriver {
    * Ubuntu bootstrap (or a baked golden AMI), fronted by a security group, and
    * tagged so deploys (SSM) find it. Idempotent: reuses a running instance.
    *
-   * NOTE: deploys run over SSM, so the instance needs the SSM agent + an IAM
-   * instance profile granting AmazonSSMManagedInstanceCore. Provide it via
-   * `compute.server.iamInstanceProfile` (live-verified step).
+   * Deploys run over SSM, so the instance needs the SSM agent (in Canonical's
+   * images) and an instance profile granting AmazonSSMManagedInstanceCore.
+   * Unless `compute.server.iamInstanceProfile` names one, a least-privilege
+   * role and profile are created for the box (see `ensureBoxInstanceProfile`).
    */
   async provisionComputeInfrastructure(options: ProvisionComputeOptions): Promise<ComputeStackOutputs> {
     const { config, environment } = options
@@ -162,7 +182,12 @@ export class AwsDriver implements CloudDriver {
 
     const userData = encodeUserData(buildAwsUserData(config, environment))
 
-    const run = await ec2.runInstances({
+    // A configured profile is used as-is; otherwise the box gets its own.
+    const profile = compute.server?.iamInstanceProfile
+      ? { name: compute.server.iamInstanceProfile, created: false }
+      : await ensureBoxInstanceProfile(this.iamClient(), config, environment)
+
+    const launch = () => ec2.runInstances({
       ImageId: imageId,
       InstanceType: instanceType,
       MinCount: 1,
@@ -170,7 +195,8 @@ export class AwsDriver implements CloudDriver {
       SecurityGroupIds: groupId ? [groupId] : undefined,
       SubnetId: subnetId,
       UserData: userData,
-      IamInstanceProfile: compute.server?.iamInstanceProfile ? { Name: compute.server.iamInstanceProfile } : undefined,
+      IamInstanceProfile: { Name: profile.name },
+      MetadataOptions: { HttpTokens: 'required', HttpEndpoint: 'enabled' },
       TagSpecifications: [
         {
           ResourceType: 'instance',
@@ -178,6 +204,7 @@ export class AwsDriver implements CloudDriver {
         },
       ],
     })
+    const run = await this.launchWithProfileRetry(launch, profile.created)
 
     const instanceId = run.Instances?.[0]?.InstanceId
     if (!instanceId) throw new Error('RunInstances did not return an instance id')
@@ -190,6 +217,25 @@ export class AwsDriver implements CloudDriver {
       appPublicIpv6: normalizePublicIpv6(running.Ipv6Address),
       sshUser: 'ubuntu',
       deployStoragePath: '/var/ts-cloud/staging',
+    }
+  }
+
+  /**
+   * RunInstances, retried while a profile created moments ago propagates.
+   * Only that one eventual-consistency error is retried, and only a bounded
+   * number of times; anything else fails at once.
+   */
+  private async launchWithProfileRetry<T>(launch: () => Promise<T>, profileIsNew: boolean): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await launch()
+      }
+      catch (error) {
+        const propagating = awsErrorIs(error, 'Invalid IAM Instance Profile', 'iamInstanceProfile', 'InvalidParameterValue')
+          && /instance profile/i.test(error instanceof Error ? error.message : String(error))
+        if (!profileIsNew || !propagating || attempt >= PROFILE_PROPAGATION_ATTEMPTS) throw error
+        await this.sleep(PROFILE_PROPAGATION_DELAY_MS)
+      }
     }
   }
 
@@ -241,10 +287,15 @@ export class AwsDriver implements CloudDriver {
           break
         }
         catch {
-          await new Promise((r) => setTimeout(r, 3000))
+          await this.sleep(3000)
         }
       }
     }
+
+    // The role and profile go once nothing runs as them. A configured profile
+    // was never ts-cloud's, and one not tagged for this project is left alone.
+    if (!config.infrastructure?.compute?.server?.iamInstanceProfile)
+      destroyed.push(...await removeBoxInstanceProfile(this.iamClient(), slug, environment))
     return { destroyed }
   }
 

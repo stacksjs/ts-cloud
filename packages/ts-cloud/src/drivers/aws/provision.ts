@@ -194,3 +194,10 @@ export function selectProjectSecurityGroup(
     return !!options.vpcId && group.VpcId === options.vpcId
   })
 }
+
+/** Whether an AWS error carries one of these error codes (in its code, name or message). */
+export function awsErrorIs(error: unknown, ...codes: string[]): boolean {
+  const e = error as { code?: unknown, name?: unknown, message?: unknown } | undefined
+  const text = `${e?.code ?? ''} ${e?.name ?? ''} ${e?.message ?? ''}`
+  return codes.some(code => text.includes(code))
+}

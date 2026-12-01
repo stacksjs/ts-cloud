@@ -3588,9 +3588,19 @@ export interface ComputeConfig {
     ami?: string
     keyPair?: string
     /**
-     * IAM instance profile name attached at launch. For the lightweight EC2
-     * boot path, this should grant `AmazonSSMManagedInstanceCore` so deploys
-     * (SSM Run Command) reach the box.
+     * IAM instance profile name attached at launch, used unchanged.
+     *
+     * Leave it unset on the lightweight EC2 boot path and ts-cloud creates a
+     * least-privilege role and profile named `<slug>-<environment>-box`
+     * (and removes it on teardown). A profile you name here must grant at
+     * least:
+     * - the AWS-managed `AmazonSSMManagedInstanceCore` policy, so deploys
+     *   (SSM Run Command) reach the box;
+     * - `s3:GetObject` on `arn:aws:s3:::<slug>-<environment>-deploy/releases/*`,
+     *   so the box can pull the releases it is sent;
+     * - when `compute.backups` writes to AWS S3 without explicit credentials,
+     *   `s3:ListBucket` on the backup bucket (limited to its prefix) and
+     *   `s3:GetObject`/`s3:PutObject`/`s3:DeleteObject` on `<bucket>/<prefix>/*`.
      */
     iamInstanceProfile?: string
     autoScaling?: {
