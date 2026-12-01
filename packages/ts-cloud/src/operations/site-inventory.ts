@@ -212,6 +212,14 @@ function resolveHosts(
     return [{ name: state.host, ipv4: state.publicIp ?? state.lanIp, address: state.host, status: 'unknown', source: 'state-file' }]
   }
 
+  // A lightweight AWS box records its instance and address; the listing here
+  // is Hetzner's, which knows nothing about it.
+  if (state?.provider === 'aws') {
+    return state.publicIp
+      ? [{ id: state.instanceId, name: state.instanceId, ipv4: state.publicIp, address: state.publicIp, status: 'unknown', source: 'state-file' }]
+      : []
+  }
+
   const pinned = unique<number>([state?.serverId, ...(state?.appServerIds ?? [])])
 
   if (servers) {

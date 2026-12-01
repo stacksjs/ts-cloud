@@ -551,6 +551,7 @@ describe('buildAwsArtifactFetch', () => {
         '/tmp/my-app-web-abc-release.tar.gz',
       ),
     ).toEqual([
+      'command -v aws >/dev/null 2>&1 || snap install aws-cli --classic >/dev/null',
       'aws s3 cp "s3://my-app-production-deploy/releases/web/abc.tar.gz" /tmp/my-app-web-abc-release.tar.gz --region us-east-1',
     ])
   })

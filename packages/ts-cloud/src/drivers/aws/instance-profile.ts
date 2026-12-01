@@ -15,8 +15,8 @@
  */
 import type { CloudConfig } from '@ts-cloud/core'
 import type { IAMClient } from '../../aws/iam'
-import { resolveDeployBucketName } from '@ts-cloud/core'
 import { awsErrorIs, awsResourceTags, matchesAwsProjectTags } from './provision'
+import { awsStagingBucketName } from './staging-bucket'
 
 export const SSM_CORE_POLICY_ARN = 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
 export const BOX_INLINE_POLICY_NAME = 'ts-cloud-box'
@@ -46,7 +46,7 @@ interface PolicyStatement {
  * backup destination on AWS S3 gets read/write/list on its prefix alone.
  */
 export function buildBoxInlinePolicy(config: CloudConfig, environment: string): { Version: '2012-10-17', Statement: PolicyStatement[] } {
-  const staging = resolveDeployBucketName(config.project.slug, environment as 'production')
+  const staging = awsStagingBucketName(config.project.slug, environment)
   const statements: PolicyStatement[] = [
     {
       Sid: 'ReleaseStagingRead',

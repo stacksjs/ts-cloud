@@ -1130,8 +1130,16 @@ export function releaseTarballTmpPath(slug: string | undefined, siteName: string
   return `/tmp/${parts}-release.tar.gz`
 }
 
+/**
+ * Pull a release from the staging bucket with the instance profile's
+ * credentials. Amazon Linux ships the AWS CLI; Canonical's Ubuntu images (the
+ * lightweight AWS path) do not, so it is installed from the snap on first use.
+ */
 export function buildAwsArtifactFetch(bucket: string, key: string, region: string, destPath: string): string[] {
-  return [`aws s3 cp "s3://${bucket}/${key}" ${destPath} --region ${region}`]
+  return [
+    'command -v aws >/dev/null 2>&1 || snap install aws-cli --classic >/dev/null',
+    `aws s3 cp "s3://${bucket}/${key}" ${destPath} --region ${region}`,
+  ]
 }
 
 export function buildLocalArtifactFetch(localPath: string, destPath: string): string[] {

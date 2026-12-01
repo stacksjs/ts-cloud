@@ -48,7 +48,26 @@ export interface SshDriverState {
   bootstrappedAt?: string
 }
 
-export type DriverState = HetznerDriverState | SshDriverState
+/**
+ * What the AWS driver remembers about a lightweight (no CloudFormation) box.
+ * Everything here can also be found again by tag; the record makes a deploy
+ * from a fresh checkout agree with the one that provisioned.
+ */
+export interface AwsDriverState {
+  provider: 'aws'
+  stackName: string
+  region: string
+  instanceId?: string
+  publicIp?: string
+  /** Private release staging bucket the box pulls releases from. */
+  deployBucketName?: string
+  /** Instance profile the box runs as. */
+  instanceProfile?: string
+  /** Elastic IP allocation associated with the box. */
+  elasticIpAllocationId?: string
+}
+
+export type DriverState = HetznerDriverState | SshDriverState | AwsDriverState
 
 /**
  * The directory driver state files live in, absolute.

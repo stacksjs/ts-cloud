@@ -5,12 +5,16 @@ import { join } from 'node:path'
 import { resolveProjectStackName } from '@ts-cloud/core'
 import { CloudFormationClient } from '../../aws/cloudformation'
 import { normalizePublicIpv6 } from '../../deploy/server-dns'
+import type { AwsDriverState } from '../shared/driver-state'
+import { readDriverState, writeDriverState } from '../shared/driver-state'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { EC2Client } from '../../aws/ec2'
 import { IAMClient } from '../../aws/iam'
 import { S3Client } from '../../aws/s3'
 import { SSMClient } from '../../aws/ssm'
 import type { BoxIamApi } from './instance-profile'
+import type { StagingBucketApi } from './staging-bucket'
+import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
 import { assertImageArchitecture, awsErrorIs, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
@@ -27,6 +31,13 @@ export interface AwsDriverOptions {
   ssmClient?: (region: string) => SSMClient
   /** Build the IAM client (global; signed in us-east-1). Same purpose as {@link ec2Client}. */
   iamClient?: () => BoxIamApi
+  /** Build the S3 client for a region (release staging). Same purpose as {@link ec2Client}. */
+  s3Client?: (region: string) => StagingBucketApi
+  /**
+   * Directory driver state is kept under (see `driver-state`). Defaults to
+   * the working directory.
+   */
+  cwd?: string
   /** Wait between retries. Tests pass one that returns at once. */
   sleep?: (ms: number) => Promise<void>
 }
@@ -66,7 +77,9 @@ export class AwsDriver implements CloudDriver {
   private readonly cfnClient: (region: string) => CloudFormationClient
   private readonly ssmClient: (region: string) => SSMClient
   private readonly iamClient: () => BoxIamApi
+  private readonly s3Client: (region: string) => StagingBucketApi
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly cwd?: string
 
   constructor(options: AwsDriverOptions = {}) {
     this.region = options.region || 'us-east-1'
@@ -74,6 +87,8 @@ export class AwsDriver implements CloudDriver {
     this.cfnClient = options.cfnClient ?? ((region) => new CloudFormationClient(region))
     this.ssmClient = options.ssmClient ?? ((region) => new SSMClient(region))
     this.iamClient = options.iamClient ?? (() => new IAMClient('us-east-1'))
+    this.s3Client = options.s3Client ?? ((region) => new S3Client(region))
+    this.cwd = options.cwd
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   }
 
@@ -100,12 +115,19 @@ export class AwsDriver implements CloudDriver {
     if (!compute) throw new Error('infrastructure.compute is required to provision AWS compute')
 
     const ec2 = this.ec2Client(region)
+    const stackName = resolveProjectStackName(config, environment)
+
+    // The release staging bucket every site deploy uploads to. Created (or
+    // converged) on every provision, before the box that pulls from it.
+    const deployBucketName = await ensureStagingBucket(this.s3Client(region), slug, environment)
 
     // Idempotency — reuse a running/pending box tagged for this project.
-    const existing = await this.findComputeTargets({ slug, environment, role: 'app', region })
+    const existing = await this.findComputeTargets({ slug, environment, role: 'app', region, stackName })
     if (existing.length > 0) {
       const first = existing[0]
+      await this.recordState(stackName, { region, instanceId: first.id, publicIp: first.publicIp, deployBucketName })
       return {
+        deployBucketName,
         appInstanceId: first.id,
         appPublicIp: first.publicIp,
         appPublicIpv6: first.publicIpv6,
@@ -211,13 +233,22 @@ export class AwsDriver implements CloudDriver {
 
     const running = await ec2.waitForInstanceState(instanceId, 'running')
     if (!running) throw new Error(`Instance ${instanceId} did not reach 'running' before timeout`)
+    await this.recordState(stackName, { region, instanceId, publicIp: running.PublicIpAddress, deployBucketName, instanceProfile: profile.name })
     return {
+      deployBucketName,
       appInstanceId: instanceId,
       appPublicIp: running.PublicIpAddress,
       appPublicIpv6: normalizePublicIpv6(running.Ipv6Address),
       sshUser: 'ubuntu',
       deployStoragePath: '/var/ts-cloud/staging',
     }
+  }
+
+  /** Merge what provisioning learned into the stack's driver state. */
+  private async recordState(stackName: string, update: Omit<AwsDriverState, 'provider' | 'stackName'>): Promise<void> {
+    const previous = await readDriverState<AwsDriverState>(stackName, this.cwd)
+    const base = previous?.provider === 'aws' ? previous : undefined
+    await writeDriverState(stackName, { ...base, ...update, provider: 'aws', stackName }, this.cwd)
   }
 
   /**
@@ -300,16 +331,28 @@ export class AwsDriver implements CloudDriver {
   }
 
   async getComputeOutputs(options: ProvisionComputeOptions): Promise<ComputeStackOutputs> {
+    return (await this.resolveOutputs(options)).outputs
+  }
+
+  /**
+   * Outputs from the CloudFormation stack when there is one, else from the
+   * lightweight box: its instance by tag, and the staging bucket the driver
+   * creates for it.
+   */
+  private async resolveOutputs(options: ProvisionComputeOptions): Promise<{ lightweight: boolean, outputs: ComputeStackOutputs }> {
     const region = this.resolveRegion(options.config)
     const stackName = resolveProjectStackName(options.config, options.environment)
     const cfn = this.cfnClient(region)
     try {
       const outputs = await cfn.getStackOutputs(stackName)
       return {
-        deployBucketName: outputs.deployBucketName,
-        appInstanceId: outputs.appInstanceId,
-        appPublicIp: outputs.appPublicIp,
-        sshUser: 'ec2-user',
+        lightweight: false,
+        outputs: {
+          deployBucketName: outputs.deployBucketName,
+          appInstanceId: outputs.appInstanceId,
+          appPublicIp: outputs.appPublicIp,
+          sshUser: 'ec2-user',
+        },
       }
     } catch (err: unknown) {
       // Only fall back for "stack does not exist" (the lightweight EC2 boot
@@ -322,31 +365,44 @@ export class AwsDriver implements CloudDriver {
         environment: options.environment,
         role: 'app',
         region,
+        stackName,
       })
       const first = targets[0]
+      const state = await readDriverState<AwsDriverState>(stackName, this.cwd)
       return {
-        appInstanceId: first?.id,
-        appPublicIp: first?.publicIp,
-        appPublicIpv6: first?.publicIpv6,
-        sshUser: 'ubuntu',
-        deployStoragePath: '/var/ts-cloud/staging',
+        lightweight: true,
+        outputs: {
+          deployBucketName: (state?.provider === 'aws' ? state.deployBucketName : undefined)
+            ?? awsStagingBucketName(options.config.project.slug, options.environment),
+          appInstanceId: first?.id,
+          appPublicIp: first?.publicIp,
+          appPublicIpv6: first?.publicIpv6,
+          sshUser: 'ubuntu',
+          deployStoragePath: '/var/ts-cloud/staging',
+        },
       }
     }
   }
 
   async uploadRelease(options: UploadReleaseOptions): Promise<UploadReleaseResult> {
     const region = this.resolveRegion(options.config)
-    const outputs = await this.getComputeOutputs({
+    const { lightweight, outputs } = await this.resolveOutputs({
       config: options.config,
       environment: options.environment,
     })
 
-    const bucket = outputs.deployBucketName
+    const s3 = this.s3Client(region)
+    let bucket = outputs.deployBucketName
+    if (lightweight) {
+      // The lightweight path owns its staging bucket: make sure it exists
+      // (a deploy from a checkout that never provisioned, or a bucket removed
+      // by hand) rather than failing on a name nothing created.
+      bucket = await ensureStagingBucket(s3, options.config.project.slug, options.environment)
+    }
     if (!bucket) {
       throw new Error('No deployBucketName in stack outputs. Re-deploy infrastructure to add the staging bucket.')
     }
 
-    const s3 = new S3Client(region)
     await s3.putObject({
       bucket,
       key: options.remoteKey,

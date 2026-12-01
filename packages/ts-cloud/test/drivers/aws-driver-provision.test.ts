@@ -7,9 +7,13 @@
 import type { CloudConfig } from '@ts-cloud/core'
 import type { BoxIamApi } from '../../src/drivers/aws/instance-profile'
 import type { FakeAws } from './aws-fake'
-import { describe, expect, it } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AwsDriver } from '../../src/drivers/aws/driver'
 import { awsBoxRoleName, buildBoxInlinePolicy, ensureBoxInstanceProfile, removeBoxInstanceProfile, SSM_CORE_POLICY_ARN } from '../../src/drivers/aws/instance-profile'
+import { ensureStagingBucket, STAGING_RELEASE_EXPIRY_DAYS } from '../../src/drivers/aws/staging-bucket'
 import { assertImageArchitecture, awsInstanceArchitecture, ubuntuImageParameter } from '../../src/drivers/aws/provision'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
 
@@ -21,6 +25,10 @@ function config(compute: NonNullable<CloudConfig['infrastructure']>['compute'] =
   }
 }
 
+const stateDir = mkdtempSync(join(tmpdir(), 'ts-cloud-aws-driver-'))
+afterAll(() => rmSync(stateDir, { recursive: true, force: true }))
+beforeEach(() => rmSync(join(stateDir, 'storage'), { recursive: true, force: true }))
+
 function driverFor(aws: FakeAws): AwsDriver {
   return new AwsDriver({
     region: 'us-east-1',
@@ -28,6 +36,8 @@ function driverFor(aws: FakeAws): AwsDriver {
     cfnClient: aws.client('cfn'),
     ssmClient: aws.client('ssm'),
     iamClient: () => aws.client<BoxIamApi>('iam')('us-east-1'),
+    s3Client: aws.client('s3'),
+    cwd: stateDir,
     sleep: async () => {},
   })
 }
@@ -173,5 +183,63 @@ describe('box instance profile', () => {
     const handMade = fakeAws({ iam: { listRoleTags: () => ({ Tags: [] }) } })
     expect(await removeBoxInstanceProfile(iamOf(handMade), 'acme', 'production')).toEqual([])
     expect(handMade.callsTo('iam', 'deleteRole')).toHaveLength(0)
+  })
+})
+
+describe('release staging without a CloudFormation stack', () => {
+  const s3Of = (aws: FakeAws) => aws.client<Parameters<typeof ensureStagingBucket>[0]>('s3')('us-east-1')
+
+  it('creates a private, encrypted, tagged staging bucket with release expiry', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    expect(await ensureStagingBucket(s3Of(aws), 'acme', 'production')).toBe('acme-production-deploy')
+    expect(aws.callsTo('s3', 'createBucket')[0]!.args[0]).toBe('acme-production-deploy')
+    expect(aws.callsTo('s3', 'putPublicAccessBlock')[0]!.args[1]).toEqual({ BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
+    expect(aws.callsTo('s3', 'putBucketEncryption')[0]!.args[1]).toBe('AES256')
+    expect(aws.callsTo('s3', 'putBucketTagging')[0]!.args[1]).toContainEqual({ Key: 'Project', Value: 'acme' })
+    expect(aws.callsTo('s3', 'putBucketLifecycleConfiguration')[0]!.args[1]).toEqual([
+      { ID: 'expire-old-releases', Status: 'Enabled', Filter: { Prefix: 'releases/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },
+    ])
+  })
+
+  it('reuses an existing bucket and explains a name taken elsewhere', async () => {
+    const existing = fakeAws(freshAccountHandlers({ s3: { headBucket: () => ({ exists: true }) } }))
+    await ensureStagingBucket(s3Of(existing), 'acme', 'production')
+    expect(existing.callsTo('s3', 'createBucket')).toHaveLength(0)
+
+    const taken = fakeAws(freshAccountHandlers({ s3: { createBucket: () => { throw new Error('BucketAlreadyExists') } } }))
+    await expect(ensureStagingBucket(s3Of(taken), 'acme', 'production')).rejects.toThrow(/name is taken by another AWS account/)
+
+    const foreign = fakeAws(freshAccountHandlers({ s3: { headBucket: () => { throw Object.assign(new Error('Forbidden'), { statusCode: 403 }) } } }))
+    await expect(ensureStagingBucket(s3Of(foreign), 'acme', 'production')).rejects.toThrow(/cannot read it/)
+  })
+
+  it('provisions the bucket before the box, reports it and records it in driver state', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    const outputs = await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(outputs.deployBucketName).toBe('acme-production-deploy')
+    const createdAt = aws.calls.findIndex(call => call.method === 'createBucket')
+    expect(createdAt).toBeLessThan(aws.calls.findIndex(call => call.method === 'runInstances'))
+    const state = JSON.parse(readFileSync(join(stateDir, 'storage/cloud/state/acme-production.json'), 'utf8'))
+    expect(state).toMatchObject({ provider: 'aws', instanceId: 'i-new', deployBucketName: 'acme-production-deploy', instanceProfile: 'acme-production-box' })
+  })
+
+  it('reports the staging bucket from the no-stack outputs and uploads a release to it', async () => {
+    const aws = fakeAws(freshAccountHandlers({ s3: { headBucket: () => ({ exists: true }) } }))
+    const driver = driverFor(aws)
+    expect((await driver.getComputeOutputs({ config: config(), environment: 'production' })).deployBucketName).toBe('acme-production-deploy')
+
+    const tarball = join(stateDir, 'release.tar.gz')
+    writeFileSync(tarball, 'tarball')
+    const result = await driver.uploadRelease({ config: config(), environment: 'production', localPath: tarball, remoteKey: 'releases/web/abc.tar.gz' })
+    expect(result.artifactRef).toBe('s3://acme-production-deploy/releases/web/abc.tar.gz')
+    const put = aws.callsTo('s3', 'putObject')[0]!.args[0]
+    expect(put).toMatchObject({ bucket: 'acme-production-deploy', key: 'releases/web/abc.tar.gz' })
+  })
+
+  it('still names the missing output on a CloudFormation stack without a staging bucket', async () => {
+    const aws = fakeAws(freshAccountHandlers({ cfn: { getStackOutputs: () => ({ appInstanceId: 'i-1' }) } }))
+    await expect(driverFor(aws).uploadRelease({ config: config(), environment: 'production', localPath: '/nonexistent', remoteKey: 'k' }))
+      .rejects.toThrow(/No deployBucketName in stack outputs/)
+    expect(aws.callsTo('s3', 'createBucket')).toHaveLength(0)
   })
 })

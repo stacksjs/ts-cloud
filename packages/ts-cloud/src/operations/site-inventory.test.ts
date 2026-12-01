@@ -70,6 +70,12 @@ const pi = {
 const servers = listing.map(toInventoryServer)
 
 describe('deriveDeployedSites', () => {
+  it('addresses a lightweight AWS box from its own state record', () => {
+    const state = { provider: 'aws' as const, stackName: 'acme-production', region: 'us-east-1', instanceId: 'i-0abc', publicIp: '203.0.113.7' }
+    const inventory = deriveDeployedSites({ config: acme, environment: 'production', state, servers, cwd: project })
+    expect(inventory.sites[0]!.hosts).toEqual([{ id: 'i-0abc', name: 'i-0abc', ipv4: '203.0.113.7', address: '203.0.113.7', status: 'unknown', source: 'state-file' }])
+  })
+
   it('reads the pinned state file the deploy wrote', async () => {
     const state = await readDriverState('acme-production', project)
     expect(state).toMatchObject({ provider: 'hetzner', serverId: 4201, sshUser: 'deploy' })

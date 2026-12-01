@@ -64,6 +64,9 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
     ssm: {
       getParameter: () => ({ Parameter: { Value: 'ami-ubuntu' } }),
     },
+    s3: {
+      headBucket: () => ({ exists: false }),
+    },
     iam: {
       getRole: () => {
         throw new Error('NoSuchEntity: The role cannot be found.')
