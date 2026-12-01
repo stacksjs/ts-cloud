@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveAwsInstanceType, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -1120,11 +1120,11 @@ export class InfrastructureGenerator {
     // Generate each server
     for (const [name, serverConfig] of Object.entries(servers)) {
       // Resolve instance type: explicit instanceType > size lookup > compute default > fallback
-      const sizeKey = serverConfig.instanceType || serverConfig.size || computeConfig?.size
-      const sizeSpec = sizeKey
-        ? (Compute.InstanceSize.specs as Record<string, { instanceType: string }>)[sizeKey as string]
-        : undefined
-      const resolvedInstanceType = sizeSpec?.instanceType || (sizeKey as string) || 't3.micro'
+      const resolvedInstanceType = resolveAwsInstanceType({
+        size: (serverConfig.instanceType || serverConfig.size || computeConfig?.size) as string | undefined,
+        architecture: computeConfig?.architecture,
+        fallback: 'micro',
+      })
 
       // Determine UserData
       const serverType = serverConfig.type || 'app'
@@ -1225,11 +1225,11 @@ export class InfrastructureGenerator {
     // known shorthand (nano/micro/small/...), treat it as a raw instance type
     // (e.g. 't2.small') — matches the jump-box path's behavior and lets a
     // 1-vCPU instance fit accounts capped at the default vCPU quota.
-    const sizeKey = compute.size
-    const sizeSpec = sizeKey
-      ? (Compute.InstanceSize.specs as Record<string, { instanceType: string }>)[sizeKey as string]
-      : undefined
-    const resolvedInstanceType = sizeSpec?.instanceType || (sizeKey as string) || 't3.micro'
+    const resolvedInstanceType = resolveAwsInstanceType({
+      size: compute.size,
+      architecture: compute.architecture,
+      fallback: 'micro',
+    })
 
     // Need a VPC + subnet for the instance
     if (!this.builder.hasResource('VPC')) {

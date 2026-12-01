@@ -14,6 +14,8 @@ import { join } from 'node:path'
 import { AwsDriver } from '../../src/drivers/aws/driver'
 import { awsBoxRoleName, buildBoxInlinePolicy, ensureBoxInstanceProfile, removeBoxInstanceProfile, SSM_CORE_POLICY_ARN } from '../../src/drivers/aws/instance-profile'
 import { ensureStagingBucket, STAGING_RELEASE_EXPIRY_DAYS } from '../../src/drivers/aws/staging-bucket'
+import { resolveAwsInstanceType } from '@ts-cloud/core'
+import { awsRootBlockDeviceMappings } from '../../src/drivers/aws/provision'
 import { assertImageArchitecture, awsInstanceArchitecture, ubuntuImageParameter } from '../../src/drivers/aws/provision'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
 
@@ -241,5 +243,52 @@ describe('release staging without a CloudFormation stack', () => {
     await expect(driverFor(aws).uploadRelease({ config: config(), environment: 'production', localPath: '/nonexistent', remoteKey: 'k' }))
       .rejects.toThrow(/No deployBucketName in stack outputs/)
     expect(aws.callsTo('s3', 'createBucket')).toHaveLength(0)
+  })
+})
+
+describe('instance size and root disk', () => {
+  it('resolves server.instanceType, then size, then the default', () => {
+    expect(resolveAwsInstanceType({ instanceType: 'c7g.large', size: 'm7g.xlarge', fallback: 'small' })).toBe('c7g.large')
+    expect(resolveAwsInstanceType({ size: 'm7g.xlarge', fallback: 'small' })).toBe('m7g.xlarge')
+    expect(resolveAwsInstanceType({ size: 'large', fallback: 'small' })).toBe('t3.large')
+    expect(resolveAwsInstanceType({ size: 'large', architecture: 'arm64', fallback: 'small' })).toBe('t4g.large')
+    expect(resolveAwsInstanceType({ fallback: 'small' })).toBe('t3.small')
+    expect(resolveAwsInstanceType({ architecture: 'arm64', fallback: 'small' })).toBe('t4g.small')
+  })
+
+  it('launches compute.size when server.instanceType is unset, and prefers server.instanceType', async () => {
+    const raw = fakeAws(freshAccountHandlers())
+    await driverFor(raw).provisionComputeInfrastructure({ config: config({ size: 'm7g.xlarge' }), environment: 'production' })
+    expect(raw.callsTo('ec2', 'runInstances')[0]!.args[0].InstanceType).toBe('m7g.xlarge')
+    expect(raw.callsTo('ssm', 'getParameter')[0]!.args[0].Name).toContain('/arm64/')
+
+    const shorthand = fakeAws(freshAccountHandlers())
+    await driverFor(shorthand).provisionComputeInfrastructure({ config: config({ size: 'large' }), environment: 'production' })
+    expect(shorthand.callsTo('ec2', 'runInstances')[0]!.args[0].InstanceType).toBe('t3.large')
+
+    const both = fakeAws(freshAccountHandlers())
+    await driverFor(both).provisionComputeInfrastructure({ config: config({ size: 'large', server: { instanceType: 'r7g.large' } }), environment: 'production' })
+    expect(both.callsTo('ec2', 'runInstances')[0]!.args[0].InstanceType).toBe('r7g.large')
+
+    const none = fakeAws(freshAccountHandlers())
+    await driverFor(none).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(none.callsTo('ec2', 'runInstances')[0]!.args[0].InstanceType).toBe('t3.small')
+  })
+
+  it('maps compute.disk to an encrypted root volume on the image\'s root device', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    await driverFor(aws).provisionComputeInfrastructure({ config: config({ disk: { size: 30, type: 'gp3' } }), environment: 'production' })
+    expect(aws.callsTo('ec2', 'runInstances')[0]!.args[0].BlockDeviceMappings).toEqual([
+      { DeviceName: '/dev/sda1', Ebs: { VolumeSize: 30, VolumeType: 'gp3', Encrypted: true, DeleteOnTermination: true } },
+    ])
+  })
+
+  it('defaults to 20 GB gp3, maps generic names, and refuses a disk below the snapshot', () => {
+    const image = { ImageId: 'ami-1', RootDeviceName: '/dev/xvda', BlockDeviceMappings: [{ DeviceName: '/dev/xvda', Ebs: { VolumeSize: 8 } }] }
+    expect(awsRootBlockDeviceMappings(undefined, image)).toEqual([{ DeviceName: '/dev/xvda', Ebs: { VolumeSize: 20, VolumeType: 'gp3', Encrypted: true, DeleteOnTermination: true } }])
+    expect(awsRootBlockDeviceMappings({ size: 40, type: 'premium' }, image)[0]!.Ebs).toMatchObject({ VolumeType: 'io2', Iops: 3000 })
+    expect(awsRootBlockDeviceMappings({ size: 40, type: 'gp3', iops: 6000, throughput: 250, encrypted: false }, image)[0]!.Ebs).toEqual({ VolumeSize: 40, VolumeType: 'gp3', Iops: 6000, Throughput: 250, Encrypted: false, DeleteOnTermination: true })
+    expect(() => awsRootBlockDeviceMappings({ size: 4 }, image)).toThrow(/4 GB, but image ami-1 needs a root volume of at least 8 GB/)
+    expect(() => awsRootBlockDeviceMappings({ type: 'gp2', throughput: 200 }, image)).toThrow(/Only gp3/)
   })
 })

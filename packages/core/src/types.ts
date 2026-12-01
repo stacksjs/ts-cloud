@@ -3505,10 +3505,25 @@ export interface ComputeConfig {
 
   /**
    * Instance size (simple configuration)
-   * Use this OR fleet, not both
+   * Use this OR fleet, not both.
+   *
+   * On AWS the instance type resolves in this order: `server.instanceType`,
+   * then `size` (a shorthand such as `'large'` maps to `t3.large`, or to
+   * `t4g.large` with `architecture: 'arm64'`; anything else, such as
+   * `'m7g.xlarge'`, is a raw instance type and is used as written), then
+   * the provider default.
    * @default 'micro'
    */
   size?: InstanceSize
+
+  /**
+   * CPU architecture that `size` shorthands map to on AWS: `'x86_64'` (t3) or
+   * `'arm64'` (Graviton, t4g). A raw instance type carries its own
+   * architecture and ignores this. The machine image always follows the
+   * instance type.
+   * @default 'x86_64'
+   */
+  architecture?: 'x86_64' | 'arm64'
 
   /**
    * Number of application servers (Forge load-balanced fleet). When > 1, a load
@@ -3752,10 +3767,19 @@ export interface ComputeConfig {
    * Root disk configuration
    */
   disk?: {
-    /** Size in GB @default 20 */
+    /** Size in GB. Must be at least the image's own root snapshot. @default 20 */
     size?: number
-    /** Disk type @default 'ssd' */
-    type?: 'standard' | 'ssd' | 'premium'
+    /**
+     * Disk type. The generic names map on AWS to `ssd` → gp3, `premium` →
+     * io2, `standard` → magnetic; an EBS volume type (`gp3`, `gp2`, `io1`,
+     * `io2`, `st1`, `sc1`) is used as written.
+     * @default 'ssd'
+     */
+    type?: 'standard' | 'ssd' | 'premium' | 'gp3' | 'gp2' | 'io1' | 'io2' | 'st1' | 'sc1'
+    /** Provisioned IOPS (gp3, io1, io2). io1/io2 default to 3000. */
+    iops?: number
+    /** Throughput in MiB/s (gp3 only). */
+    throughput?: number
     /** Enable encryption @default true */
     encrypted?: boolean
   }

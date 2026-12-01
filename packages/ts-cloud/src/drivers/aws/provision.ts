@@ -8,7 +8,7 @@
  * orchestration (AMI resolve, VPC/subnet, runInstances, wait) lives in the
  * driver; this module builds the inputs.
  */
-import type { CloudConfig } from '@ts-cloud/core'
+import type { CloudConfig, ComputeConfig } from '@ts-cloud/core'
 import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
 import { buildRpxConfig, buildRpxProvisionScript } from '../shared/rpx-gateway'
@@ -200,4 +200,53 @@ export function awsErrorIs(error: unknown, ...codes: string[]): boolean {
   const e = error as { code?: unknown, name?: unknown, message?: unknown } | undefined
   const text = `${e?.code ?? ''} ${e?.name ?? ''} ${e?.message ?? ''}`
   return codes.some(code => text.includes(code))
+}
+
+/** The EBS volume type for a `compute.disk.type`. */
+export function awsEbsVolumeType(type: NonNullable<ComputeConfig['disk']>['type']): string {
+  switch (type) {
+    case undefined:
+    case 'ssd': return 'gp3'
+    case 'premium': return 'io2'
+    default: return type
+  }
+}
+
+/** Root volume size when `compute.disk.size` is unset; matches the CloudFormation path. */
+export const AWS_DEFAULT_ROOT_GB = 20
+
+/** EBS settings for a volume of the given type, from `compute.disk`-shaped input. */
+export function awsEbsSettings(disk: { type?: NonNullable<ComputeConfig['disk']>['type'], iops?: number, throughput?: number, encrypted?: boolean }): { VolumeType: string, Iops?: number, Throughput?: number, Encrypted: boolean } {
+  const volumeType = awsEbsVolumeType(disk.type)
+  const iops = disk.iops ?? (volumeType === 'io1' || volumeType === 'io2' ? 3000 : undefined)
+  if (disk.iops !== undefined && !['gp3', 'io1', 'io2'].includes(volumeType))
+    throw new Error(`EBS volume type ${volumeType} does not take provisioned IOPS`)
+  if (disk.throughput !== undefined && volumeType !== 'gp3')
+    throw new Error(`Only gp3 volumes take a throughput setting, not ${volumeType}`)
+  return {
+    VolumeType: volumeType,
+    ...(iops !== undefined ? { Iops: iops } : {}),
+    ...(disk.throughput !== undefined ? { Throughput: disk.throughput } : {}),
+    Encrypted: disk.encrypted !== false,
+  }
+}
+
+/**
+ * The root volume mapping for RunInstances from `compute.disk`: gp3 and
+ * encrypted unless configured otherwise, 20 GB by default, on the image's own
+ * root device. A size below the image's root snapshot fails here, with both
+ * sizes, instead of as an EC2 error.
+ */
+export function awsRootBlockDeviceMappings(
+  disk: ComputeConfig['disk'],
+  image: { ImageId?: string, RootDeviceName?: string, BlockDeviceMappings?: { DeviceName?: string, Ebs?: { VolumeSize?: number } }[] },
+): { DeviceName: string, Ebs: { VolumeSize: number, VolumeType: string, Iops?: number, Throughput?: number, Encrypted: boolean, DeleteOnTermination: boolean } }[] {
+  const device = image.RootDeviceName || '/dev/sda1'
+  const snapshotGb = image.BlockDeviceMappings?.find(mapping => mapping.DeviceName === device)?.Ebs?.VolumeSize
+  const size = disk?.size ?? Math.max(AWS_DEFAULT_ROOT_GB, snapshotGb ?? 0)
+  if (!Number.isInteger(size) || size < 1)
+    throw new Error(`compute.disk.size must be a whole number of GB, got ${size}`)
+  if (snapshotGb !== undefined && size < snapshotGb)
+    throw new Error(`compute.disk.size is ${size} GB, but image ${image.ImageId ?? ''} needs a root volume of at least ${snapshotGb} GB`)
+  return [{ DeviceName: device, Ebs: { VolumeSize: size, ...awsEbsSettings(disk ?? {}), DeleteOnTermination: true } }]
 }

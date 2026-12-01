@@ -2,7 +2,7 @@ import type { CloudConfig, CloudDriver, ComputeStackOutputs, ComputeTarget, Find
 import type { Instance } from '../../aws/ec2'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveProjectStackName } from '@ts-cloud/core'
+import { resolveAwsInstanceType, resolveProjectStackName } from '@ts-cloud/core'
 import { CloudFormationClient } from '../../aws/cloudformation'
 import { normalizePublicIpv6 } from '../../deploy/server-dns'
 import type { AwsDriverState } from '../shared/driver-state'
@@ -16,7 +16,7 @@ import type { BoxIamApi } from './instance-profile'
 import type { StagingBucketApi } from './staging-bucket'
 import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
-import { assertImageArchitecture, awsErrorIs, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
+import { assertImageArchitecture, awsErrorIs, awsRootBlockDeviceMappings, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -136,22 +136,33 @@ export class AwsDriver implements CloudDriver {
       }
     }
 
-    const instanceType = compute.server?.instanceType || 't3.small'
+    const instanceType = resolveAwsInstanceType({
+      instanceType: compute.server?.instanceType,
+      size: compute.size,
+      architecture: compute.architecture,
+      fallback: 'small',
+    })
 
     // AMI: explicit golden image, else latest Canonical Ubuntu 24.04 via SSM,
     // in the architecture the instance type runs.
-    let imageId = resolveAwsImageId(config)
-    if (imageId) {
-      const image = (await ec2.describeImages({ ImageIds: [imageId] })).Images?.[0]
-      if (!image) throw new Error(`compute.image ${imageId} was not found in ${region}`)
-      assertImageArchitecture(imageId, image.Architecture, instanceType)
+    const configuredImage = resolveAwsImageId(config)
+    let imageId: string
+    if (configuredImage) {
+      imageId = configuredImage
     }
     else {
       const parameter = ubuntuImageParameter(instanceType)
       const param = await this.ssmClient(region).getParameter({ Name: parameter })
-      imageId = param.Parameter?.Value ?? null
-      if (!imageId) throw new Error(`Could not resolve the Ubuntu 24.04 AMI from SSM parameter ${parameter}`)
+      const resolved = param.Parameter?.Value
+      if (!resolved) throw new Error(`Could not resolve the Ubuntu 24.04 AMI from SSM parameter ${parameter}`)
+      imageId = resolved
     }
+    // The image's architecture, root device and root snapshot size decide
+    // whether it boots on this type and how the root volume is mapped.
+    const image = (await ec2.describeImages({ ImageIds: [imageId] })).Images?.[0]
+    if (!image) throw new Error(`Image ${imageId} was not found in ${region}`)
+    if (configuredImage) assertImageArchitecture(imageId, image.Architecture, instanceType)
+    const blockDeviceMappings = awsRootBlockDeviceMappings(compute.disk, image)
 
     // A VPC + a subnet to launch into. Prefer a subnet that auto-assigns a
     // public IP, else the instance has no public address for deploys/SSL.
@@ -218,6 +229,7 @@ export class AwsDriver implements CloudDriver {
       SubnetId: subnetId,
       UserData: userData,
       IamInstanceProfile: { Name: profile.name },
+      BlockDeviceMappings: blockDeviceMappings,
       MetadataOptions: { HttpTokens: 'required', HttpEndpoint: 'enabled' },
       TagSpecifications: [
         {

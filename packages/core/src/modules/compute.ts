@@ -158,6 +158,31 @@ export function isArmInstanceType(instanceType: string): boolean {
   return family === 'a1' || /^[a-z]+\d+g[a-z]*$/.test(family)
 }
 
+/** The size shorthands {@link resolveAwsInstanceType} maps. */
+const AWS_SIZE_SHORTHANDS = new Set(['nano', 'micro', 'small', 'medium', 'large', 'xlarge', '2xlarge'])
+
+/**
+ * The EC2 instance type a compute config asks for, in this order:
+ *
+ * 1. an explicit `instanceType` (`compute.server.instanceType`);
+ * 2. `size`: a shorthand (`'large'`) maps to the burstable family of the
+ *    preferred `architecture` (`t3` for x86_64, `t4g` for arm64), and
+ *    anything else (`'m7g.xlarge'`) is a raw type and passes through;
+ * 3. `fallback`, in the preferred architecture's family.
+ */
+export function resolveAwsInstanceType(options: {
+  instanceType?: string
+  size?: string
+  architecture?: 'x86_64' | 'arm64'
+  fallback?: string
+}): string {
+  if (options.instanceType) return options.instanceType
+  const family = options.architecture === 'arm64' ? 't4g' : 't3'
+  const size = options.size ?? options.fallback ?? 'micro'
+  if (AWS_SIZE_SHORTHANDS.has(size)) return `${family}.${size}`
+  return size
+}
+
 /**
  * AWS's public SSM parameter for the current Amazon Linux 2023 AMI of the
  * instance type's architecture. AWS keeps one in every region.
