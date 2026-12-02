@@ -153,6 +153,7 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
       ...buildBackupProvisionScript({
         database: appDatabase,
         backups: compute.backups,
+        typesense: compute.managedServices?.typesense,
       }),
     )
   }
@@ -181,7 +182,7 @@ export function buildOwnedServicesReconcileScript(config: CloudConfig, environme
     // and heals a primary already stuck read-only. Units themselves are only
     // written at first boot, so without this a fix never reaches a live box.
     ...buildVitessPrimaryGuardScript(compute?.managedServices?.vitess),
-    ...(compute?.backups?.enabled ? buildBackupProvisionScript({ database: resolveAppDatabase(config), backups: compute.backups }) : []),
+    ...(compute?.backups?.enabled ? buildBackupProvisionScript({ database: resolveAppDatabase(config), backups: compute.backups, typesense: compute.managedServices?.typesense }) : []),
     ...(mail.enabled ? buildMailProvisionScript(mail) : []),
   ]
 }

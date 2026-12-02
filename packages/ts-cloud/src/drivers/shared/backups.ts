@@ -7,8 +7,19 @@
  * (AWS S3 or Hetzner object storage). `ts-backups` handles dump + local
  * retention; ts-cloud handles the off-box copy.
  */
-import type { ComputeBackupConfig, DatabaseConfig } from '@ts-cloud/core'
+import type { ComputeBackupConfig, DatabaseConfig, TypesenseServiceConfig } from '@ts-cloud/core'
 import { pgAdminCommand } from './db-provision'
+import { resolveTypesenseBackupTarget } from './typesense-provision'
+
+/**
+ * Where a Typesense snapshot is staged before ts-backups archives it: inside
+ * the data directory, so it is on the same filesystem (a snapshot is a
+ * hard-link-friendly copy of the database) and writable by the service under
+ * its hardened unit. Typesense ignores directories it did not create.
+ */
+export function typesenseSnapshotDir(dataDir: string): string {
+  return `${dataDir}/.ts-cloud-snapshot`
+}
 
 /** Where backups are written on the box before being synced off. */
 export const BACKUP_OUTPUT_DIR = '/var/backups/ts-cloud'
@@ -30,8 +41,13 @@ function backupEntryFor(database: DatabaseConfig): string | null {
 }
 
 /** Generate the `ts-backups` config file content from the database config. */
-export function buildBackupsConfigTs(database: DatabaseConfig | undefined, backups: ComputeBackupConfig): string {
+export function buildBackupsConfigTs(database: DatabaseConfig | undefined, backups: ComputeBackupConfig, typesense?: false | TypesenseServiceConfig): string {
   const entry = database ? backupEntryFor(database) : null
+  const search = resolveTypesenseBackupTarget(typesense)
+  // The snapshot is a file source of its own: archived, encrypted, shipped
+  // and expired with everything else. Optional, because a run that skipped
+  // the snapshot for lack of space must still back up the database.
+  const files = [...(backups.files || []), ...(search ? [{ name: 'typesense', path: typesenseSnapshotDir(search.dataDir), optional: true }] : [])]
   const destination = backups.bucket ? {
     type: 's3', bucket: backups.bucket, prefix: backups.prefix || 'db-backups',
     ...(backups.endpoint ? { endpoint: backups.endpoint } : {}),
@@ -42,7 +58,7 @@ export function buildBackupsConfigTs(database: DatabaseConfig | undefined, backu
   const config = {
     verbose: true, outputPath: BACKUP_OUTPUT_DIR,
     retention: { count: backups.retentionCount ?? 5, maxAge: backups.retentionDays ?? 30 },
-    databases: [], files: backups.files || [], destinations: destination ? [destination] : [],
+    databases: [], files, destinations: destination ? [destination] : [],
   }
   return [
     "import type { BackupConfig } from 'ts-backups'",
@@ -56,6 +72,39 @@ export function buildBackupsConfigTs(database: DatabaseConfig | undefined, backu
 export interface BackupProvisionOptions {
   database?: DatabaseConfig
   backups: ComputeBackupConfig
+  /** A managed Typesense on the box: snapshotted before each run and backed up with it. */
+  typesense?: false | TypesenseServiceConfig
+}
+
+/**
+ * Runner lines that snapshot Typesense into its staging directory: check free
+ * space first (a snapshot is about the size of the database), skip with a log
+ * line and a notification when it does not fit, then ask the server for a
+ * snapshot with the administrator key from its root-only environment file.
+ * The staging directory is removed when the run ends, uploaded or not.
+ */
+export function buildTypesenseSnapshotRunnerLines(typesense: false | TypesenseServiceConfig | undefined): string[] {
+  const search = resolveTypesenseBackupTarget(typesense)
+  if (!search) return []
+  const snapshot = typesenseSnapshotDir(search.dataDir)
+  return [
+    `TS_CLOUD_TS_DATA='${search.dataDir}'`,
+    `TS_CLOUD_TS_SNAPSHOT='${snapshot}'`,
+    'trap \'rm -rf "$TS_CLOUD_TS_SNAPSHOT"\' EXIT',
+    'rm -rf "$TS_CLOUD_TS_SNAPSHOT"',
+    'ts_need=$(du -sb --exclude=.ts-cloud-snapshot "$TS_CLOUD_TS_DATA" | cut -f1)',
+    'ts_need=$((ts_need + ts_need / 10))',
+    'ts_free=$(df --output=avail -B1 "$TS_CLOUD_TS_DATA" | tail -1 | tr -d " ")',
+    'if [ "$ts_free" -lt "$ts_need" ]; then',
+    '  echo "ts-cloud backup: skipping the Typesense snapshot: it needs about $ts_need bytes and $TS_CLOUD_TS_DATA has $ts_free free"',
+    '  notify "ts-cloud backup: Typesense snapshot skipped, not enough free space"',
+    'else',
+    '  ts_key=$(sed -n \'s/^TYPESENSE_API_KEY=//p\' /etc/ts-cloud/typesense.env)',
+    `  if ! printf 'header = "X-TYPESENSE-API-KEY: %s"\\n' "$ts_key" | curl --noproxy '*' --config - -fsS --max-time 3600 -X POST '${search.origin}/operations/snapshot?snapshot_path=${snapshot}' | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then`,
+    '    notify "ts-cloud backup: Typesense snapshot failed"; exit 1',
+    '  fi',
+    'fi',
+  ]
 }
 
 /**
@@ -63,7 +112,7 @@ export interface BackupProvisionOptions {
  * disabled. Assumes the box can install Bun (to run `ts-backups`).
  */
 export function buildBackupProvisionScript(options: BackupProvisionOptions): string[] {
-  const { database, backups } = options
+  const { database, backups, typesense } = options
   if (!backups.enabled) return []
   if (backups.credentials && (!backups.bucket || !backups.credentials.accessKeyId || !backups.credentials.secretAccessKey))
     throw new Error('Scheduled backups require complete destination credentials and a bucket')
@@ -103,7 +152,7 @@ export function buildBackupProvisionScript(options: BackupProvisionOptions): str
       `bun add --cwd ${install} --no-save ${install}/release.tgz`,
       `test "$(cd ${install} && bun -e 'console.log((await Bun.file("node_modules/ts-backups/package.json").json()).version)')" = ${quote(version)}`,
     ] : [`bun add --cwd ${install} --no-save ts-backups@${version}`]),
-    `printf '%s' ${quote(buildBackupsConfigTs(database, backups))} > ${BACKUP_CONFIG_PATH}`,
+    `printf '%s' ${quote(buildBackupsConfigTs(database, backups, typesense))} > ${BACKUP_CONFIG_PATH}`,
     `printf '%s\\n' ${quote(environment)} > /etc/ts-cloud/backups.env`,
     `chmod 600 ${BACKUP_CONFIG_PATH} /etc/ts-cloud/backups.env`,
     `cat > ${BACKUP_RUNNER_PATH} <<'TS_CLOUD_BACKUP_RUN_EOF'`,
@@ -113,6 +162,7 @@ export function buildBackupProvisionScript(options: BackupProvisionOptions): str
     'eval "$(cd /opt/pantry && pantry env)"',
     'set -a', '. /etc/ts-cloud/backups.env', 'set +a',
     'notify() { [ -x /usr/local/bin/ts-cloud-notify ] && /usr/local/bin/ts-cloud-notify "$1" || true; }',
+    ...buildTypesenseSnapshotRunnerLines(typesense),
     'cd /etc/ts-cloud',
     `if ! ${install}/node_modules/.bin/ts-backups start --config ${BACKUP_CONFIG_PATH}; then notify "ts-cloud backup failed"; exit 1; fi`,
     'date -u +%FT%TZ > /var/backups/ts-cloud/last-success',
@@ -165,5 +215,46 @@ export function buildBackupRestoreScript(
     // Decompress on the fly when gzipped, else stream the plain SQL.
     `case "$TS_CLOUD_DUMP" in *.gz) gunzip -c "$TS_CLOUD_DUMP" ;; *) cat "$TS_CLOUD_DUMP" ;; esac | ${client}`,
     'echo "restore complete"',
+  ]
+}
+
+/**
+ * Restore Typesense from a snapshot: stop the service, keep the current data
+ * directory aside (renamed, never deleted), put the snapshot in its place,
+ * hand it to the service user and start, then wait for authenticated
+ * readiness. `from` is the snapshot as a directory, or a `.tar`/`.tar.gz` of
+ * one, already downloaded and decrypted (ts-backups restores the `typesense`
+ * file source to a path on the box). Collections, documents, API keys,
+ * synonyms, overrides and aliases all live in the snapshot.
+ */
+export function buildTypesenseRestoreScript(typesense: false | TypesenseServiceConfig | undefined, from: string): string[] {
+  const search = resolveTypesenseBackupTarget(typesense)
+  if (!search) return []
+  if (!/^\/[\w./-]+$/.test(from) || from.split('/').includes('..')) throw new Error(`Typesense restore source must be an absolute path, not ${from}`)
+  return [
+    'set -euo pipefail',
+    `TS_CLOUD_TS_DATA='${search.dataDir}'`,
+    `TS_CLOUD_TS_FROM='${from}'`,
+    '[ -e "$TS_CLOUD_TS_FROM" ] || { echo "no Typesense snapshot at $TS_CLOUD_TS_FROM" >&2; exit 1; }',
+    'systemctl stop ts-cloud-typesense.service',
+    'TS_CLOUD_TS_ASIDE="$TS_CLOUD_TS_DATA.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"',
+    '[ -d "$TS_CLOUD_TS_DATA" ] && mv "$TS_CLOUD_TS_DATA" "$TS_CLOUD_TS_ASIDE"',
+    'install -d -m 0700 "$TS_CLOUD_TS_DATA"',
+    'case "$TS_CLOUD_TS_FROM" in',
+    '  *.tar.gz|*.tgz) tar -xzf "$TS_CLOUD_TS_FROM" -C "$TS_CLOUD_TS_DATA" ;;',
+    '  *.tar) tar -xf "$TS_CLOUD_TS_FROM" -C "$TS_CLOUD_TS_DATA" ;;',
+    '  *) cp -a "$TS_CLOUD_TS_FROM/." "$TS_CLOUD_TS_DATA/" ;;',
+    'esac',
+    // An archive of the staging directory carries it as its single top level.
+    '[ -d "$TS_CLOUD_TS_DATA/.ts-cloud-snapshot" ] && { cp -a "$TS_CLOUD_TS_DATA/.ts-cloud-snapshot/." "$TS_CLOUD_TS_DATA/" && rm -rf "$TS_CLOUD_TS_DATA/.ts-cloud-snapshot"; }',
+    'chown -R ts-cloud-typesense:ts-cloud-typesense "$TS_CLOUD_TS_DATA"',
+    'systemctl start ts-cloud-typesense.service',
+    'ts_key=$(sed -n \'s/^TYPESENSE_API_KEY=//p\' /etc/ts-cloud/typesense.env)',
+    'for i in $(seq 1 120); do',
+    `  if printf 'header = "X-TYPESENSE-API-KEY: %s"\\n' "$ts_key" | curl --noproxy '*' --config - -fsS --max-time 2 '${search.origin}/collections' >/dev/null 2>&1; then echo "Typesense restored from $TS_CLOUD_TS_FROM; the previous data is in $TS_CLOUD_TS_ASIDE"; exit 0; fi`,
+    '  sleep 2',
+    'done',
+    'echo "Typesense did not come back after the restore; the previous data is in $TS_CLOUD_TS_ASIDE" >&2',
+    'exit 1',
   ]
 }

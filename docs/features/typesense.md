@@ -87,6 +87,38 @@ chown -R ts-cloud-typesense: /data/typesense
 To start with an empty index on purpose instead, create
 `<dataDir>/.ts-cloud-start-empty` and deploy again.
 
+## Backups
+
+With `compute.backups` enabled, each scheduled run snapshots Typesense before
+the database dump: the server writes a snapshot (through its
+`/operations/snapshot` endpoint, authenticated with the root-only key) into
+`<dataDir>/.ts-cloud-snapshot`, on the same filesystem as the data, and
+ts-backups archives it as a `typesense` file source. It is encrypted with
+`backups.encryptionKey`, uploaded to `backups.bucket` and expired with the same
+schedule and retention as everything else. The staging directory is removed
+when the run ends.
+
+The run checks free space first: a snapshot needs about as much room as the
+data directory. When it does not fit, the snapshot is skipped with a log line
+in `/var/log/ts-cloud-backup.log` and a notification, and the rest of the
+backup still runs.
+
+### Restoring
+
+The snapshot holds collections, documents, API keys, synonyms, overrides and
+aliases. To restore on a box (a fresh one provisioned with the same config, or
+the original):
+
+1. Fetch and decrypt the `typesense` archive from the backup bucket with
+   ts-backups, to a path on the box.
+2. Run the script `buildTypesenseRestoreScript(typesense, '<path>')` generates
+   as root. It stops `ts-cloud-typesense`, renames the current data directory to
+   `<dataDir>.pre-restore-<time>` (nothing is deleted), unpacks the snapshot
+   (a directory, `.tar` or `.tar.gz`) in its place, hands it to the service
+   user, starts the service and waits for an authenticated `/collections`
+   request.
+3. Query through an alias to confirm, then remove the renamed directory.
+
 ## Reconciliation
 
 Existing owned hosts reconcile the declared service on each deployment too.

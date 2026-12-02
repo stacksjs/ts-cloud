@@ -77,6 +77,14 @@ function resolveTypesense(config: false | TypesenseServiceConfig | undefined): R
   return { version, apiKey: config.apiKey, bindAddress, port, dataDir, memoryMax: config.memoryMax, memoryHigh: config.memoryHigh, cpuQuota: config.cpuQuota, args }
 }
 
+/** Where a declared Typesense answers and keeps its data, for backups. Null when none is declared. */
+export function resolveTypesenseBackupTarget(config: false | TypesenseServiceConfig | undefined): { origin: string, dataDir: string } | null {
+  const value = resolveTypesense(config)
+  if (!value) return null
+  const host = value.bindAddress === '0.0.0.0' ? '127.0.0.1' : value.bindAddress === '::' ? '::1' : value.bindAddress
+  return { origin: `http://${isIP(host) === 6 ? `[${host}]` : host}:${value.port}`, dataDir: value.dataDir }
+}
+
 /** How the script treats a dataDir on a declared volume that is not mounted. */
 export interface TypesenseProvisionOptions {
   bindPrivate?: boolean
