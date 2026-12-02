@@ -306,6 +306,14 @@ export interface CloudConfig {
   notifications?: NotificationsConfig
 
   /**
+   * One-off job machines: rent a machine, run a script, upload an artifact,
+   * and remove the machine. For periodic heavy builds (a planet map, a search
+   * index), not long-lived capacity (worker groups cover that). Keyed by job
+   * name. See {@link JobMachineConfig}.
+   */
+  jobMachines?: Record<string, JobMachineConfig>
+
+  /**
    * AWS-specific configuration
    */
   aws?: AwsConfig
@@ -4122,6 +4130,42 @@ export interface ComputeVolumeConfig {
    * stops the deploy rather than leaving the volume silently unprotected.
    */
   snapshots?: ComputeVolumeSnapshotConfig
+}
+
+/** See {@link CloudConfig.jobMachines}. AWS only for now. */
+export interface JobMachineConfig {
+  /** Local path of the bash script the machine runs, relative to the project root. */
+  script: string
+  /** Instance types in preference order; the next is tried when one has no capacity. */
+  instanceTypes: string[]
+  /** Spot is cheaper and can be taken back; a reclaimed run is reported failed. @default 'on-demand' */
+  market?: 'spot' | 'on-demand'
+  /** @default the project's region */
+  region?: string
+  /** Root disk in GB. @default 40 */
+  diskGb?: number
+  /** Stripe the instance's NVMe instance-store drives into one filesystem at `/mnt/work`. @default true */
+  instanceStore?: boolean
+  /** Where the artifact, the status record and the log tail go. */
+  artifact: {
+    /** S3 bucket (or S3-compatible, with `endpoint`). Checked writable before anything is rented. */
+    bucket: string
+    /** Key prefix for this job's artifacts and run records. */
+    prefix: string
+    /** S3-compatible endpoint, e.g. an R2 account endpoint. @default AWS S3 in `region` */
+    endpoint?: string
+    /** Bucket region for signing. @default the job's region (`auto` for R2) */
+    region?: string
+    /** Names of the launcher's environment variables holding the writer's key pair. Delivered over SSH, never in user data. */
+    accessKeyIdEnv: string
+    secretAccessKeyEnv: string
+  }
+  /** Terminated by the reaper past this age, whatever it reports; the machine also shuts itself down at this age. @default 12 */
+  maxAgeHours?: number
+  /** A run whose heartbeat has not moved in this long is terminated and reported failed. @default 60 */
+  silenceMinutes?: number
+  /** Extra environment for the script. Values are delivered like credentials. */
+  env?: Record<string, string>
 }
 
 /** See {@link ComputeConfig.deployStrategy}. */

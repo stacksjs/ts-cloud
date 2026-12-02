@@ -1218,6 +1218,31 @@ export class EC2Client {
   /**
    * Delete an EC2 key pair by name. Deleting one that does not exist succeeds.
    */
+  /** Key pairs, optionally filtered (e.g. by tag). */
+  async describeKeyPairs(options: { Filters?: { Name: string; Values: string[] }[] } = {}): Promise<{ KeyPairs: Array<{ KeyName?: string; KeyPairId?: string; CreateTime?: string; Tags?: { Key: string; Value: string }[] }> }> {
+    const params: Record<string, string> = { Action: 'DescribeKeyPairs', Version: '2016-11-15' }
+    options.Filters?.forEach((filter, i) => {
+      params[`Filter.${i + 1}.Name`] = filter.Name
+      filter.Values.forEach((value, j) => { params[`Filter.${i + 1}.Value.${j + 1}`] = value })
+    })
+    const result = await this.client.request({
+      service: 'ec2',
+      region: this.region,
+      method: 'POST',
+      path: '/',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+    })
+    return {
+      KeyPairs: this.parseArray(result?.keySet?.item).map((item: any) => ({
+        KeyName: item.keyName,
+        KeyPairId: item.keyPairId,
+        CreateTime: item.createTime,
+        Tags: this.parseArray(item.tagSet?.item).map((tag: any) => ({ Key: String(tag.key ?? ''), Value: String(tag.value ?? '') })),
+      })),
+    }
+  }
+
   async deleteKeyPair(keyName: string): Promise<void> {
     await this.client.request({
       service: 'ec2',
@@ -1771,6 +1796,8 @@ export class EC2Client {
      * one-off job delete its own machine when it is done.
      */
     InstanceInitiatedShutdownBehavior?: 'stop' | 'terminate'
+    /** Launch on the Spot market: a one-time request whose interruption terminates the instance. */
+    InstanceMarketOptions?: { MarketType: 'spot', SpotOptions?: { SpotInstanceType?: 'one-time', InstanceInterruptionBehavior?: 'terminate', MaxPrice?: string } }
     /** Root and extra EBS volumes, e.g. a larger root disk. */
     BlockDeviceMappings?: {
       DeviceName: string
@@ -1823,6 +1850,14 @@ export class EC2Client {
 
     if (options.InstanceInitiatedShutdownBehavior) {
       params.InstanceInitiatedShutdownBehavior = options.InstanceInitiatedShutdownBehavior
+    }
+
+    if (options.InstanceMarketOptions) {
+      params['InstanceMarketOptions.MarketType'] = options.InstanceMarketOptions.MarketType
+      const spot = options.InstanceMarketOptions.SpotOptions
+      if (spot?.SpotInstanceType) params['InstanceMarketOptions.SpotOptions.SpotInstanceType'] = spot.SpotInstanceType
+      if (spot?.InstanceInterruptionBehavior) params['InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior'] = spot.InstanceInterruptionBehavior
+      if (spot?.MaxPrice) params['InstanceMarketOptions.SpotOptions.MaxPrice'] = spot.MaxPrice
     }
 
     options.BlockDeviceMappings?.forEach((mapping, i) => {

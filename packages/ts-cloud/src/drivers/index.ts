@@ -7,6 +7,8 @@ export { finalizeReplaceDeploy, planReplaceDeploy, resolveReplaceStrategy, rollb
 export type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ReplacePhase, ResolvedReplaceStrategy } from './shared/replace-deploy'
 export { applyAwsSnapshotPolicies, buildAwsSnapshotPolicyDetails, planAwsSnapshotPolicies } from './aws/volume-snapshots'
 export type { AwsSnapshotPolicyPlan } from './aws/volume-snapshots'
+export { awsJobMachineApi, buildJobRunnerScript, judgeJobRun, launchJobMachine, reapJobMachines, resolveJobMachine } from './aws/job-machine'
+export type { JobLaunchResult, JobMachineApi, JobReapEvent, JobReapReport, JobStatus, JobStore, ResolvedJobMachine } from './aws/job-machine'
 export { AwsDriver } from './aws/driver'
 export {
   applyWorkerGroupPlan,
