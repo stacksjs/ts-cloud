@@ -47,6 +47,9 @@ guard()
 const ledger = new Ledger(ledgerPath)
 const evidencePath = `${ledgerPath}.evidence.md`
 const statePath = `${ledgerPath}.state.json`
+// No proxy is declared, so the app answers on its own port (the security
+// group opens it) and nothing listens on :80.
+const SITE_PORT = 3000
 const projectDir = join(dirname(resolve(ledgerPath)), `project-${runId}`)
 const env = 'production'
 const bucket = `${project}-${runId}-jobs`.slice(0, 63)
@@ -173,19 +176,29 @@ async function jobs(): Promise<void> {
 
   // Launch all three at once: the silent one needs the longest.
   const launches: Record<string, Awaited<ReturnType<typeof launchJobMachine>>> = {}
+  // The ok machine terminates itself when its job ends, so its user data and
+  // instance profile are read while it still exists.
+  let okUserData = ''
+  let okProfile: unknown
   for (const name of Object.keys(JOB_SCRIPTS)) {
+    const started = Date.now()
     launches[name] = await launchJobMachine(api, resolved[name]!)
+    const launchedIn = Math.round((Date.now() - started) / 1000)
     ledger.add('instance', launches[name]!.instanceId, { note: `job ${name} run ${launches[name]!.runId}` })
+    if (name === 'ok') {
+      okUserData = aws(['ec2', 'describe-instance-attribute', '--instance-id', launches.ok!.instanceId, '--attribute', 'userData']).UserData?.Value ?? ''
+      okProfile = instanceById(launches.ok!.instanceId)?.IamInstanceProfile
+    }
     scan()
-    evidence(`launched job ${name} run ${launches[name]!.runId} on ${launches[name]!.instanceId} (${launches[name]!.instanceType}); skipped: ${launches[name]!.skipped.join(' | ') || 'none'}`)
+    evidence(`launched job ${name} run ${launches[name]!.runId} on ${launches[name]!.instanceId} (${launches[name]!.instanceType}) in ${launchedIn}s; skipped: ${launches[name]!.skipped.join(' | ') || 'none'}`)
   }
 
   const ok = launches.ok!
   check('#262 capacity fallback', ok.instanceType === jobType && ok.skipped.length === 1 && ok.skipped[0]!.startsWith('u-12tb1.112xlarge'), `launched ${ok.instanceType} after skipping ${ok.skipped[0] ?? 'nothing'}`)
 
   // No credentials in user data, and no instance profile to serve role credentials.
-  const userData = aws(['ec2', 'describe-instance-attribute', '--instance-id', ok.instanceId, '--attribute', 'userData']).UserData?.Value ?? ''
-  const profile = instanceById(ok.instanceId)?.IamInstanceProfile
+  const userData = okUserData
+  const profile = okProfile
   const decoded = userData ? Buffer.from(userData, 'base64').toString('utf8') : ''
   check('#262 no credentials in user data or metadata', !decoded.includes(keys.id) && !decoded.includes(keys.secret) && !profile, `user data ${userData ? `${decoded.length} bytes, no key material` : 'empty'}; instance profile ${profile ? JSON.stringify(profile) : 'none'}`)
 
@@ -243,7 +256,7 @@ function writeProject(options: AppOptions): void {
   mkdirSync(join(projectDir, 'app'), { recursive: true })
   writeFileSync(join(projectDir, 'app/server.ts'), [
     'const release = await Bun.file(new URL(\'./release.txt\', import.meta.url)).text()',
-    'Bun.serve({ port: 3000, reusePort: true, fetch: req => new URL(req.url).pathname === \'/health\' ? new Response(\'ok\') : new Response(release) })',
+    `Bun.serve({ port: ${SITE_PORT}, reusePort: true, fetch: req => new URL(req.url).pathname === '/health' ? new Response('ok') : new Response(release) })`,
     '',
   ].join('\n'))
   writeFileSync(join(projectDir, 'app/release.txt'), options.release)
@@ -252,7 +265,7 @@ function writeProject(options: AppOptions): void {
     project: { name: project, slug: project, region: REGION, tags: { [TAG_KEY]: runId } },
     environments: { production: { type: 'production' } },
     cloud: { provider: 'aws' },
-    sites: { web: { domain, root: 'app', start: 'bun server.ts', port: 3000 } },
+    sites: { web: { domain, root: 'app', start: 'bun server.ts', port: SITE_PORT } },
     infrastructure: {
       compute: {
         mode: 'server',
@@ -295,11 +308,11 @@ function eipOf(): any {
   return (aws(['ec2', 'describe-addresses', '--filters', `Name=tag:${TAG_KEY},Values=${runId}`]).Addresses ?? [])[0]
 }
 function probe(): string {
-  const result = Bun.spawnSync(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', '-H', `Host: ${state.domain}`, `http://${state.eip}/health`])
+  const result = Bun.spawnSync(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', '-H', `Host: ${state.domain}`, `http://${state.eip}:${SITE_PORT}/health`])
   return result.stdout.toString().trim() || '000'
 }
 function body(path = '/'): string {
-  return Bun.spawnSync(['curl', '-s', '-L', '--max-time', '5', '-H', `Host: ${state.domain}`, `http://${state.eip}${path}`]).stdout.toString().trim()
+  return Bun.spawnSync(['curl', '-s', '-L', '--max-time', '5', '-H', `Host: ${state.domain}`, `http://${state.eip}:${SITE_PORT}${path}`]).stdout.toString().trim()
 }
 function ssm(instanceId: string, commands: string[]): string {
   const sent = aws(['ssm', 'send-command', '--instance-ids', instanceId, '--document-name', 'AWS-RunShellScript', '--parameters', JSON.stringify({ commands })]).Command.CommandId
