@@ -1,3 +1,31 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.158...v0.16.159)
+
+## ✨ Features
+
+- **pantry**: arm64 preflight, support matrix and CI for managed services ([d57f261](https://github.com/stacksjs/ts-cloud/commit/d57f261)) _(by Chris Breuer)_ ([#265](https://github.com/stacksjs/ts-cloud/issues/265))
+- **workers**: opt-in pruning of custom domains removed from config ([7d63167](https://github.com/stacksjs/ts-cloud/commit/7d63167)) _(by Chris Breuer)_ ([#266](https://github.com/stacksjs/ts-cloud/issues/266))
+- **aws**: declare an AWS Budget with spend alerts ([9f4b5b0](https://github.com/stacksjs/ts-cloud/commit/9f4b5b0)) _(by Chris Breuer)_ ([#264](https://github.com/stacksjs/ts-cloud/issues/264))
+- **aws**: box-level CloudWatch alarms with EC2 recovery ([eb9a418](https://github.com/stacksjs/ts-cloud/commit/eb9a418)) _(by Chris Breuer)_ ([#263](https://github.com/stacksjs/ts-cloud/issues/263))
+- **backups**: snapshot and back up a managed Typesense ([fc2f67c](https://github.com/stacksjs/ts-cloud/commit/fc2f67c)) _(by Chris Breuer)_ ([#259](https://github.com/stacksjs/ts-cloud/issues/259))
+- **typesense**: data directory, memory, CPU and thread options ([b752d66](https://github.com/stacksjs/ts-cloud/commit/b752d66)) _(by Chris Breuer)_ ([#258](https://github.com/stacksjs/ts-cloud/issues/258))
+- **aws**: EBS volumes for compute.volumes, and pre-attached disks on ssh ([955a5b9](https://github.com/stacksjs/ts-cloud/commit/955a5b9)) _(by Chris Breuer)_ ([#257](https://github.com/stacksjs/ts-cloud/issues/257))
+- **aws**: converge an existing box and implement applyComputeChanges ([de7243b](https://github.com/stacksjs/ts-cloud/commit/de7243b)) _(by Chris Breuer)_ ([#256](https://github.com/stacksjs/ts-cloud/issues/256))
+- **aws**: create the box's SSM instance profile automatically ([db96029](https://github.com/stacksjs/ts-cloud/commit/db96029)) _(by Chris Breuer)_ ([#254](https://github.com/stacksjs/ts-cloud/issues/254))
+
+## 🐛 Bug Fixes
+
+- **pantry**: type the architecture preflight for any package spec ([e3ecf9d](https://github.com/stacksjs/ts-cloud/commit/e3ecf9d)) _(by Chris Breuer)_ ([#265](https://github.com/stacksjs/ts-cloud/issues/265))
+- **hetzner**: install volume-backed services once a new server mounts them ([a19736a](https://github.com/stacksjs/ts-cloud/commit/a19736a)) _(by Chris Breuer)_ ([#258](https://github.com/stacksjs/ts-cloud/issues/258))
+- **aws**: compress user data and check it against EC2's limit ([d5052c3](https://github.com/stacksjs/ts-cloud/commit/d5052c3)) _(by Chris Breuer)_ ([#255](https://github.com/stacksjs/ts-cloud/issues/255))
+- **aws**: give the box an Elastic IP and make its ingress declarable ([09d64b1](https://github.com/stacksjs/ts-cloud/commit/09d64b1)) _(by Chris Breuer)_ ([#253](https://github.com/stacksjs/ts-cloud/issues/253))
+- **aws**: honour compute.size and compute.disk on the lightweight path ([29a2e02](https://github.com/stacksjs/ts-cloud/commit/29a2e02)) _(by Chris Breuer)_ ([#252](https://github.com/stacksjs/ts-cloud/issues/252))
+- **aws**: stage releases without a CloudFormation stack ([a46b27a](https://github.com/stacksjs/ts-cloud/commit/a46b27a)) _(by Chris Breuer)_ ([#251](https://github.com/stacksjs/ts-cloud/issues/251))
+- **aws**: boot the Ubuntu image of the instance type's architecture ([c6c9196](https://github.com/stacksjs/ts-cloud/commit/c6c9196)) _(by Chris Breuer)_ ([#250](https://github.com/stacksjs/ts-cloud/issues/250))
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.157...v0.16.158)
 
 ## ✨ Features
