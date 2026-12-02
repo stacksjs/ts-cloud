@@ -1462,7 +1462,8 @@ export class S3Client {
    * Put bucket tagging
    */
   async putBucketTagging(bucket: string, tags: Array<{ Key: string; Value: string }>): Promise<void> {
-    const tagsXml = tags.map((t) => `<Tag><Key>${t.Key}</Key><Value>${t.Value}</Value></Tag>`).join('')
+    const esc = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+    const tagsXml = tags.map((t) => `<Tag><Key>${esc(t.Key)}</Key><Value>${esc(t.Value)}</Value></Tag>`).join('')
 
     const body = `<?xml version="1.0" encoding="UTF-8"?>
 <Tagging>
