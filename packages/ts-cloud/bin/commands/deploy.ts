@@ -30,6 +30,8 @@ import { reconcileCloudflareCdn, resolveCloudflareCdnPlan } from '../../src/cdn'
 import { reconcileR2Buckets } from '../../src/r2'
 import { reconcileCloudflareWorkers } from '../../src/workers'
 import { createCloudDriver } from '../../src/drivers'
+import { finalizeComputeReplace, planComputeReplaceDeploy, replaceDriverFor, rollbackComputeReplace, runComputeReplaceDeploy, supportsReplaceDeploy } from '../../src/deploy/replace-compute'
+import type { CloudDriver } from '@ts-cloud/core'
 import { deployAllComputeSites, renewRpxCertificates } from '../../src/drivers/shared/compute-deploy'
 import { InfrastructureGenerator } from '../../src/generators/infrastructure'
 import { ensureDefaultSecurityPolicies, productionChangeReview, recordPreDeploySecretScan, recordSkippedSecretScan, secureContainerRelease, SecurityPostureStore, securityScope } from '../../src/security'
@@ -91,6 +93,8 @@ async function deployAppToCompute(
   environment: 'production' | 'staging' | 'development',
   _region: string,
   onlySite?: string,
+  /** The driver to ship through; a replace deploy passes one pinned to the replacement. */
+  driverOverride?: CloudDriver,
 ): Promise<boolean> {
   // Auto-deploy the management dashboard (the stx cockpit) alongside the app on
   // every server box.
@@ -141,7 +145,7 @@ async function deployAppToCompute(
   const slug = config.project.slug
   const compute = config.infrastructure?.compute || {}
   const runtime: 'bun' | 'node' | 'deno' = compute.runtime || 'bun'
-  const driver = createCloudDriver({ config })
+  const driver = driverOverride ?? createCloudDriver({ config })
   const sha = resolveReleaseSha()
   const tarballs = new Map<string, string>()
   const packagedRoots = new Map<string, string>()
@@ -593,6 +597,18 @@ export function registerDeployCommands(app: CLI): void {
             // Bundles each Worker locally (to know whether its code changed)
             // and reports uploads and domain attaches without making them.
             await reconcileCloudflareWorkersForDeploy(config, { dryRun: true })
+            if (config.infrastructure?.compute?.deployStrategy && config.infrastructure.compute.deployStrategy !== 'in-place') {
+              try {
+                const replaceDriver = replaceDriverFor(createCloudDriver({ config, provider: cloudProvider }), config)
+                if (replaceDriver) {
+                  cli.header('Replace deploy plan')
+                  for (const step of await planComputeReplaceDeploy(replaceDriver, config, environment)) cli.info(`  would ${step}`)
+                }
+              }
+              catch (error: any) {
+                cli.warn(`Replace deploy plan unavailable: ${error.message}`)
+              }
+            }
             cli.success('Dry run complete. No infrastructure, DNS, certificates, or application files were changed.')
             return
           }
@@ -736,15 +752,45 @@ export function registerDeployCommands(app: CLI): void {
               return
             }
 
-            const outputs = await driver.provisionComputeInfrastructure({ config, environment })
-            cli.success(`${cloudProvider} compute infrastructure ready`)
-            if (outputs.appPublicIp) cli.info(`App server: ${outputs.appPublicIp}`)
-            if (outputs.appInstanceId) cli.info(`Server ID: ${outputs.appInstanceId}`)
+            // compute.deployStrategy 'replace': with a box already serving, a new
+            // box takes the release and the address instead of the old one being
+            // updated in place. The first deploy has nothing to replace.
+            const replaceDriver = replaceDriverFor(driver, config)
+            if (replaceDriver) await finalizeComputeReplace(replaceDriver, config, environment)
+            const serving = replaceDriver
+              ? await driver.findComputeTargets({ slug: config.project.slug, environment, role: 'app', region, stackName: resolveProjectStackName(config, environment) })
+              : []
+            let outputs: Awaited<ReturnType<NonNullable<typeof driver.provisionComputeInfrastructure>>>
+            let ok: boolean
+            if (replaceDriver && serving.length > 0) {
+              cli.step(`Replace deploy: launching a replacement for ${serving[0]!.id}...`)
+              const replaced = await runComputeReplaceDeploy({
+                driver: replaceDriver,
+                config,
+                environment,
+                deploy: pinned => deployAppToCompute(config, environment, region, options?.site, pinned),
+                log: message => cli.info(message),
+              })
+              if (replaced.phase === 'aborted') {
+                cli.error(`Replace deploy failed; ${replaced.old.id} keeps serving: ${replaced.error}`)
+                process.exitCode = 1
+                return
+              }
+              cli.success(`Replace deploy: ${replaced.replacement!.id} now serves${replaced.phase === 'retaining' ? `; ${replaced.old.id} is kept until ${new Date(replaced.retainUntil!).toISOString()} (\`deploy:rollback\` switches back)` : ''}`)
+              outputs = await driver.getComputeOutputs({ config, environment })
+              ok = true
+            }
+            else {
+              outputs = await driver.provisionComputeInfrastructure({ config, environment })
+              cli.success(`${cloudProvider} compute infrastructure ready`)
+              if (outputs.appPublicIp) cli.info(`App server: ${outputs.appPublicIp}`)
+              if (outputs.appInstanceId) cli.info(`Server ID: ${outputs.appInstanceId}`)
 
-            // Provision-then-deploy (no separate CloudFormation stack step). Always
-            // run the deploy step — even with no user sites — so the management
-            // dashboard is auto-deployed on every freshly started server.
-            const ok = await deployAppToCompute(config, environment, region, options?.site)
+              // Provision-then-deploy (no separate CloudFormation stack step). Always
+              // run the deploy step — even with no user sites — so the management
+              // dashboard is auto-deployed on every freshly started server.
+              ok = await deployAppToCompute(config, environment, region, options?.site)
+            }
             if (!ok) {
               cli.error(`App deploy to ${cloudProvider} compute reported a failure`)
               process.exitCode = 1
@@ -1176,9 +1222,19 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         }
         const { rollbackComputeSite } = await import('../../src/drivers/shared/compute-ops')
         const driver = createCloudDriver({ config })
+        // Within a replace deploy's retain window, rolling back is moving the
+        // address back to the retained box: no release is redeployed.
+        if (!options?.to && !options?.onlyIfLive && supportsReplaceDeploy(driver)) {
+          const replaced = await rollbackComputeReplace(driver, config, environment, { dryRun: options?.dryRun })
+          if (replaced) {
+            if (options?.dryRun) cli.info(`Would ${replaced.plan}`)
+            else cli.success(`Rolled back the replace deploy: ${replaced.state.old.id} serves again; ${replaced.state.replacement!.id} was terminated`)
+            return
+          }
+        }
         for (const [siteName, declared] of selected) {
           const result = await rollbackComputeSite(
-            { driver, slug: config.project.slug, environment, attachTo: config.cloud?.attachTo, stackName: resolveProjectStackName(config, environment), region: config.project.region, logger: cli },
+            { driver, slug: config.project.slug, region: config.project.region, environment, attachTo: config.cloud?.attachTo, stackName: resolveProjectStackName(config, environment), logger: cli },
             { siteName, to: options?.to, dryRun: options?.dryRun, onlyIfLive: options?.onlyIfLive, site: declared },
           )
           for (const inst of result.perInstance || [])
@@ -1211,7 +1267,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         }
         const { getComputeDeployHistory } = await import('../../src/drivers/shared/compute-ops')
         const result = await getComputeDeployHistory(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, region: config.project.region, environment, logger: cli },
           { siteName, limit: Number.parseInt(options?.limit || '20', 10) || 20 },
         )
         if (!result.success) {
@@ -1246,7 +1302,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         const lines = readFileSync(script, 'utf8').split('\n')
         const { runComputeRecipe } = await import('../../src/drivers/shared/compute-ops')
         const result = await runComputeRecipe(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, region: config.project.region, environment, logger: cli },
           { name, script: lines, user: options?.user },
         )
         for (const inst of result.perInstance || []) {
@@ -1273,7 +1329,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         const environment = (options?.env || 'production') as 'production' | 'staging' | 'development'
         const { restoreDatabaseBackup } = await import('../../src/drivers/shared/compute-ops')
         const result = await restoreDatabaseBackup(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, region: config.project.region, environment, logger: cli },
           { database: resolveAppDatabase(config), from },
         )
         for (const inst of result.perInstance || [])

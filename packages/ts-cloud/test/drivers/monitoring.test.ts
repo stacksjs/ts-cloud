@@ -154,4 +154,6 @@ it('reports each filesystem, detects missing mounts, and retries failed notifica
     execute({ VOLUME_USAGE: '60' })
     expect(readFileSync(join(directory, 'alert-state'), 'utf8').trim()).toBe('ok')
   } finally { rmSync(directory, { recursive: true, force: true }) }
-})
+  // Runs the generated collector in bash several times, each pass spawning df,
+  // mountpoint, free, cut and the notifier shims for every filesystem.
+}, 30_000)

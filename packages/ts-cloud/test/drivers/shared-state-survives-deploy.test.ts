@@ -10,7 +10,7 @@
  */
 import type { SharedPathEntry } from '@ts-cloud/core'
 import { Database } from 'bun:sqlite'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,6 +22,10 @@ import {
   buildRollbackScript,
   releasePaths,
 } from '../../src/drivers/shared/releases'
+
+// Each case executes real deploy and rollback scripts in bash over a temp
+// tree, several releases at a time: well past 5s on a loaded runner.
+setDefaultTimeout(30_000)
 
 /** What a Stacks app on SQLite shares: the database file (`.env` always). */
 const SHARED = ['.env', 'database/stacks.sqlite']

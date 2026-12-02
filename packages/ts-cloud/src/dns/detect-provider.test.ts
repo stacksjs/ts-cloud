@@ -55,5 +55,6 @@ describe('finding the provider that serves a zone', () => {
     const factory = new (dnsProviders.constructor as new () => typeof dnsProviders)()
     factory.addCloudflare?.('not-a-token')
     expect(await factory.getProviderForDomain('example.invalid', { nameservers: async () => [] })).toBeNull()
-  })
+    // The rejected token is a real round trip to the Cloudflare API.
+  }, 30_000)
 })

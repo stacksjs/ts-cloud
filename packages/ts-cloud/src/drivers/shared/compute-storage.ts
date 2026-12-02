@@ -1,6 +1,7 @@
 import type { CloudConfig, ComputeConfig, ComputeVolumeConfig, EnvironmentType } from '@ts-cloud/core'
 import { persistentStorageAgent } from './persistent-storage-agent'
 import { computeStorageAgent } from './compute-storage-agent'
+import { resolveVolumeSnapshots } from './volume-snapshots'
 
 export interface ResolvedComputeVolume extends ComputeVolumeConfig {
   key: string
@@ -35,6 +36,7 @@ export function resolveComputeVolumes(config: CloudConfig, environment: Environm
       throw new Error(`Unsafe compute volume mount path: ${volume.mountPath}`)
     if (volume.device !== undefined && (!/^\/dev\/[\w./:@+-]+$/.test(volume.device) || volume.device.split('/').includes('..')))
       throw new Error(`compute.volumes.${key}.device must be an absolute path under /dev`)
+    if (volume.snapshots !== undefined) resolveVolumeSnapshots(key, volume.snapshots)
     const name = volume.name ?? `${config.project.slug}-${environment}-${key}`
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name)) throw new Error(`Invalid compute volume name: ${name}`)
     return { ...volume, key, name, mountPath: volume.mountPath.replace(/\/+$/, '') }

@@ -306,6 +306,14 @@ export interface CloudConfig {
   notifications?: NotificationsConfig
 
   /**
+   * One-off job machines: rent a machine, run a script, upload an artifact,
+   * and remove the machine. For periodic heavy builds (a planet map, a search
+   * index), not long-lived capacity (worker groups cover that). Keyed by job
+   * name. See {@link JobMachineConfig}.
+   */
+  jobMachines?: Record<string, JobMachineConfig>
+
+  /**
    * AWS-specific configuration
    */
   aws?: AwsConfig
@@ -390,6 +398,16 @@ export interface ProjectConfig {
   name: string
   slug: string
   region: string
+  /**
+   * Extra tags on every AWS resource ts-cloud creates for this project:
+   * instances and their root volumes, data volumes, snapshots, Elastic IPs,
+   * security groups, key pairs, IAM roles and instance profiles, DLM policies,
+   * alarms, SNS topics and the staging bucket. For cost allocation, or to find
+   * everything a project made. Keys ts-cloud uses itself (`Project`,
+   * `Environment`, `Role`, `ManagedBy`, `Name`, `ts-cloud:*`) and `aws:*` are
+   * reserved.
+   */
+  tags?: Record<string, string>
   /**
    * Override the main CloudFormation stack name.
    * Default: `{slug}-{environment}` (e.g. `pantry-production`).
@@ -1921,7 +1939,7 @@ export interface DaemonConfig {
 }
 
 /** A lifecycle event that can trigger a notification. */
-export type NotifyEvent = 'deploy' | 'deploy-failed' | 'ssl' | 'health' | 'backup'
+export type NotifyEvent = 'deploy' | 'deploy-failed' | 'ssl' | 'health' | 'backup' | 'job' | 'job-failed'
 
 /** A literal URL, or a value read on the server without evaluating its env file. */
 export type NotificationEndpoint = string | { envFile: string, variable: string }
@@ -3474,6 +3492,20 @@ export interface ComputeConfig {
    */
   deployConcurrency?: number
 
+  /**
+   * How a server-mode deploy reaches the box.
+   *
+   * - `'in-place'` (default): the release is deployed onto the running box.
+   * - `{ type: 'replace' }`: a second box is launched from the same config,
+   *   provisioned, given the release and warmed up without public traffic;
+   *   only once it passes its health check does the public address move to
+   *   it. The old box is kept for `retainOldForMinutes` so a rollback is an
+   *   address switch alone, then terminated. A failed warm-up removes the new
+   *   box and leaves the old one serving. For services that cannot restart
+   *   without an outage, such as an in-memory index that rebuilds for minutes.
+   */
+  deployStrategy?: 'in-place' | ComputeReplaceStrategy
+
   /** Desired PTR hostname on a single owned Hetzner server's public IPs. */
   reverseDns?: string
   /** Explicitly reconcile an existing Hetzner server's size. Never resize by default. */
@@ -4095,6 +4127,102 @@ export interface ComputeVolumeConfig {
    * filesystem and no partition table.
    */
   device?: string
+  /**
+   * Take provider snapshots of this volume on a schedule and prune them.
+   *
+   * AWS: an EBS Data Lifecycle Manager policy targets the volume by its `Name`
+   * tag and is reconciled on every deploy that applies compute changes;
+   * removing `snapshots` deletes the policy and keeps the snapshots it made.
+   * Snapshots carry the volume's tags (project, environment, volume) and
+   * `ts-cloud:snapshot-of`.
+   *
+   * Hetzner Cloud has no volume snapshot API, so declaring this on Hetzner
+   * stops the deploy rather than leaving the volume silently unprotected.
+   */
+  snapshots?: ComputeVolumeSnapshotConfig
+}
+
+/** See {@link CloudConfig.jobMachines}. AWS only for now. */
+export interface JobMachineConfig {
+  /** Local path of the bash script the machine runs, relative to the project root. */
+  script: string
+  /** Instance types in preference order; the next is tried when one has no capacity. */
+  instanceTypes: string[]
+  /** Spot is cheaper and can be taken back; a reclaimed run is reported failed. @default 'on-demand' */
+  market?: 'spot' | 'on-demand'
+  /** @default the project's region */
+  region?: string
+  /** Root disk in GB. @default 40 */
+  diskGb?: number
+  /** Stripe the instance's NVMe instance-store drives into one filesystem at `/mnt/work`. @default true */
+  instanceStore?: boolean
+  /** Where the artifact, the status record and the log tail go. */
+  artifact: {
+    /** S3 bucket (or S3-compatible, with `endpoint`). Checked writable before anything is rented. */
+    bucket: string
+    /** Key prefix for this job's artifacts and run records. */
+    prefix: string
+    /** S3-compatible endpoint, e.g. an R2 account endpoint. @default AWS S3 in `region` */
+    endpoint?: string
+    /** Bucket region for signing. @default the job's region (`auto` for R2) */
+    region?: string
+    /** Names of the launcher's environment variables holding the writer's key pair. Delivered over SSH, never in user data. */
+    accessKeyIdEnv: string
+    secretAccessKeyEnv: string
+  }
+  /** Terminated by the reaper past this age, whatever it reports; the machine also shuts itself down at this age. @default 12 */
+  maxAgeHours?: number
+  /** A run whose heartbeat has not moved in this long is terminated and reported failed. @default 60 */
+  silenceMinutes?: number
+  /** Extra environment for the script. Values are delivered like credentials. */
+  env?: Record<string, string>
+}
+
+/** See {@link ComputeConfig.deployStrategy}. */
+export interface ComputeReplaceStrategy {
+  type: 'replace'
+  /** Readiness of the new box before it takes the address. */
+  warmUp?: {
+    /** Run on the new box after the release is deployed; a non-zero exit fails the deploy. */
+    command?: string
+    /** Polled on the new box itself (over SSM, from loopback) until it answers 2xx/3xx. */
+    healthCheck?: {
+      path: string
+      /** @default 80 (the rpx gateway); without rpx, the checked site's own `port` */
+      port?: number
+      /** Host header to send. @default the first site's domain */
+      host?: string
+    }
+  }
+  /** Longest the warm-up may take before the new box is abandoned. @default 1800 */
+  timeoutSeconds?: number
+  /** Keep the old box this long after the switch, for rollback by address. @default 60 */
+  retainOldForMinutes?: number
+  /**
+   * Per declared volume (`compute.volumes` key), how the new box gets it:
+   * - `'move'` (default): detached from the old box and attached to the new
+   *   one after warm-up, just before the address switch; its writers on the
+   *   old box stop for that moment.
+   * - `'from-snapshot'`: a new volume is created from the volume's latest
+   *   snapshot before the release is deployed, so the new box warms up on
+   *   its own copy and the old one keeps serving from the original.
+   */
+  volumes?: Record<string, 'move' | 'from-snapshot'>
+}
+
+/** See {@link ComputeVolumeConfig.snapshots}. */
+export interface ComputeVolumeSnapshotConfig {
+  /**
+   * When to snapshot, in UTC:
+   * - `'hourly'`, `'daily'` (at `at`), `'weekly'` (Sundays at `at`);
+   * - `{ everyHours }`: every 1, 2, 3, 4, 6, 8, 12 or 24 hours from `at`;
+   * - `{ cron }`: an AWS six-field cron body, e.g. `'0 3 ? * MON-FRI *'`.
+   */
+  schedule: 'hourly' | 'daily' | 'weekly' | { everyHours: 1 | 2 | 3 | 4 | 6 | 8 | 12 | 24 } | { cron: string }
+  /** UTC `HH:MM` the schedule starts from. @default '03:00' */
+  at?: string
+  /** Keep the newest `count` snapshots, or those younger than `days`; exactly one. */
+  retention: { count: number, days?: never } | { days: number, count?: never }
 }
 
 /**
@@ -4629,6 +4757,13 @@ export interface VitessServiceConfig {
  * pending rather than restarting the database under the running release.
  */
 export interface PostgresServiceConfig {
+  /**
+   * Exact Pantry release of `postgresql.org` to install (e.g. `'18.7'`).
+   * Defaults to the release ts-cloud is tested against, so a box provisioned
+   * later gets the same major as the ones before it. A deploy refuses to move
+   * an existing box to another major in place and explains the
+   * dump-and-restore path instead.
+   */
   version?: string
   settings?: Record<string, string | number | boolean>
 }
@@ -4690,6 +4825,7 @@ export interface ComputeServicesConfig {
   mysql?: boolean | { version?: string }
   mariadb?: boolean | { version?: string }
   postgres?: boolean | PostgresServiceConfig
+  /** `version`: exact Pantry release of `redis.io`; defaults to the tested one. */
   redis?: boolean | { version?: string }
   memcached?: boolean | { version?: string }
   meilisearch?: boolean | { version?: string }

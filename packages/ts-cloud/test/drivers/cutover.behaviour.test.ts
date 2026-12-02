@@ -17,8 +17,8 @@ import { buildRollbackPlanScript, buildRollbackScript, previousReleasePath, rele
  * retried, crashed again, and exited with neither running. Every `/api` route
  * answered 502 until somebody started the old instance by hand.
  *
- * The box is a temp dir. `systemctl`, `ss`, `curl`, `journalctl`, `sleep` and
- * `date` are shims on PATH that keep unit state in files, and each release is
+ * The box is a temp dir. `systemctl`, `ss`, `curl`, `journalctl`, `sleep`,
+ * `seq` and `date` are shims on PATH that keep unit state in files, and each release is
  * given a behaviour:
  *
  * - `ok`              starts, binds the port with SO_REUSEPORT, answers.
@@ -146,6 +146,13 @@ exec /bin/mv "$@"
 `)
   shim(bin, 'sleep', 'true')
   shim(bin, 'date', 'echo 1000')
+  // Every wait in the cutover is an attempt budget: `for i in $(seq 1 N)` with
+  // a `sleep` between attempts. `sleep` and `date` are frozen above and no shim
+  // changes its answer between attempts, so attempt two onward only repeat
+  // attempt one. Running all 60 bind attempts spawned thousands of shim
+  // processes and timed out on a loaded runner; three attempts still prove the
+  // loop retries and gives up, without the real budget.
+  shim(bin, 'seq', 'first=1; last="$1"; if [ $# -ge 2 ]; then first="$1"; last="$2"; fi; [ "$last" -gt 3 ] && last=3; exec /usr/bin/seq "$first" "$last"')
 
   const paths = (releaseId: string) => releasePaths(base, releaseId)
   return {

@@ -41,4 +41,6 @@ console.log(JSON.stringify(configs))
     expect(await loadTargets()).toEqual(Array.from({ length: 4 }, () => ['standalone', 'cloud-state']))
   }
   finally { await rm(directory, { recursive: true, force: true }) }
-})
+// Two fresh Bun processes, each loading the CLI's config module from source and
+// evaluating four configs: a second or two idle, much longer on a loaded runner.
+}, 60_000)

@@ -3,6 +3,14 @@ export { resolveComputeVolumes, buildComputeStorageInstallScript, buildComputeSt
 export type { ResolvedComputeVolume, MountedComputeVolume, ComputeStoragePolicy } from './shared/compute-storage'
 export { planHetznerVolumes, applyHetznerVolumes } from './hetzner/volumes'
 export type { HetznerVolumePlan } from './hetzner/volumes'
+export { finalizeReplaceDeploy, planReplaceDeploy, resolveReplaceStrategy, rollbackReplaceDeploy, runReplaceDeploy } from './shared/replace-deploy'
+export type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ReplacePhase, ResolvedReplaceStrategy } from './shared/replace-deploy'
+export { withComputeTargets } from './shared/pinned-driver'
+export { awsReplaceTransport, REPLACEMENT_ROLE, STANDBY_ROLE } from './aws/replace-transport'
+export { applyAwsSnapshotPolicies, buildAwsSnapshotPolicyDetails, planAwsSnapshotPolicies } from './aws/volume-snapshots'
+export type { AwsSnapshotPolicyPlan } from './aws/volume-snapshots'
+export { awsJobMachineApi, buildJobRunnerScript, judgeJobRun, launchJobMachine, reapJobMachines, resolveJobMachine } from './aws/job-machine'
+export type { JobLaunchResult, JobMachineApi, JobReapEvent, JobReapReport, JobStatus, JobStore, ResolvedJobMachine } from './aws/job-machine'
 export { AwsDriver } from './aws/driver'
 export {
   applyWorkerGroupPlan,

@@ -192,6 +192,7 @@ export type {
 export * from './eventbridge'
 export * from './elasticache'
 export * from './scheduler'
+export * from './dlm'
 export * from './iam'
 export * from './application-autoscaling'
 export * from './imap-server'

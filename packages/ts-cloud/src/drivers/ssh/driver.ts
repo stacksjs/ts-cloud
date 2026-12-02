@@ -78,6 +78,7 @@ export function buildSshComputeStorageScript(config: CloudConfig, environment: E
   if (config.cloud?.attachTo || !(compute?.volumes || compute?.deploymentStorage)) return []
   const volumes = resolveComputeVolumes(config, environment).map((volume) => {
     if (!volume.device) throw new Error(`compute.volumes.${volume.key} needs a device on the ssh provider (the disk is already attached; name it, e.g. /dev/disk/by-id/...)`)
+    if (volume.snapshots) throw new Error(`compute.volumes.${volume.key}.snapshots needs a provider snapshot API; the ssh provider has none, so snapshot this disk with the host's own tooling`)
     // The declaration is the request to use this disk; the agent still
     // formats it only when it has no filesystem and no partition table.
     return { ...volume, id: volume.device, device: volume.device, allowFormat: true }

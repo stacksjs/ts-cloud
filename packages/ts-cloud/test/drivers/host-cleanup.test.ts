@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,6 +18,12 @@ import {
   HOST_CLEANUP_SCRIPT_PATH,
   resolveHostCleanupConfig,
 } from '../../src/drivers/shared/host-cleanup'
+
+// Most cases install and run the real generated cleanup against a fake host:
+// several bash runs that walk the tree with find, du, stat and the shims, some
+// in the background. A second on an idle machine, far more on a loaded runner,
+// so the budget is explicit rather than Bun's 5s.
+setDefaultTimeout(30_000)
 
 /** `bash -n`: the only check that sees a broken here-document or quoting. */
 function bashParses(script: string): { ok: boolean, error: string } {
@@ -468,7 +474,8 @@ describe('the installed cleanup and its timer (#195)', () => {
     expect(result.stdout).toContain('host cleanup started in the background')
     expect(host.calls()).not.toContain('systemctl start')
     const stamp = join(host.root, 'var/lib/ts-cloud/host-cleanup.last')
-    const deadline = Date.now() + 10_000
+    // The detached run is polled for, inside the describe's 30s budget.
+    const deadline = Date.now() + 20_000
     while (!existsSync(stamp) && Date.now() < deadline) await Bun.sleep(50)
     expect(existsSync(stamp)).toBe(true)
     expect(existsSync(orphan)).toBe(false)

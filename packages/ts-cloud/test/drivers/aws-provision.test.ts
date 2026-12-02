@@ -50,7 +50,7 @@ describe('buildAwsUserData', () => {
     const preflight = ud.indexOf('Pantry publishes no')
     expect(preflight).toBeGreaterThan(-1)
     expect(preflight).toBeLessThan(ud.indexOf('pantry install'))
-    expect(ud).toContain("'postgresql.org' 'redis.io' 'typesense.org@30.2'")
+    expect(ud).toContain("'postgresql.org@18.7' 'redis.io@8.12.0' 'typesense.org@30.2'")
   })
 
   it('skips installs for a baked golden image', () => {

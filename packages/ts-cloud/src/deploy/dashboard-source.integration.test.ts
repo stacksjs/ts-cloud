@@ -179,5 +179,8 @@ describe('dashboard source connection integration', () => {
   // `stx build --no-cache` of the cockpit (~1.7s measured) before this test
   // connects a repository and enqueues a signed deployment. ~2s standalone,
   // past 5000ms under the full 313-file run.
-  }, 30_000)
+  // Starting the server builds the cockpit with `bunx stx` before any request:
+  // about 6s on an idle machine, several times that when the suite runs files
+  // in parallel and each one is building its own.
+  }, 120_000)
 })

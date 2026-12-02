@@ -65,7 +65,9 @@ describe('release security artifacts', () => {
 
   it('creates digest-bound provenance and optionally verifies a release signature', () => {
     const artifact = 'immutable-release-bundle'
-    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    // A P-256 key signs through the same SHA256 sign/verify path as RSA. RSA
+    // key generation searches for primes, which took seconds on a loaded runner.
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
     const signer = createSign('SHA256')
     signer.update(artifact)
     signer.end()
