@@ -673,3 +673,42 @@ store.pruneUsage(400)   // { rollups, receipts }
 - **Traffic signals need request telemetry.** `http.*` signals are sourced from
   request records; a deployment that does not emit them gets the usage-backed
   signals only, and says so by reporting an empty series rather than zeros.
+
+## AWS Budgets: the provider-side guard
+
+The engine above meters ts-cloud's own usage and can enforce caps on it. It
+cannot see AWS charges it does not meter: a leaked build machine, an oversized
+instance, a NAT gateway. For those, declare an AWS Budget and let AWS watch the
+bill itself:
+
+```ts
+infrastructure: {
+  budget: {
+    monthly: 400,           // in `currency`, USD by default
+    thresholds: [80, 100, { percent: 100, forecast: true }],
+    notify: {
+      emails: ['ops@example.com'],
+      // optional: the alarms topic of compute.monitoring.alarms, or any topic
+      // whose access policy lets budgets.amazonaws.com publish
+      topicArn: 'arn:aws:sns:us-east-1:123456789012:acme-production-alarms',
+    },
+  },
+}
+```
+
+Each deploy reconciles one budget per project, `ts-cloud-<slug>`: created when
+missing, its amount and thresholds updated in place, and deleted once the
+declaration is removed. Numbers in `thresholds` fire on actual spend;
+`forecast: true` fires on AWS's month-end forecast, which catches a runaway
+before the money is spent.
+
+The budget is scoped to resources tagged `Project=<slug>`, which ts-cloud puts
+on everything it creates. AWS only filters by a tag once it is activated as a
+cost-allocation tag (Billing console, Cost allocation tags, then `Project`,
+then Activate; it takes up to a day to apply). Until then a tag filter would
+match nothing, so ts-cloud creates an account-wide budget instead and says so
+in the deploy output.
+
+Keep the two in step: set the engine's hard cap for a project at or below the
+AWS budget, so the engine stops ts-cloud's own work first and the AWS budget
+remains the backstop for everything else on the bill.

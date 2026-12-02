@@ -12,17 +12,21 @@ import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shar
 import { applyAwsVolumes, buildAwsVolumeGrowWaitScript, planAwsVolumes, removeAwsVolumes } from './volumes'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
+import { BudgetsClient } from '../../aws/budgets'
 import { CloudWatchClient } from '../../aws/cloudwatch'
 import { EC2Client } from '../../aws/ec2'
 import { IAMClient } from '../../aws/iam'
 import { S3Client } from '../../aws/s3'
 import { SNSClient } from '../../aws/sns'
+import { STSClient } from '../../aws/sts'
 import { SSMClient } from '../../aws/ssm'
 import type { BoxIamApi } from './instance-profile'
 import type { StagingBucketApi } from './staging-bucket'
 import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
 import type { AlarmsApi, AlarmTopicApi } from './alarms'
+import type { BudgetsApi } from './budget'
+import { reconcileAwsBudget } from './budget'
 import { buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } from './alarms'
 import { ensureElasticIp, releaseElasticIp } from './elastic-ip'
 import { UserDataTooLargeError } from '../shared/cloud-init-user-data'
@@ -45,6 +49,10 @@ export interface AwsDriverOptions {
   cloudWatchClient?: (region: string) => AlarmsApi
   /** Build the SNS client for a region (alarm notifications). Same purpose as {@link ec2Client}. */
   snsClient?: (region: string) => AlarmTopicApi
+  /** Build the AWS Budgets client (global). Same purpose as {@link ec2Client}. */
+  budgetsClient?: () => BudgetsApi
+  /** The deploying account's id (STS GetCallerIdentity by default). */
+  accountId?: () => Promise<string>
   /** Build the S3 client for a region (release staging). Same purpose as {@link ec2Client}. */
   s3Client?: (region: string) => StagingBucketApi
   /**
@@ -98,6 +106,8 @@ export class AwsDriver implements CloudDriver {
   private readonly iamClient: () => BoxIamApi
   private readonly s3Client: (region: string) => StagingBucketApi
   private readonly cloudWatchClient: (region: string) => AlarmsApi
+  private readonly budgetsClient: () => BudgetsApi
+  private readonly accountId: () => Promise<string>
   private readonly snsClient: (region: string) => AlarmTopicApi
   private readonly sleep: (ms: number) => Promise<void>
   private readonly cwd?: string
@@ -110,6 +120,12 @@ export class AwsDriver implements CloudDriver {
     this.iamClient = options.iamClient ?? (() => new IAMClient('us-east-1'))
     this.s3Client = options.s3Client ?? ((region) => new S3Client(region))
     this.cloudWatchClient = options.cloudWatchClient ?? ((region) => new CloudWatchClient(region))
+    this.budgetsClient = options.budgetsClient ?? (() => new BudgetsClient())
+    this.accountId = options.accountId ?? (async () => {
+      const account = (await new STSClient('us-east-1').getCallerIdentity()).Account
+      if (!account) throw new Error('Could not determine the AWS account id (STS GetCallerIdentity)')
+      return account
+    })
     this.snsClient = options.snsClient ?? ((region) => new SNSClient(region))
     this.cwd = options.cwd
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
@@ -143,6 +159,10 @@ export class AwsDriver implements CloudDriver {
     // The release staging bucket every site deploy uploads to. Created (or
     // converged) on every provision, before the box that pulls from it.
     const deployBucketName = await ensureStagingBucket(this.s3Client(region), slug, environment)
+
+    // The project's AWS Budget (infrastructure.budget), created, updated in
+    // place, or removed with its declaration.
+    await reconcileAwsBudget(this.budgetsClient(), await this.accountId(), config)
 
     // Idempotency — reuse a running/pending box tagged for this project.
     const existing = await this.findComputeTargets({ slug, environment, role: 'app', region, stackName })

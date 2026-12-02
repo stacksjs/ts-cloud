@@ -19,6 +19,8 @@ import { resolveAwsInstanceType } from '@ts-cloud/core'
 import type { ElasticIpApi } from '../../src/drivers/aws/elastic-ip'
 import { releaseElasticIp } from '../../src/drivers/aws/elastic-ip'
 import { buildBoxAlarms } from '../../src/drivers/aws/alarms'
+import type { BudgetsApi } from '../../src/drivers/aws/budget'
+import { buildAwsBudget, reconcileAwsBudget } from '../../src/drivers/aws/budget'
 import { awsComputeIngressRules, awsRootBlockDeviceMappings, planAwsIngressChanges } from '../../src/drivers/aws/provision'
 import { assertImageArchitecture, awsInstanceArchitecture, ubuntuImageParameter } from '../../src/drivers/aws/provision'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
@@ -45,6 +47,8 @@ function driverFor(aws: FakeAws): AwsDriver {
     s3Client: aws.client('s3'),
     cloudWatchClient: aws.client('cloudwatch'),
     snsClient: aws.client('sns'),
+    budgetsClient: () => aws.client<BudgetsApi>('budgets')('us-east-1'),
+    accountId: async () => '123456789012',
     cwd: stateDir,
     sleep: async () => {},
   })
@@ -548,5 +552,61 @@ describe('box CloudWatch alarms', () => {
     await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
     expect(aws.callsTo('cloudwatch', 'putMetricAlarm')).toHaveLength(0)
     expect(aws.callsTo('cloudwatch', 'deleteAlarms')[0]!.args[0]).toEqual(['acme-production-box-system-status-check'])
+  })
+})
+
+describe('AWS Budget', () => {
+  const declared = (budget: NonNullable<NonNullable<CloudConfig['infrastructure']>['budget']>): CloudConfig => ({ ...config(), infrastructure: { compute: {}, budget } })
+  const budgetsOf = (aws: FakeAws): BudgetsApi => aws.client<BudgetsApi>('budgets')('us-east-1')
+
+  it('builds a monthly cost budget scoped to the project tag with actual and forecast thresholds', () => {
+    const { budget, notifications } = buildAwsBudget('acme', { monthly: 400, notify: { emails: ['ops@acme.test'], topicArn: 'arn:aws:sns:us-east-1:1:acme-production-alarms' } }, true)
+    expect(budget).toEqual({ BudgetName: 'ts-cloud-acme', BudgetLimit: { Amount: '400', Unit: 'USD' }, TimeUnit: 'MONTHLY', BudgetType: 'COST', CostFilters: { TagKeyValue: ['user:Project$acme'] } })
+    expect(notifications.map(n => `${n.Notification.NotificationType} ${n.Notification.Threshold}`)).toEqual(['ACTUAL 80', 'ACTUAL 100', 'FORECASTED 100'])
+    expect(notifications[0]!.Subscribers).toEqual([{ SubscriptionType: 'EMAIL', Address: 'ops@acme.test' }, { SubscriptionType: 'SNS', Address: 'arn:aws:sns:us-east-1:1:acme-production-alarms' }])
+    expect(buildAwsBudget('acme', { monthly: 400, notify: { emails: ['ops@acme.test'] } }, false).budget.CostFilters).toBeUndefined()
+    expect(() => buildAwsBudget('acme', { monthly: 0, notify: { emails: ['ops@acme.test'] } }, true)).toThrow(/positive/)
+    expect(() => buildAwsBudget('acme', { monthly: 10, notify: {} }, true)).toThrow(/at least one/)
+  })
+
+  it('creates the budget on provision', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    await driverFor(aws).provisionComputeInfrastructure({ config: declared({ monthly: 400, thresholds: [50, { percent: 90, forecast: true }], notify: { emails: ['ops@acme.test'] } }), environment: 'production' })
+    const [accountId, budget, notifications] = aws.callsTo('budgets', 'createBudget')[0]!.args
+    expect(accountId).toBe('123456789012')
+    expect(budget.BudgetLimit).toEqual({ Amount: '400', Unit: 'USD' })
+    expect(notifications.map((n: any) => n.Notification.NotificationType)).toEqual(['ACTUAL', 'FORECASTED'])
+  })
+
+  it('updates the amount in place and converges notifications', async () => {
+    const aws = fakeAws(freshAccountHandlers({
+      budgets: {
+        describeBudget: () => ({ BudgetName: 'ts-cloud-acme' }),
+        describeNotificationsForBudget: () => [
+          { NotificationType: 'ACTUAL', ComparisonOperator: 'GREATER_THAN', Threshold: 80, ThresholdType: 'PERCENTAGE' },
+          { NotificationType: 'ACTUAL', ComparisonOperator: 'GREATER_THAN', Threshold: 50, ThresholdType: 'PERCENTAGE' },
+        ],
+        describeSubscribersForNotification: () => [{ SubscriptionType: 'EMAIL', Address: 'ops@acme.test' }],
+      },
+    }))
+    const report = await reconcileAwsBudget(budgetsOf(aws), '123456789012', declared({ monthly: 600, thresholds: [80, 100], notify: { emails: ['ops@acme.test'] } }), () => {})
+    expect(aws.callsTo('budgets', 'createBudget')).toHaveLength(0)
+    expect(aws.callsTo('budgets', 'updateBudget')[0]!.args[1].BudgetLimit.Amount).toBe('600')
+    expect(report).toEqual(['updated budget ts-cloud-acme', 'removed notification ACTUAL|GREATER_THAN|50|PERCENTAGE', 'added notification ACTUAL|GREATER_THAN|100|PERCENTAGE'])
+  })
+
+  it('removes the budget with its declaration, and falls back to account-wide with a warning when the tag is inactive', async () => {
+    const existing = fakeAws(freshAccountHandlers({ budgets: { describeBudget: () => ({ BudgetName: 'ts-cloud-acme' }) } }))
+    expect(await reconcileAwsBudget(budgetsOf(existing), '1', config())).toEqual(['deleted budget ts-cloud-acme'])
+    expect(existing.callsTo('budgets', 'deleteBudget')[0]!.args).toEqual(['1', 'ts-cloud-acme'])
+
+    const denied = fakeAws({ budgets: { describeBudget: () => { throw new Error('AccessDeniedException: not authorized') } } })
+    expect(await reconcileAwsBudget(budgetsOf(denied), '1', config())).toEqual([])
+
+    const warnings: string[] = []
+    const inactive = fakeAws(freshAccountHandlers({ budgets: { isCostAllocationTagActive: () => false } }))
+    await reconcileAwsBudget(budgetsOf(inactive), '1', declared({ monthly: 50, notify: { emails: ['ops@acme.test'] } }), message => warnings.push(message))
+    expect(inactive.callsTo('budgets', 'createBudget')[0]!.args[1].CostFilters).toBeUndefined()
+    expect(warnings[0]).toMatch(/not active.*whole account/)
   })
 })

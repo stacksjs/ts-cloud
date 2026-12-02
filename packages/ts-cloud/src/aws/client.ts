@@ -587,6 +587,9 @@ export class AWSClient {
     } else if (service === 'route53domains') {
       // Route53 Domains is only available in us-east-1
       host = 'route53domains.us-east-1.amazonaws.com'
+    } else if (service === 'budgets') {
+      // AWS Budgets is a global service signed in us-east-1
+      host = 'budgets.amazonaws.com'
     } else if (service === 'ecr') {
       // ECR uses api.ecr subdomain for the JSON API
       host = `api.ecr.${region}.amazonaws.com`
@@ -644,6 +647,9 @@ export class AWSClient {
     } else if (service === 'route53domains') {
       // Route53 Domains is only available in us-east-1
       host = 'route53domains.us-east-1.amazonaws.com'
+    } else if (service === 'budgets') {
+      // AWS Budgets is a global service signed in us-east-1
+      host = 'budgets.amazonaws.com'
     } else if (service === 'ecr') {
       // ECR uses api.ecr subdomain for the JSON API
       host = `api.ecr.${region}.amazonaws.com`

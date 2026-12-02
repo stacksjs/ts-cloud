@@ -735,6 +735,21 @@ export interface InfrastructureConfig {
   workers?: Record<string, WorkerConfig>
   security?: SecurityConfig
   monitoring?: MonitoringConfig
+
+  /**
+   * An AWS Budget for the project: a provider-side alert on actual and
+   * forecast monthly spend, reconciled with the rest of the infrastructure
+   * (changing the amount updates it in place; removing this removes it).
+   *
+   * Scoped to resources tagged `Project=<slug>` when that cost-allocation tag
+   * is active in the account's Billing console; otherwise ts-cloud falls back
+   * to an account-wide budget and warns. It complements the spend engine
+   * (`docs/features/spend-management.md`) rather than replacing it: the
+   * engine meters and can enforce caps on ts-cloud's own usage, while this
+   * budget watches the AWS bill itself, including anything the engine does
+   * not meter.
+   */
+  budget?: BudgetConfig
   api?: ApiConfig
   loadBalancer?: LoadBalancerConfig
   ssl?: SslConfig
@@ -4241,6 +4256,27 @@ export interface ServerAlarmThreshold {
   periodSeconds?: number
   /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU) */
   evaluationPeriods?: number
+}
+
+/** An AWS Budget declaration. See {@link InfrastructureConfig.budget}. */
+export interface BudgetConfig {
+  /** Monthly limit, in `currency`. */
+  monthly: number
+  /** ISO currency code AWS bills in. @default 'USD' */
+  currency?: string
+  /**
+   * Percentages of `monthly` that notify. A number is on actual spend; an
+   * object can ask for the forecast instead, which catches a runaway before
+   * the money is spent.
+   * @default [80, 100, { percent: 100, forecast: true }]
+   */
+  thresholds?: Array<number | { percent: number, forecast?: boolean }>
+  /**
+   * Who hears about it: email addresses, and/or an SNS topic (such as the
+   * `<slug>-<environment>-alarms` topic of `compute.monitoring.alarms`). A
+   * topic's access policy must allow `budgets.amazonaws.com` to publish.
+   */
+  notify: { emails?: string[], topicArn?: string }
 }
 
 /** Box-level alarms. See {@link ComputeMonitoringConfig.alarms}. */

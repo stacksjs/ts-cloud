@@ -72,6 +72,11 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
     cloudwatch: {
       describeAlarms: () => [],
     },
+    budgets: {
+      describeBudget: () => null,
+      isCostAllocationTagActive: () => true,
+      describeNotificationsForBudget: () => [],
+    },
     iam: {
       getRole: () => {
         throw new Error('NoSuchEntity: The role cannot be found.')
