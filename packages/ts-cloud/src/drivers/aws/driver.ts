@@ -35,7 +35,7 @@ import { reconcileAwsBudget } from './budget'
 import { buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } from './alarms'
 import { ensureElasticIp, releaseElasticIp } from './elastic-ip'
 import { UserDataTooLargeError } from '../shared/cloud-init-user-data'
-import { assertImageArchitecture, awsBootstrapObjectKey, awsErrorIs, buildAwsBootstrapFetchStub, packAwsUserData, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
+import { assertImageArchitecture, awsBootstrapObjectKey, awsErrorIs, buildAwsBootstrapFetchStub, packAwsUserData, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, projectResourceTags, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -171,7 +171,7 @@ export class AwsDriver implements CloudDriver {
 
     // The release staging bucket every site deploy uploads to. Created (or
     // converged) on every provision, before the box that pulls from it.
-    const deployBucketName = await ensureStagingBucket(this.s3Client(region), slug, environment)
+    const deployBucketName = await ensureStagingBucket(this.s3Client(region), slug, environment, projectResourceTags(config))
 
     // The project's AWS Budget (infrastructure.budget), created, updated in
     // place, or removed with its declaration.
@@ -189,7 +189,7 @@ export class AwsDriver implements CloudDriver {
       let elasticIpAllocationId: string | undefined
       if (instance?.VpcId && matchesAwsProjectTags(instance.Tags, slug, environment)) {
         await this.ensureSecurityGroup(ec2, config, environment, instance.VpcId)
-        const address = await ensureElasticIp(ec2, slug, environment, first.id)
+        const address = await ensureElasticIp(ec2, slug, environment, first.id, projectResourceTags(config))
         publicIp = address.publicIp
         elasticIpAllocationId = address.allocationId
         await this.reconcileAlarms(config, environment, region, first.id)
@@ -212,7 +212,7 @@ export class AwsDriver implements CloudDriver {
 
     const { instanceId, running, profileName } = await this.launchBox(config, environment, region, deployBucketName, 'app')
     // A stable address that outlives this instance (stop/start, replacement).
-    const address = await ensureElasticIp(ec2, slug, environment, instanceId)
+    const address = await ensureElasticIp(ec2, slug, environment, instanceId, projectResourceTags(config))
     await this.reconcileAlarms(config, environment, region, instanceId)
     // Volumes are formatted and mounted on the box by the storage agent, which
     // needs the first boot (and its Bun) to have finished.
@@ -308,8 +308,10 @@ export class AwsDriver implements CloudDriver {
       TagSpecifications: [
         {
           ResourceType: 'instance',
-          Tags: [{ Key: 'Name', Value: `${slug}-${environment}-${role}` }, ...awsResourceTags(slug, environment, role)],
+          Tags: [{ Key: 'Name', Value: `${slug}-${environment}-${role}` }, ...awsResourceTags(slug, environment, role, projectResourceTags(config))],
         },
+        // The root volume too, so it is found (and costed) with its instance.
+        { ResourceType: 'volume', Tags: [{ Key: 'Name', Value: `${slug}-${environment}-${role}-root` }, ...awsResourceTags(slug, environment, 'root-volume', projectResourceTags(config))] },
       ],
     })
     const run = await this.launchWithProfileRetry(launch, profile.created)
@@ -340,7 +342,7 @@ export class AwsDriver implements CloudDriver {
       environment,
       strategy: options.strategy,
       launch: async () => {
-        const deployBucketName = await ensureStagingBucket(this.s3Client(region), config.project.slug, environment)
+        const deployBucketName = await ensureStagingBucket(this.s3Client(region), config.project.slug, environment, projectResourceTags(config))
         const { instanceId } = await this.launchBox(config, environment, region, deployBucketName, REPLACEMENT_ROLE)
         await this.waitForBoot(region, instanceId)
         return instanceId
@@ -407,7 +409,7 @@ export class AwsDriver implements CloudDriver {
     const declaredVolumes = resolveComputeVolumes(config, environment)
     const volumes = await planAwsVolumes(ec2, instance, slug, environment, declaredVolumes)
     plan.changes.push(...volumes.flatMap(volume => volume.actions.map(action => ({ resource: volume.declaration.name, action, detail: `${volume.declaration.size} GB at ${volume.declaration.mountPath}` }))))
-    const snapshotPolicies = await this.planSnapshotPolicies(region, slug, environment, declaredVolumes)
+    const snapshotPolicies = await this.planSnapshotPolicies(region, slug, environment, declaredVolumes, projectResourceTags(config))
     plan.changes.push(...snapshotPolicies.filter(policy => policy.action !== 'keep').map(policy => ({ resource: policy.volume, action: `snapshot-policy-${policy.action}`, detail: describeAwsSnapshotPolicyPlan(policy) })))
     if (compute?.deploymentStorage) plan.changes.push({ resource: compute.deploymentStorage.volume, action: 'place-deployments', detail: `Reconcile release directories on the volume; ${compute.deploymentStorage.migrateExisting ? 'verify and migrate existing files' : 'refuse nonempty directories'}` })
     if (compute?.persistentStorage) plan.changes.push({ resource: compute.persistentStorage.volume, action: 'place-persistent-data', detail: `Verify and migrate ${compute.persistentStorage.paths.length} persistent directories with declared writers stopped during cutover` })
@@ -418,9 +420,9 @@ export class AwsDriver implements CloudDriver {
       await ec2.modifyVolume({ VolumeId: rootVolumeId, Size: growRootTo })
       await this.runOnBox(region, instanceId, buildRootFilesystemGrowScript(growRootTo), 'ts-cloud grow root filesystem', 900)
     }
-    const mounted = await applyAwsVolumes(ec2, instance, slug, environment, volumes, this.sleep)
+    const mounted = await applyAwsVolumes(ec2, instance, slug, environment, volumes, this.sleep, projectResourceTags(config))
     // After the volumes exist and carry their Name tags, which the policies target.
-    await applyAwsSnapshotPolicies(this.dlmClient(region), this.iamClient(), slug, environment, snapshotPolicies)
+    await applyAwsSnapshotPolicies(this.dlmClient(region), this.iamClient(), slug, environment, snapshotPolicies, projectResourceTags(config))
     if (compute?.volumes || compute?.deploymentStorage) {
       const grown = volumes.filter(volume => volume.actions.includes('grow')).map(volume => ({ device: mounted.find(m => m.key === volume.declaration.key)!.device, size: volume.declaration.size }))
       await this.runOnBox(region, instanceId, [
@@ -445,10 +447,10 @@ export class AwsDriver implements CloudDriver {
    * policy with it; an account that refuses DLM reads there cannot have had
    * ts-cloud create a policy, so there is nothing to remove.
    */
-  private async planSnapshotPolicies(region: string, slug: string, environment: string, volumes: ReturnType<typeof resolveComputeVolumes>): Promise<AwsSnapshotPolicyPlan[]> {
+  private async planSnapshotPolicies(region: string, slug: string, environment: string, volumes: ReturnType<typeof resolveComputeVolumes>, extraTags: Record<string, string> = {}): Promise<AwsSnapshotPolicyPlan[]> {
     if (!volumes.length) return []
     try {
-      return await planAwsSnapshotPolicies(this.dlmClient(region), slug, environment, volumes)
+      return await planAwsSnapshotPolicies(this.dlmClient(region), slug, environment, volumes, extraTags)
     }
     catch (error) {
       if (!volumes.some(volume => volume.snapshots) && awsErrorIs(error, 'AccessDenied', 'UnauthorizedOperation', 'not authorized'))
@@ -516,7 +518,7 @@ export class AwsDriver implements CloudDriver {
         VpcId: vpcId,
         // Tagged so teardown can tell a group ts-cloud created from one it
         // merely found under the same name.
-        TagSpecifications: [{ ResourceType: 'security-group', Tags: awsResourceTags(slug, environment) }],
+        TagSpecifications: [{ ResourceType: 'security-group', Tags: awsResourceTags(slug, environment, 'app', projectResourceTags(config)) }],
       })
       groupId = created.GroupId
       if (!groupId) throw new Error(`CreateSecurityGroup returned no id for ${sgName}`)
@@ -545,7 +547,7 @@ export class AwsDriver implements CloudDriver {
     catch (error) {
       if (!(error instanceof UserDataTooLargeError)) throw error
       const key = awsBootstrapObjectKey(bootstrap)
-      await this.s3Client(region).putObject({ bucket, key, body: bootstrap, contentType: 'text/x-shellscript' })
+      await this.s3Client(region).putObject({ bucket, key, body: bootstrap, contentType: 'text/x-shellscript', tags: projectResourceTags(config) })
       return packAwsUserData(buildAwsBootstrapFetchStub(bucket, key, region))
     }
   }
@@ -559,8 +561,8 @@ export class AwsDriver implements CloudDriver {
     const slug = config.project.slug
     const monitoring = config.infrastructure?.compute?.monitoring
     const alarms = typeof monitoring === 'object' ? monitoring.alarms : undefined
-    const topicArn = alarms ? await ensureAlarmTopic(this.snsClient(region), slug, environment, alarms.notify) : undefined
-    const desired = alarms ? buildBoxAlarms({ slug, environment, region, instanceId, alarms, topicArn }) : []
+    const topicArn = alarms ? await ensureAlarmTopic(this.snsClient(region), slug, environment, alarms.notify, projectResourceTags(config)) : undefined
+    const desired = alarms ? buildBoxAlarms({ slug, environment, region, instanceId, alarms, topicArn, extraTags: projectResourceTags(config) }) : []
     await reconcileBoxAlarms(this.cloudWatchClient(region), slug, environment, desired)
   }
 
@@ -728,7 +730,7 @@ export class AwsDriver implements CloudDriver {
       // The lightweight path owns its staging bucket: make sure it exists
       // (a deploy from a checkout that never provisioned, or a bucket removed
       // by hand) rather than failing on a name nothing created.
-      bucket = await ensureStagingBucket(s3, options.config.project.slug, options.environment)
+      bucket = await ensureStagingBucket(s3, options.config.project.slug, options.environment, projectResourceTags(options.config))
     }
     if (!bucket) {
       throw new Error('No deployBucketName in stack outputs. Re-deploy infrastructure to add the staging bucket.')
@@ -739,6 +741,7 @@ export class AwsDriver implements CloudDriver {
       key: options.remoteKey,
       body: readFileSync(options.localPath),
       contentType: 'application/gzip',
+      tags: projectResourceTags(options.config),
     })
 
     return { artifactRef: `s3://${bucket}/${options.remoteKey}` }

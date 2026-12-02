@@ -36,20 +36,21 @@ function threshold(value: boolean | ServerAlarmThreshold | undefined, period: nu
 }
 
 /** The alarms config asks for, on `instanceId`, notifying `topicArn` when there is one. */
-export function buildBoxAlarms({ slug, environment, region, instanceId, alarms, topicArn }: {
+export function buildBoxAlarms({ slug, environment, region, instanceId, alarms, topicArn, extraTags = {} }: {
   slug: string
   environment: string
   region: string
   instanceId: string
   alarms: ServerAlarmsConfig
   topicArn?: string
+  extraTags?: Record<string, string>
 }): BoxAlarm[] {
   const prefix = boxAlarmPrefix(slug, environment)
   const notify = topicArn ? [topicArn] : []
   const common = {
     Namespace: 'AWS/EC2',
     Dimensions: [{ Name: 'InstanceId', Value: instanceId }],
-    Tags: awsResourceTags(slug, environment),
+    Tags: awsResourceTags(slug, environment, 'app', extraTags),
   }
   const result: BoxAlarm[] = []
 
@@ -119,7 +120,7 @@ export function buildBoxAlarms({ slug, environment, region, instanceId, alarms, 
 }
 
 /** The topic alarms notify: the configured one, or the project's own with its email subscriptions. */
-export async function ensureAlarmTopic(sns: AlarmTopicApi, slug: string, environment: string, notify: ServerAlarmsConfig['notify']): Promise<string | undefined> {
+export async function ensureAlarmTopic(sns: AlarmTopicApi, slug: string, environment: string, notify: ServerAlarmsConfig['notify'], extraTags: Record<string, string> = {}): Promise<string | undefined> {
   if (notify?.topicArn) return notify.topicArn
   const emails = notify?.emails ?? []
   if (!emails.length) return undefined
@@ -127,7 +128,7 @@ export async function ensureAlarmTopic(sns: AlarmTopicApi, slug: string, environ
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error(`monitoring.alarms.notify.emails: ${email} is not an email address`)
   }
   // CreateTopic is idempotent for the same name and attributes.
-  const { TopicArn } = await sns.createTopic({ Name: `${slug}-${environment}-alarms`, Tags: awsResourceTags(slug, environment) })
+  const { TopicArn } = await sns.createTopic({ Name: `${slug}-${environment}-alarms`, Tags: awsResourceTags(slug, environment, 'app', extraTags) })
   if (!TopicArn) throw new Error('CreateTopic returned no topic ARN')
   const { Subscriptions } = await sns.listSubscriptionsByTopic(TopicArn)
   const subscribed = new Set((Subscriptions ?? []).filter(s => s.Protocol === 'email').map(s => s.Endpoint?.toLowerCase()))

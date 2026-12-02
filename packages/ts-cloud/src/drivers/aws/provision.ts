@@ -244,13 +244,33 @@ export function awsSecurityGroupName(slug: string, environment: string): string 
  * vocabulary the instances are tagged with, so teardown can tell what it owns
  * from what it merely found.
  */
-export function awsResourceTags(slug: string, environment: string, role = 'app'): { Key: string; Value: string }[] {
+export function awsResourceTags(slug: string, environment: string, role = 'app', extra: Record<string, string> = {}): { Key: string; Value: string }[] {
   return [
     { Key: 'Project', Value: slug },
     { Key: 'Environment', Value: environment },
     { Key: 'Role', Value: role },
     { Key: 'ManagedBy', Value: 'ts-cloud' },
+    ...Object.entries(extra).map(([Key, Value]) => ({ Key, Value })),
   ]
+}
+
+const RESERVED_TAG = /^(?:Project|Environment|Role|ManagedBy|Name|ts-cloud:.*|aws:.*)$/i
+
+/**
+ * The validated `project.tags`: extra tags for every resource ts-cloud
+ * creates. Reserved keys and values AWS would refuse are rejected here,
+ * before anything is created half-tagged.
+ */
+export function projectResourceTags(config: { project: { tags?: Record<string, string> } }): Record<string, string> {
+  const tags = config.project.tags ?? {}
+  const entries = Object.entries(tags)
+  if (entries.length > 40) throw new Error('project.tags allows at most 40 tags (AWS allows 50 per resource; ts-cloud uses up to 10)')
+  for (const [key, value] of entries) {
+    if (RESERVED_TAG.test(key)) throw new Error(`project.tags.${key} is reserved for ts-cloud or AWS`)
+    if (!/^[\p{L}\p{N}\s_.:/=+\-@]{1,128}$/u.test(key)) throw new Error(`project.tags key ${JSON.stringify(key)} is not a valid AWS tag key`)
+    if (typeof value !== 'string' || !/^[\p{L}\p{N}\s_.:/=+\-@]{0,256}$/u.test(value)) throw new Error(`project.tags.${key} is not a valid AWS tag value`)
+  }
+  return { ...tags }
 }
 
 /** Whether a resource's tags mark it as belonging to this project and environment. */

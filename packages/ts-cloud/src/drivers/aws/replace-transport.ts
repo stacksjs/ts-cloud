@@ -26,7 +26,7 @@ import type { MountedComputeVolume } from '../shared/compute-storage'
 import type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ResolvedReplaceStrategy } from '../shared/replace-deploy'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { ensureElasticIp } from './elastic-ip'
-import { awsEbsSettings, awsResourceTags, matchesAwsProjectTags } from './provision'
+import { awsEbsSettings, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { AWS_SNAPSHOT_OF_TAG } from './volume-snapshots'
 import { AWS_VOLUME_KEY_TAG, awsVolumeDevicePath, freeDeviceName, waitForVolume } from './volumes'
 
@@ -99,6 +99,7 @@ function tagOf(tags: Array<{ Key?: string, Value?: string }> | undefined, key: s
 export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTransport {
   const { ec2, config, environment } = deps
   const slug = config.project.slug
+  const extraTags = projectResourceTags(config)
   const declared = resolveComputeVolumes(config, environment as any)
   const compute = config.infrastructure?.compute
   const declaration = (key: string) => {
@@ -211,7 +212,7 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
           { Key: 'Name', Value: `${volume.name}-replacement` },
           { Key: AWS_VOLUME_KEY_TAG, Value: volume.key },
           { Key: AWS_REPLACE_OF_TAG, Value: volume.name },
-          ...awsResourceTags(slug, environment, 'volume'),
+          ...awsResourceTags(slug, environment, 'volume', extraTags),
         ] }],
       })
       if (!created.VolumeId) throw new Error(`CreateVolume returned no id restoring ${volume.name}`)
@@ -242,7 +243,7 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
     },
 
     switchAddress: async (target) => {
-      await ensureElasticIp(ec2, slug, environment, target.id)
+      await ensureElasticIp(ec2, slug, environment, target.id, extraTags)
       const others = [...await projectInstances('app'), ...await projectInstances(REPLACEMENT_ROLE), ...await projectInstances(STANDBY_ROLE)]
         .map(instance => instance.InstanceId)
         .filter((id): id is string => !!id && id !== target.id)

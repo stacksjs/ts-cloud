@@ -15,7 +15,7 @@
  */
 import type { CloudConfig } from '@ts-cloud/core'
 import type { IAMClient } from '../../aws/iam'
-import { awsErrorIs, awsResourceTags, matchesAwsProjectTags } from './provision'
+import { awsErrorIs, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { awsStagingBucketName } from './staging-bucket'
 
 export const SSM_CORE_POLICY_ARN = 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
@@ -94,7 +94,7 @@ export interface EnsureBoxProfileResult {
 export async function ensureBoxInstanceProfile(iam: BoxIamApi, config: CloudConfig, environment: string): Promise<EnsureBoxProfileResult> {
   const slug = config.project.slug
   const name = awsBoxRoleName(slug, environment)
-  const tags = awsResourceTags(slug, environment)
+  const tags = awsResourceTags(slug, environment, 'app', projectResourceTags(config))
 
   let roleExists = true
   try {

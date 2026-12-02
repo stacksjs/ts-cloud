@@ -399,6 +399,16 @@ export interface ProjectConfig {
   slug: string
   region: string
   /**
+   * Extra tags on every AWS resource ts-cloud creates for this project:
+   * instances and their root volumes, data volumes, snapshots, Elastic IPs,
+   * security groups, key pairs, IAM roles and instance profiles, DLM policies,
+   * alarms, SNS topics and the staging bucket. For cost allocation, or to find
+   * everything a project made. Keys ts-cloud uses itself (`Project`,
+   * `Environment`, `Role`, `ManagedBy`, `Name`, `ts-cloud:*`) and `aws:*` are
+   * reserved.
+   */
+  tags?: Record<string, string>
+  /**
    * Override the main CloudFormation stack name.
    * Default: `{slug}-{environment}` (e.g. `pantry-production`).
    */

@@ -32,7 +32,7 @@ import type { CloudConfig, JobMachineConfig, NotificationsConfig } from '@ts-clo
 import type { EC2Client, Instance } from '../../aws/ec2'
 import type { SendNotificationsOptions } from '../shared/notifications'
 import { sendNotifications } from '../shared/notifications'
-import { ubuntuImageParameter } from './provision'
+import { projectResourceTags, ubuntuImageParameter } from './provision'
 
 export const JOB_TAG = 'ts-cloud:job'
 export const JOB_RUN_TAG = 'ts-cloud:job-run'
@@ -50,6 +50,8 @@ export interface ResolvedJobMachine {
   maxAgeHours: number
   silenceMinutes: number
   env: Record<string, string>
+  /** `project.tags`, on the instance, its volume, key pair and security group. */
+  extraTags: Record<string, string>
 }
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/
@@ -96,6 +98,7 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
     maxAgeHours,
     silenceMinutes,
     env: { ...job.env },
+    extraTags: projectResourceTags(config),
   }
 }
 
@@ -295,6 +298,7 @@ function tags(job: ResolvedJobMachine, runId: string): Array<{ Key: string, Valu
     { Key: JOB_TAG, Value: job.name },
     { Key: JOB_RUN_TAG, Value: runId },
     { Key: 'ManagedBy', Value: 'ts-cloud' },
+    ...Object.entries(job.extraTags).map(([Key, Value]) => ({ Key, Value })),
   ]
 }
 

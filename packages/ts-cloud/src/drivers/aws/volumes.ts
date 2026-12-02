@@ -94,7 +94,7 @@ export async function waitForVolume(ec2: AwsVolumeApi, volumeId: string, ready: 
   throw new Error(`Volume ${volumeId} did not become ${what} in time`)
 }
 
-export async function applyAwsVolumes(ec2: AwsVolumeApi, instance: Instance, slug: string, environment: string, plans: AwsVolumePlan[], sleep: (ms: number) => Promise<void>): Promise<MountedComputeVolume[]> {
+export async function applyAwsVolumes(ec2: AwsVolumeApi, instance: Instance, slug: string, environment: string, plans: AwsVolumePlan[], sleep: (ms: number) => Promise<void>, extraTags: Record<string, string> = {}): Promise<MountedComputeVolume[]> {
   const instanceId = instance.InstanceId!
   const zone = instance.Placement?.AvailabilityZone
   const taken = new Set<string>()
@@ -112,7 +112,7 @@ export async function applyAwsVolumes(ec2: AwsVolumeApi, instance: Instance, slu
           Tags: [
             { Key: 'Name', Value: plan.declaration.name },
             { Key: AWS_VOLUME_KEY_TAG, Value: plan.declaration.key },
-            ...awsResourceTags(slug, environment, 'volume'),
+            ...awsResourceTags(slug, environment, 'volume', extraTags),
           ],
         }],
       })

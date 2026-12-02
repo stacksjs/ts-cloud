@@ -38,7 +38,7 @@ export function stagingLifecycleRules(): Parameters<S3Client['putBucketLifecycle
  * Idempotent: an existing bucket of ours is reused, and re-applying the
  * settings is what makes a changed expiry reach it.
  */
-export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, environment: string): Promise<string> {
+export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, environment: string, extraTags: Record<string, string> = {}): Promise<string> {
   const bucket = awsStagingBucketName(slug, environment)
   let exists: boolean
   try {
@@ -67,7 +67,7 @@ export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, en
   }
   await s3.putPublicAccessBlock(bucket, { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
   await s3.putBucketEncryption(bucket, 'AES256')
-  await s3.putBucketTagging(bucket, awsResourceTags(slug, environment, 'deploy'))
+  await s3.putBucketTagging(bucket, awsResourceTags(slug, environment, 'deploy', extraTags))
   await s3.putBucketLifecycleConfiguration(bucket, stagingLifecycleRules())
   return bucket
 }

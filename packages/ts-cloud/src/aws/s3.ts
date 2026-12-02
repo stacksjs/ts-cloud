@@ -405,8 +405,13 @@ export class S3Client {
     cacheControl?: string
     contentType?: string
     metadata?: Record<string, string>
+    /** Object tags (`x-amz-tagging`). */
+    tags?: Record<string, string>
   }): Promise<void> {
     const headers: Record<string, string> = {}
+
+    if (options.tags && Object.keys(options.tags).length)
+      headers['x-amz-tagging'] = new URLSearchParams(options.tags).toString()
 
     if (options.acl) {
       headers['x-amz-acl'] = options.acl

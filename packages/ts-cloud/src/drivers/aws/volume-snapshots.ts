@@ -25,7 +25,7 @@ export const AWS_DLM_DEFAULT_ROLE = 'AWSDataLifecycleManagerDefaultRole'
 export const AWS_DLM_SERVICE_POLICY_ARN = 'arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole'
 
 /** The `PolicyDetails` DLM is given for one snapshotted volume. */
-export function buildAwsSnapshotPolicyDetails(volume: ResolvedComputeVolume, slug: string, environment: string): DlmPolicyDetails {
+export function buildAwsSnapshotPolicyDetails(volume: ResolvedComputeVolume, slug: string, environment: string, extraTags: Record<string, string> = {}): DlmPolicyDetails {
   if (!volume.snapshots) throw new Error(`compute.volumes.${volume.key} declares no snapshots`)
   const { timing, retention } = resolveVolumeSnapshots(volume.key, volume.snapshots)
   return {
@@ -40,6 +40,7 @@ export function buildAwsSnapshotPolicyDetails(volume: ResolvedComputeVolume, slu
         { Key: 'Project', Value: slug },
         { Key: 'Environment', Value: environment },
         { Key: AWS_SNAPSHOT_OF_TAG, Value: volume.name },
+        ...Object.entries(extraTags).map(([Key, Value]) => ({ Key, Value })),
       ],
       CreateRule: timing.kind === 'interval'
         ? { Interval: timing.everyHours, IntervalUnit: 'HOURS', Times: [timing.at] }
@@ -74,7 +75,7 @@ function projection(details: DlmPolicyDetails | undefined): string {
 }
 
 /** What each declared, or formerly declared, volume's policy needs. */
-export async function planAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, slug: string, environment: string, volumes: ResolvedComputeVolume[]): Promise<AwsSnapshotPolicyPlan[]> {
+export async function planAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, slug: string, environment: string, volumes: ResolvedComputeVolume[], extraTags: Record<string, string> = {}): Promise<AwsSnapshotPolicyPlan[]> {
   const existing = new Map<string, DlmPolicySummary>()
   for (const summary of await dlm.getLifecyclePolicies()) {
     const volume = ours(summary, slug, environment)
@@ -84,7 +85,7 @@ export async function planAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, slug: s
   }
   const plans: AwsSnapshotPolicyPlan[] = []
   for (const volume of volumes.filter(volume => volume.snapshots)) {
-    const details = buildAwsSnapshotPolicyDetails(volume, slug, environment)
+    const details = buildAwsSnapshotPolicyDetails(volume, slug, environment, extraTags)
     const current = existing.get(volume.name)
     existing.delete(volume.name)
     if (!current) {
@@ -109,7 +110,7 @@ export function describeAwsSnapshotPolicyPlan(plan: AwsSnapshotPolicyPlan): stri
 }
 
 /** The role DLM runs as, created with AWS's managed service policy when missing. */
-export async function ensureAwsDlmRole(iam: AwsSnapshotRoleApi): Promise<string> {
+export async function ensureAwsDlmRole(iam: AwsSnapshotRoleApi, extraTags: Record<string, string> = {}): Promise<string> {
   try {
     const role = await iam.getRole({ RoleName: AWS_DLM_DEFAULT_ROLE })
     if (role.Arn) return role.Arn
@@ -124,15 +125,16 @@ export async function ensureAwsDlmRole(iam: AwsSnapshotRoleApi): Promise<string>
       Statement: [{ Effect: 'Allow', Principal: { Service: 'dlm.amazonaws.com' }, Action: 'sts:AssumeRole' }],
     }),
     Description: 'Lets Amazon Data Lifecycle Manager create and prune EBS snapshots (created by ts-cloud)',
+    Tags: [{ Key: 'ManagedBy', Value: 'ts-cloud' }, ...Object.entries(extraTags).map(([Key, Value]) => ({ Key, Value }))],
   })
   await iam.attachRolePolicy({ RoleName: AWS_DLM_DEFAULT_ROLE, PolicyArn: AWS_DLM_SERVICE_POLICY_ARN })
   return role.Arn
 }
 
 /** Apply a plan from {@link planAwsSnapshotPolicies}. Deleting a policy never deletes snapshots. */
-export async function applyAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, iam: AwsSnapshotRoleApi, slug: string, environment: string, plans: AwsSnapshotPolicyPlan[]): Promise<void> {
+export async function applyAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, iam: AwsSnapshotRoleApi, slug: string, environment: string, plans: AwsSnapshotPolicyPlan[], extraTags: Record<string, string> = {}): Promise<void> {
   const writes = plans.filter(plan => plan.action === 'create' || plan.action === 'update')
-  const roleArn = writes.length ? await ensureAwsDlmRole(iam) : ''
+  const roleArn = writes.length ? await ensureAwsDlmRole(iam, extraTags) : ''
   for (const plan of plans) {
     if (plan.action === 'delete') {
       await dlm.deleteLifecyclePolicy(plan.policyId!)
@@ -146,7 +148,7 @@ export async function applyAwsSnapshotPolicies(dlm: AwsSnapshotPolicyApi, iam: A
       PolicyDetails: plan.details!,
     }
     if (plan.action === 'create')
-      await dlm.createLifecyclePolicy({ ...input, Tags: { Project: slug, Environment: environment, [AWS_SNAPSHOT_OF_TAG]: plan.volume } })
+      await dlm.createLifecyclePolicy({ ...input, Tags: { ...extraTags, Project: slug, Environment: environment, [AWS_SNAPSHOT_OF_TAG]: plan.volume } })
     else
       await dlm.updateLifecyclePolicy(plan.policyId!, input)
   }
