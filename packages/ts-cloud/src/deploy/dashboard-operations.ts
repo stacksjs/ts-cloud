@@ -273,7 +273,7 @@ export async function runDashboardOperation(
     }
   }
 
-  const ctx = { driver, slug, environment, role: 'app' as const }
+  const ctx = { driver, slug, environment, role: 'app' as const, region: config.project.region }
 
   if (operation.group === 'deploy') {
     const to = options.to && /^[A-Za-z0-9._-]+$/.test(options.to) ? options.to : undefined
@@ -285,7 +285,7 @@ export async function runDashboardOperation(
     return fromComputeOps(operation.id, 'db restore', r)
   }
 
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app' })
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', region: config.project.region })
   if (!targets.length)
     return { operation: operation.id, ok: false, error: 'No app server target was found for this environment.' }
 
@@ -316,6 +316,7 @@ export async function runDashboardOperation(
     commands,
     comment: `ts-cloud dashboard:${operation.id}`,
     tags: { Project: slug, Environment: environment, Role: 'app' },
+    region: config.project.region,
   })
   return {
     operation: operation.id,
@@ -352,7 +353,7 @@ export async function runServerShellCommand(
   }
 
   const slug = config.project.slug
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app' })
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', region: config.project.region })
   if (!targets.length)
     return { operation: 'command', ok: false, error: 'No app server target was found for this environment.' }
 
@@ -361,6 +362,7 @@ export async function runServerShellCommand(
     commands: ['set -o pipefail', trimmed],
     comment: 'ts-cloud dashboard:command',
     tags: { Project: slug, Environment: environment, Role: 'app' },
+    region: config.project.region,
   })
   return {
     operation: 'command',

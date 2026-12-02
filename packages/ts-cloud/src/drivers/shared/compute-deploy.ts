@@ -109,6 +109,11 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`
 }
 
+/** Region the cloud config names, for drivers that route by region (AWS). */
+function configRegion(config: CloudConfig): string | undefined {
+  return config.project.region
+}
+
 /**
  * Deploy a single site release tarball to compute targets via the active driver.
  */
@@ -121,6 +126,7 @@ export async function deploySiteRelease(
 
   const remoteKey = `releases/${siteName}/${sha}.tar.gz`
   const stackName = resolveProjectStackName(config, environment)
+  const region = configRegion(config)
   const outputs = await driver.getComputeOutputs({ config, environment })
 
   const targets = await driver.findComputeTargets({
@@ -128,6 +134,7 @@ export async function deploySiteRelease(
     environment,
     role: 'app',
     stackName,
+    region,
   })
 
   if (targets.length === 0) {
@@ -267,11 +274,12 @@ export async function deploySiteRelease(
       ],
       comment: `ts-cloud deploy ${slug}/${siteName}@${sha}`,
       tags: { Project: slug, Environment: environment, Role: 'app' },
+      region,
     })
 
     const notifications = resolveNotifications(config.notifications, site.notifications)
     if (!phpResult.success) {
-      await cleanUpAfterFailedDeploy(driver, targets, hostCleanup, logger)
+      await cleanUpAfterFailedDeploy(driver, targets, hostCleanup, logger, region)
       await sendNotifications(
         notifications,
         'deploy-failed',
@@ -428,10 +436,11 @@ export async function deploySiteRelease(
       Environment: environment,
       Role: 'app',
     },
+    region,
   })
 
   if (!result.success) {
-    await cleanUpAfterFailedDeploy(driver, targets, hostCleanup, logger)
+    await cleanUpAfterFailedDeploy(driver, targets, hostCleanup, logger, region)
     return {
       success: false,
       error: result.error || 'Remote deploy failed',
@@ -458,10 +467,11 @@ async function cleanUpAfterFailedDeploy(
   targets: Parameters<CloudDriver['runRemoteDeploy']>[0]['targets'],
   commands: string[],
   logger: ComputeDeployLogger,
+  region?: string,
 ): Promise<void> {
   if (commands.length === 0) return
   try {
-    const cleanup = await driver.runRemoteDeploy({ targets, commands, comment: 'ts-cloud host cleanup after failed deploy' })
+    const cleanup = await driver.runRemoteDeploy({ targets, commands, comment: 'ts-cloud host cleanup after failed deploy', region })
     if (!cleanup.success) logger.warn(`Host cleanup after the failed deploy did not complete: ${cleanup.error || 'unknown error'}`)
   } catch (error) {
     logger.warn(`Host cleanup after the failed deploy did not run: ${(error as Error).message}`)
@@ -599,9 +609,10 @@ async function reconcileManagementDashboardServices(
 ): Promise<boolean> {
   const { config, environment } = options
   const slug = config.project.slug
+  const region = configRegion(config)
   const configuredSites = options.rpxConfig?.sites ?? config.sites ?? {}
   const stackName = resolveProjectStackName(config, environment)
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName })
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName, region })
   if (targets.length === 0) return true
 
   const result = await driver.runRemoteDeploy({
@@ -620,6 +631,7 @@ async function reconcileManagementDashboardServices(
       Environment: environment,
       Role: 'app',
     },
+    region,
   })
   if (!result.success) {
     logger.error(`Management dashboard reconciliation failed: ${result.error || 'unknown error'}`)
@@ -706,8 +718,9 @@ async function preflightAttachedHostServices(
   if (declared.length === 0) return true
 
   const slug = config.project.slug
+  const region = configRegion(config)
   const stackName = resolveProjectStackName(config, environment)
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName })
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName, region })
   // No targets: the site deploy itself reports that error authoritatively.
   if (targets.length === 0) return true
 
@@ -716,6 +729,7 @@ async function preflightAttachedHostServices(
     commands: buildManagedServicesProbeScript(declared, config.infrastructure?.compute?.managedServices),
     comment: `ts-cloud preflight managed services ${slug}`,
     tags: { Project: slug, Environment: environment, Role: 'app' },
+    region,
   })
   if (!result.success) {
     // The probe itself failing says nothing about the services. Deploy on and
@@ -772,12 +786,14 @@ async function ensureComputeDatabase(
   if (commands.length === 0) return true
 
   const slug = config.project.slug
+  const region = configRegion(config)
   const stackName = resolveProjectStackName(config, environment)
   const targets = await driver.findComputeTargets({
     slug,
     environment,
     role: 'app',
     stackName,
+    region,
   })
   if (targets.length === 0) {
     // No targets: the site deploy itself reports that error authoritatively.
@@ -794,6 +810,7 @@ async function ensureComputeDatabase(
       Environment: environment,
       Role: 'app',
     },
+    region,
   })
   if (!result.success) {
     logger.error(`Ensuring database '${database?.name}' failed: ${result.error || 'unknown error'}`)
@@ -1013,6 +1030,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
 
   const sites = routeSource.sites || {}
   const slug = config.project.slug
+  const region = configRegion(config)
   const stackName = resolveProjectStackName(config, environment)
 
   // Fleet path. Running the app-target provision script here (the old
@@ -1024,6 +1042,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
     environment,
     role: 'lb',
     stackName,
+    region,
   })
   if (lbTargets.length > 0) {
     const appTargets = await driver.findComputeTargets({
@@ -1031,6 +1050,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
       environment,
       role: 'app',
       stackName,
+      region,
     })
     const appBoxes: RpxLbAppBox[] = appTargets.map((t) => ({ privateIp: t.privateIp, publicIp: t.publicIp }))
     const lbConfig = buildRpxLbConfig(sites, appBoxes, { proxy, slug, holdPublicTls: options.holdPublicTls })
@@ -1053,6 +1073,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
         Environment: environment,
         Role: 'lb',
       },
+      region,
     })
 
     if (!result.success) {
@@ -1079,6 +1100,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
     environment,
     role: 'app',
     stackName,
+    region,
   })
   if (targets.length === 0) {
     logger.warn('rpx gateway: no compute targets found — skipping gateway reload.')
@@ -1118,6 +1140,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
       Environment: environment,
       Role: 'app',
     },
+    region,
   })
 
   if (!result.success) {
@@ -1149,12 +1172,13 @@ export async function renewRpxCertificates(
   if (certDomains.length === 0) return true
 
   const slug = config.project.slug
+  const region = configRegion(config)
   const stackName = resolveProjectStackName(config, environment)
   let role: 'lb' | 'app' = 'lb'
-  let targets = await driver.findComputeTargets({ slug, environment, role, stackName })
+  let targets = await driver.findComputeTargets({ slug, environment, role, stackName, region })
   if (targets.length === 0) {
     role = 'app'
-    targets = await driver.findComputeTargets({ slug, environment, role, stackName })
+    targets = await driver.findComputeTargets({ slug, environment, role, stackName, region })
   }
   if (targets.length === 0) {
     logger.warn('rpx TLS: no gateway targets found - skipping certificate issuance.')
@@ -1186,6 +1210,7 @@ export async function renewRpxCertificates(
       Environment: environment,
       Role: role,
     },
+    region,
   })
   if (!result.success) {
     logger.error(`rpx TLS issuance failed: ${result.error || 'unknown error'}`)

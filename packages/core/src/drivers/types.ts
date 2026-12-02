@@ -131,6 +131,13 @@ export interface RunRemoteDeployOptions {
   /** Positive integer deadline on the host. SSH/Hetzner/LocalBox require GNU timeout. */
   timeoutSeconds?: number
   tags?: Record<string, string>
+  /**
+   * Region to run in, for drivers that have one. Defaults to the driver's own.
+   * A caller that resolved the region from config passes it here, so SSM (and
+   * anything else the deploy touches) cannot disagree with where the instances
+   * were found.
+   */
+  region?: string
 }
 
 /**

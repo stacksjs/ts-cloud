@@ -718,7 +718,11 @@ export class AwsDriver implements CloudDriver {
   }
 
   async runRemoteDeploy(options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {
-    return this.runSsm(this.region, options)
+    // A caller that resolved the region from config passes it; otherwise the
+    // driver's own region stands in. Without this, a driver whose region
+    // differs from `config.project.region` would SendCommand in one region
+    // while provision, lookup, and teardown act on another.
+    return this.runSsm(options.region ?? this.region, options)
   }
 
   private async runSsm(region: string, options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {

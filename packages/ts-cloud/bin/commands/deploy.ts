@@ -1178,7 +1178,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         const driver = createCloudDriver({ config })
         for (const [siteName, declared] of selected) {
           const result = await rollbackComputeSite(
-            { driver, slug: config.project.slug, environment, attachTo: config.cloud?.attachTo, stackName: resolveProjectStackName(config, environment), logger: cli },
+            { driver, slug: config.project.slug, environment, attachTo: config.cloud?.attachTo, stackName: resolveProjectStackName(config, environment), region: config.project.region, logger: cli },
             { siteName, to: options?.to, dryRun: options?.dryRun, onlyIfLive: options?.onlyIfLive, site: declared },
           )
           for (const inst of result.perInstance || [])
@@ -1211,7 +1211,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         }
         const { getComputeDeployHistory } = await import('../../src/drivers/shared/compute-ops')
         const result = await getComputeDeployHistory(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
           { siteName, limit: Number.parseInt(options?.limit || '20', 10) || 20 },
         )
         if (!result.success) {
@@ -1246,7 +1246,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         const lines = readFileSync(script, 'utf8').split('\n')
         const { runComputeRecipe } = await import('../../src/drivers/shared/compute-ops')
         const result = await runComputeRecipe(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
           { name, script: lines, user: options?.user },
         )
         for (const inst of result.perInstance || []) {
@@ -1273,7 +1273,7 @@ https://console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/stac
         const environment = (options?.env || 'production') as 'production' | 'staging' | 'development'
         const { restoreDatabaseBackup } = await import('../../src/drivers/shared/compute-ops')
         const result = await restoreDatabaseBackup(
-          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, logger: cli },
+          { driver: createCloudDriver({ config }), slug: config.project.slug, environment, region: config.project.region, logger: cli },
           { database: resolveAppDatabase(config), from },
         )
         for (const inst of result.perInstance || [])

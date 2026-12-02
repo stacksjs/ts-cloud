@@ -37,6 +37,8 @@ export interface ComputeOpsContext {
   environment: EnvironmentType
   attachTo?: string
   stackName?: string
+  /** Region the cloud config names, for drivers that route by region (AWS). */
+  region?: string
   /** Target role label. @default 'app' */
   role?: string
   logger?: ComputeOpsLogger
@@ -56,6 +58,7 @@ async function findTargets(ctx: ComputeOpsContext) {
     role: ctx.role || 'app',
     attachTo: ctx.attachTo,
     stackName: ctx.stackName,
+    region: ctx.region,
   })
   return targets
 }
@@ -92,6 +95,7 @@ export async function rollbackComputeSite(
       commands: ['set -uo pipefail', ...guard, ...buildRollbackPlanScript(paths, options.to ? { to: options.to } : {})],
       comment: `ts-cloud rollback plan ${ctx.slug}/${options.siteName}`,
       tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+      region: ctx.region,
     })
     return { success: plan.success, error: plan.error, perInstance: plan.perInstance }
   }
@@ -125,6 +129,7 @@ export async function rollbackComputeSite(
     commands,
     comment: `ts-cloud rollback ${ctx.slug}/${options.siteName}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+    region: ctx.region,
   })
   if (!result.success) logger.error(`Rollback failed: ${result.error || 'unknown error'}`)
   else logger.success(`Rolled back ${options.siteName}.`)
@@ -167,6 +172,7 @@ export async function getComputeDeployHistory(
     commands,
     comment: `ts-cloud deploy:history ${ctx.slug}/${options.siteName}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+    region: ctx.region,
   })
   return { success: result.success, error: result.error, perInstance: result.perInstance }
 }
@@ -191,6 +197,7 @@ export async function runComputeRecipe(
     commands: buildServerRecipeScript({ name: options.name, script: options.script, user: options.user }),
     comment: `ts-cloud recipe ${options.name}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+    region: ctx.region,
   })
   if (!result.success) logger.error(`Recipe '${options.name}' failed: ${result.error || 'unknown error'}`)
   else logger.success(`Recipe '${options.name}' completed.`)
@@ -220,6 +227,7 @@ export async function restoreDatabaseBackup(
     commands: buildBackupRestoreScript(options.database, { from: options.from }),
     comment: `ts-cloud db:restore ${ctx.slug}/${options.database.name}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+    region: ctx.region,
   })
   if (!result.success) logger.error(`Restore failed: ${result.error || 'unknown error'}`)
   else logger.success(`Restored ${options.database.name}.`)
