@@ -168,7 +168,7 @@ export const PANTRY_REGISTRY_URL = 'https://registry.pantry.dev'
  * Best effort on anything else: a host without python3, or a registry that
  * cannot be reached, skips the check with a notice and the install decides.
  */
-export function buildPantryPlatformPreflightScript(specs: readonly PantrySpec[]): string[] {
+export function buildPantryPlatformPreflightScript(specs: readonly string[]): string[] {
   const unique = [...new Set(specs)]
   if (unique.length === 0) return []
   for (const spec of unique) {

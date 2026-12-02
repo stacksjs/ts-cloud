@@ -135,6 +135,6 @@ describe('buildPantryPlatformPreflightScript', () => {
 
   it('rejects malformed specs and emits nothing for none', () => {
     expect(buildPantryPlatformPreflightScript([])).toEqual([])
-    expect(() => buildPantryPlatformPreflightScript(['bad spec;rm' as any])).toThrow()
+    expect(() => buildPantryPlatformPreflightScript(['bad spec;rm'])).toThrow()
   })
 })
