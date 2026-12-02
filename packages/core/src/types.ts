@@ -4629,6 +4629,13 @@ export interface VitessServiceConfig {
  * pending rather than restarting the database under the running release.
  */
 export interface PostgresServiceConfig {
+  /**
+   * Exact Pantry release of `postgresql.org` to install (e.g. `'18.7'`).
+   * Defaults to the release ts-cloud is tested against, so a box provisioned
+   * later gets the same major as the ones before it. A deploy refuses to move
+   * an existing box to another major in place and explains the
+   * dump-and-restore path instead.
+   */
   version?: string
   settings?: Record<string, string | number | boolean>
 }
@@ -4690,6 +4697,7 @@ export interface ComputeServicesConfig {
   mysql?: boolean | { version?: string }
   mariadb?: boolean | { version?: string }
   postgres?: boolean | PostgresServiceConfig
+  /** `version`: exact Pantry release of `redis.io`; defaults to the tested one. */
   redis?: boolean | { version?: string }
   memcached?: boolean | { version?: string }
   meilisearch?: boolean | { version?: string }

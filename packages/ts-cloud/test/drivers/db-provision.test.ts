@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'bun:test'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildDatabaseSetupScript,
   buildManagedDbEnv,
+  buildPostgresMajorGuardScript,
   buildServicesProvisionScript,
+  DEFAULT_POSTGRES_VERSION,
+  DEFAULT_REDIS_VERSION,
   isLocalDatabase,
+  managedServicePackages,
   pgAdminCommand,
 } from '../../src/drivers/shared/db-provision'
 
 describe('buildServicesProvisionScript', () => {
   it('installs and enables the requested engines via pantry', () => {
     const script = buildServicesProvisionScript({ mysql: true, redis: true }).join('\n')
-    expect(script).toContain("pantry install 'mysql.com@8.0.43' 'redis.io'")
+    expect(script).toContain("pantry install 'mysql.com@8.0.43' 'redis.io@8.12.0'")
     expect(script).toContain("pantry enable 'mysql'")
     expect(script).toContain("pantry start 'mysql'")
     expect(script).toContain("pantry start 'redis'")
@@ -19,13 +26,94 @@ describe('buildServicesProvisionScript', () => {
 
   it('installs postgres + meilisearch when requested', () => {
     const script = buildServicesProvisionScript({ postgres: true, meilisearch: { version: '1.6' } }).join('\n')
-    expect(script).toContain("pantry install 'postgresql.org' 'meilisearch.com'")
+    expect(script).toContain("pantry install 'postgresql.org@18.7' 'meilisearch.com'")
     expect(script).toContain("pantry start 'postgres'")
     expect(script).toContain("pantry start 'meilisearch'")
   })
 
   it('emits nothing for an empty config', () => {
     expect(buildServicesProvisionScript({})).toEqual([])
+  })
+})
+
+describe('Postgres and Redis version pins', () => {
+  it('pins the tested releases by default, so a later box gets the same major', () => {
+    expect(DEFAULT_POSTGRES_VERSION).toBe('18.7')
+    expect(DEFAULT_REDIS_VERSION).toBe('8.12.0')
+    const script = buildServicesProvisionScript({ postgres: true, redis: true }).join('\n')
+    expect(script).toContain("pantry install 'postgresql.org@18.7' 'redis.io@8.12.0'")
+    expect(managedServicePackages({ postgres: { settings: {} }, redis: {} })).toEqual(['postgresql.org@18.7', 'redis.io@8.12.0'])
+  })
+
+  it('passes a declared exact release to Pantry and the architecture preflight', () => {
+    const services = { postgres: { version: '18.6.1' }, redis: { version: '8.10.2' } }
+    expect(buildServicesProvisionScript(services).join('\n')).toContain("pantry install 'postgresql.org@18.6.1' 'redis.io@8.10.2'")
+    expect(managedServicePackages(services)).toEqual(['postgresql.org@18.6.1', 'redis.io@8.10.2'])
+  })
+
+  it('rejects anything but an exact release', () => {
+    for (const version of ['18', 'latest', '^18', '18.7;whoami', '']) {
+      expect(() => buildServicesProvisionScript({ postgres: { version } })).toThrow('managedServices.postgres.version must be an exact release')
+      expect(() => buildServicesProvisionScript({ redis: { version } })).toThrow('managedServices.redis.version must be an exact release')
+    }
+  })
+
+  it('guards the install with the major-upgrade check only when Postgres is declared', () => {
+    const script = buildServicesProvisionScript({ postgres: true, redis: true }).join('\n')
+    expect(script.indexOf('server_version_num')).toBeGreaterThan(-1)
+    expect(script.indexOf('server_version_num')).toBeLessThan(script.indexOf('pantry install'))
+    expect(buildServicesProvisionScript({ redis: true }).join('\n')).not.toContain('server_version_num')
+  })
+})
+
+/**
+ * Run the generated guard in bash against a fake Pantry root. `psql` answers
+ * with a fixture server version, or fails as a stopped server does.
+ */
+function runMajorGuard(version: string, box: { serverVersionNum?: string, installed?: string[] }): { code: number, stderr: string } {
+  const root = mkdtempSync(join(tmpdir(), 'ts-cloud-pg-guard-'))
+  try {
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    const command = (name: string, body: string): void => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`)
+      chmodSync(join(bin, name), 0o755)
+    }
+    command('pantry', 'exit 0')
+    command('psql', box.serverVersionNum ? `echo ${box.serverVersionNum}` : 'echo "could not connect to server" >&2; exit 2')
+    for (const release of box.installed ?? []) mkdirSync(join(root, 'opt/pantry/pantry/postgresql.org', `v${release}`), { recursive: true })
+    const script = buildPostgresMajorGuardScript(version).join('\n').replaceAll('/opt/pantry', join(root, 'opt/pantry'))
+    const result = Bun.spawnSync(['bash', '-c', `set -euo pipefail\n${script}`], { env: { PATH: `${bin}:/usr/bin:/bin` }, stdout: 'pipe', stderr: 'pipe' })
+    return { code: result.exitCode ?? -1, stderr: result.stderr.toString() }
+  }
+  finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+describe('PostgreSQL major-upgrade guard', () => {
+  it('passes a fresh box and a box already on the wanted major', () => {
+    expect(runMajorGuard('18.7', {}).code).toBe(0)
+    expect(runMajorGuard('18.7', { serverVersionNum: '180006', installed: ['18.6'] }).code).toBe(0)
+    expect(runMajorGuard('18.7', { installed: ['18.6'] }).code).toBe(0)
+  })
+
+  it('refuses an in-place major upgrade reported by the running server and explains dump and restore', () => {
+    const result = runMajorGuard('19.0', { serverVersionNum: '180007', installed: ['18.7'] })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('PostgreSQL 18 runs on this box and managedServices.postgres.version asks for 19.0 (major 19)')
+    expect(result.stderr).toContain('pg_dumpall -p 5432 -U postgres > /root/postgres-18.sql')
+    expect(result.stderr).toContain('psql -p 5432 -U postgres -f /root/postgres-18.sql')
+  })
+
+  it('refuses a downgrade too', () => {
+    expect(runMajorGuard('18.7', { serverVersionNum: '190000', installed: ['19.0'] }).code).toBe(1)
+  })
+
+  it('falls back to the installed releases when the server is stopped', () => {
+    const result = runMajorGuard('19.0', { installed: ['18.7'] })
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('PostgreSQL 18 runs on this box')
+    // The wanted major is already installed beside the old one: the move was made.
+    expect(runMajorGuard('19.0', { installed: ['18.7', '19.0'] }).code).toBe(0)
   })
 })
 
