@@ -13,7 +13,7 @@
  *   AWS_PROFILE=stacks bun --no-env-file scripts/livecheck/teardown.ts <ledger.jsonl> --run <run-id> --project <project> [--dry-run]
  */
 import type { LedgerEntry } from './lib'
-import { aws, guard, hasRunTag, isGone, readLedger, sleep, tagValue, TAG_KEY } from './lib'
+import { aws, guard, hasRunTag, isGone, Ledger, readLedger, scanIntoLedger, sleep, tagValue, TAG_KEY } from './lib'
 
 const args = process.argv.slice(2)
 const ledgerPath = args[0] && !args[0].startsWith('--') ? args[0] : undefined
@@ -26,6 +26,16 @@ if (!ledgerPath || !runId || !project) {
   process.exit(2)
 }
 guard()
+
+// Resources AWS made on the run's behalf after the runner's last scan (snapshots
+// a lifecycle policy took, for instance) carry the run tag but are not in the
+// ledger. Record them first, so teardown removes them too. Only run-tagged
+// items (and the untaggable project-named types scanIntoLedger allows) are
+// added; the ownership checks below still apply to every entry.
+if (!dryRun) {
+  const added = scanIntoLedger(new Ledger(ledgerPath), runId, project)
+  if (added) console.log(`  recorded ${added} run-tagged resource(s) missing from the ledger`)
+}
 
 const entries = readLedger(ledgerPath)
 const byType = (type: LedgerEntry['type']): LedgerEntry[] => entries.filter(entry => entry.type === type)

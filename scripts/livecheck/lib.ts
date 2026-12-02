@@ -80,7 +80,9 @@ export class Ledger {
     if (!id || this.seen.has(key)) return false
     this.seen.add(key)
     const entry: LedgerEntry = { type, id, region: extra.region ?? REGION, owner: extra.owner, note: extra.note, createdAt: new Date().toISOString() }
-    appendFileSync(this.path, `${JSON.stringify(entry)}\n`)
+    // Start on a fresh line even if the file does not end with one.
+    const sep = existsSync(this.path) && !readFileSync(this.path, 'utf8').endsWith('\n') && readFileSync(this.path, 'utf8').length > 0 ? '\n' : ''
+    appendFileSync(this.path, `${sep}${JSON.stringify(entry)}\n`)
     return true
   }
 }

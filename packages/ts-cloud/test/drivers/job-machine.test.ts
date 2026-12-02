@@ -119,6 +119,12 @@ describe('resolving a job', () => {
   it('rejects what it cannot run', () => {
     expect(() => resolveJobMachine(config(), 'nope')).toThrow('No job machine named nope')
     expect(() => job({ instanceTypes: [] })).toThrow('instanceTypes')
+    expect(() => job({ instanceTypes: ['m7g'] })).toThrow('instanceTypes')
+    expect(() => job({ instanceTypes: ['M7G.LARGE'] })).toThrow('instanceTypes')
+  })
+
+  it('accepts instance families with a dash in their name', () => {
+    expect(() => job({ instanceTypes: ['u-12tb1.112xlarge', 'mac2-m2.metal', 't4g.micro'] })).not.toThrow()
     expect(() => job({ silenceMinutes: 5 })).toThrow('at least 15')
     expect(() => job({ env: { JOB_BUCKET: 'x' } })).toThrow('JOB_ is reserved')
   })

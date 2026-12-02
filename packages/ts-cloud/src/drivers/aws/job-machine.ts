@@ -55,6 +55,8 @@ export interface ResolvedJobMachine {
 }
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/
+/** `family.size`; families may contain dashes (`u-12tb1.112xlarge`, `mac2-m2.metal`). */
+const EC2_INSTANCE_TYPE = /^[a-z][a-z0-9-]*\.[a-z0-9-]+$/
 
 /** Validate a declared job and fill its defaults. */
 export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJobMachine {
@@ -63,7 +65,7 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
   const where = `jobMachines.${name}`
   if (!/^[a-z][a-z0-9-]{0,40}$/.test(name)) throw new Error(`${where}: job names are lowercase letters, digits and dashes`)
   if (!job.script || typeof job.script !== 'string') throw new Error(`${where}.script must name the script to run`)
-  if (!Array.isArray(job.instanceTypes) || job.instanceTypes.length === 0 || !job.instanceTypes.every(type => /^[a-z0-9]+\.[a-z0-9]+$/.test(type)))
+  if (!Array.isArray(job.instanceTypes) || job.instanceTypes.length === 0 || !job.instanceTypes.every(type => EC2_INSTANCE_TYPE.test(type)))
     throw new Error(`${where}.instanceTypes must list EC2 instance types, most preferred first`)
   const region = job.region ?? config.project.region
   const artifact = job.artifact

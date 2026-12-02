@@ -135,8 +135,9 @@ describe('teardown', () => {
       expect(first.out).toContain('key-pair k-other-run: no ts-cloud-livecheck=lc-test1 tag')
       const world = f.world()
       expect(world.instances.find((i: any) => i.InstanceId === 'i-ours').State.Name).toBe('terminated')
-      // Not in the ledger, so untouched although it carries the tag.
-      expect(world.instances.find((i: any) => i.InstanceId === 'i-unlisted').State.Name).toBe('running')
+      // Not in the ledger but carrying this run's tag (as AWS-made snapshots do): recorded and removed.
+      expect(first.out).toContain('recorded 1 run-tagged resource(s) missing from the ledger')
+      expect(world.instances.find((i: any) => i.InstanceId === 'i-unlisted').State.Name).toBe('terminated')
       expect(world.instances.find((i: any) => i.InstanceId === 'i-foreign').State.Name).toBe('running')
       expect(world.keys.map((k: any) => k.KeyName)).toEqual(['k-other-run'])
 
