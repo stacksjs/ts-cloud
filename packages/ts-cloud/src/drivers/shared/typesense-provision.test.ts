@@ -1,3 +1,5 @@
+import type { TypesenseServiceConfig } from '@ts-cloud/core'
+import type { TypesenseProvisionOptions } from './typesense-provision'
 import { expect, it } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -44,7 +46,7 @@ it('wires matching authenticated application settings and custom attach-mode pro
 
 /** Run the actual generated POSIX shell against owned files and simulated OS
  * commands. No system service, user, package or listener on the host is touched. */
-function withProvisionFixture(run: (fixture: { root: string, execute: (config?: { apiKey: string, port?: number }) => Bun.SyncSubprocess<'pipe', 'pipe'>, calls: () => string }) => void): void {
+function withProvisionFixture(run: (fixture: { root: string, execute: (config?: TypesenseServiceConfig, options?: TypesenseProvisionOptions) => Bun.SyncSubprocess<'pipe', 'pipe'>, calls: () => string }) => void): void {
   const root = mkdtempSync(join(tmpdir(), 'typesense-provision-'))
   const bin = join(root, 'bin')
   const writeCommand = (name: string, body: string): void => {
@@ -66,6 +68,10 @@ function withProvisionFixture(run: (fixture: { root: string, execute: (config?: 
     writeCommand('id', 'exit 0')
     writeCommand('sleep', 'exit 0')
     writeCommand('flock', 'exit 0')
+    writeCommand('chown', 'exit 0')
+    writeCommand('mountpoint', 'test -f "$FIXTURE_ROOT/mounted"')
+    // The service user does not exist on the test host: drop ownership flags.
+    writeCommand('install', 'args=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -o|-g) skip=1 ;; *) args="$args \"$a\"" ;; esac; done; eval exec /usr/bin/install $args')
     writeCommand('sha256sum', process.platform === 'darwin' ? 'exec /usr/bin/shasum -a 256 "$@"' : 'exec /usr/bin/sha256sum "$@"')
     writeCommand('systemctl', `printf '%s\\n' "$*" >> "$FIXTURE_ROOT/calls"
 case "$1" in
@@ -78,10 +84,11 @@ esac`)
   *) input=$(cat); test ! -f "$FIXTURE_ROOT/auth-failure"; expected=$(cat "$FIXTURE_ROOT/active-key"); test "$input" = "header = \\"X-TYPESENSE-API-KEY: $expected\\"" ;;
 esac`)
     const calls = (): string => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8') : ''
-    const execute = (config = { apiKey: key }): Bun.SyncSubprocess<'pipe', 'pipe'> => {
-      const script = buildTypesenseProvisionScript(config).join('\n')
+    const execute = (config: TypesenseServiceConfig = { apiKey: key }, options: TypesenseProvisionOptions = {}): Bun.SyncSubprocess<'pipe', 'pipe'> => {
+      const script = buildTypesenseProvisionScript(config, options).join('\n')
         .replaceAll('/etc/', `${root}/etc/`).replaceAll('/opt/pantry', `${root}/opt/pantry`)
-        .replaceAll('/var/lock/', `${root}/var/lock/`)
+        .replaceAll('/var/lock/', `${root}/var/lock/`).replaceAll('/var/lib/', `${root}/var/lib/`)
+        .replaceAll('/data', `${root}/data`)
       return Bun.spawnSync(['sh', '-c', script], { env: { PATH: `${bin}:/usr/bin:/bin`, FIXTURE_ROOT: root }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
     }
     run({ root, execute, calls })
@@ -144,5 +151,69 @@ it('recovers a credential update interrupted before the service restarted', () =
     expect(result.exitCode).toBe(0)
     expect(readFileSync(join(root, 'active-key'), 'utf8').trim()).toBe(nextKey)
     expect(calls().match(/restart ts-cloud-typesense.service/g)).toHaveLength(2)
+  })
+})
+
+it('places data in dataDir, writable under the hardened unit, with resource limits and thread options', () => {
+  const unit = buildTypesenseProvisionScript({ apiKey: key, dataDir: '/data/typesense', memoryMax: '9G', memoryHigh: '8G', cpuQuota: '200%', threadPoolSize: 8, cacheNumEntries: 2000, enableCors: true, flags: { 'snapshot-interval-seconds': 3600, 'enable-lazy-filter': true } }).join('\n')
+  expect(unit).toContain('--data-dir /data/typesense --api-address 127.0.0.1 --api-port 8108 --peering-address 127.0.0.1 --peering-port 8107 --thread-pool-size 8 --cache-num-entries 2000 --enable-cors --snapshot-interval-seconds 3600 --enable-lazy-filter')
+  expect(unit).toContain('ReadWritePaths=/data/typesense')
+  expect(unit).toContain('MemoryMax=9G')
+  expect(unit).toContain('MemoryHigh=8G')
+  expect(unit).toContain('CPUQuota=200%')
+  expect(unit).toContain('install -d -m 0700 -o ts-cloud-typesense -g ts-cloud-typesense "$TS_CLOUD_TYPESENSE_DATA"')
+  const plain = buildTypesenseProvisionScript({ apiKey: key }).join('\n')
+  expect(plain).toContain('--data-dir /var/lib/ts-cloud-typesense --api-address')
+  expect(plain).not.toContain('ReadWritePaths')
+  expect(plain).not.toContain('MemoryMax')
+})
+
+it('rejects relative or system data paths, malformed limits and unknown or reserved flags', () => {
+  for (const config of [
+    { dataDir: 'data/typesense' }, { dataDir: '/etc/typesense' }, { dataDir: '/data/../etc' }, { dataDir: '/data/ts;rm' },
+    { memoryMax: '9 gigs' }, { cpuQuota: '2' }, { threadPoolSize: 0 }, { cacheNumEntries: -1 },
+    { flags: { 'no-such-flag': 1 } }, { flags: { 'api-key': 'x' } }, { flags: { 'data-dir': '/x' } }, { flags: { 'log-dir': '/var/log/ts;rm' } },
+  ]) expect(() => buildTypesenseProvisionScript({ apiKey: key, ...config } as TypesenseServiceConfig)).toThrow('managedServices.typesense')
+})
+
+it('runs with its data in a custom directory and records it', () => {
+  withProvisionFixture(({ root, execute }) => {
+    const result = execute({ apiKey: key, dataDir: '/data/typesense' })
+    expect(Buffer.from(result.stderr).toString()).toBe('')
+    expect(result.exitCode).toBe(0)
+    expect(existsSync(join(root, 'data/typesense'))).toBe(true)
+    expect(readFileSync(join(root, 'etc/ts-cloud/typesense.data-dir'), 'utf8').trim()).toBe(`${root}/data/typesense`)
+  })
+})
+
+it('stops with migration steps instead of starting an empty index when dataDir changes', () => {
+  withProvisionFixture(({ root, execute, calls }) => {
+    expect(execute().exitCode).toBe(0)
+    mkdirSync(join(root, 'var/lib/ts-cloud-typesense'), { recursive: true })
+    writeFileSync(join(root, 'var/lib/ts-cloud-typesense/meta'), 'index')
+    const restartsBefore = calls().match(/restart/g)?.length ?? 0
+    const result = execute({ apiKey: key, dataDir: '/data/typesense' })
+    expect(result.exitCode).not.toBe(0)
+    const stderr = Buffer.from(result.stderr).toString()
+    expect(stderr).toContain('not starting on an empty index')
+    expect(stderr).toContain('rsync -a')
+    expect(calls().match(/restart/g)?.length ?? 0).toBe(restartsBefore)
+    // Once the operator has copied the data across, the deploy proceeds.
+    mkdirSync(join(root, 'data/typesense'), { recursive: true })
+    writeFileSync(join(root, 'data/typesense/meta'), 'index')
+    expect(execute({ apiKey: key, dataDir: '/data/typesense' }).exitCode).toBe(0)
+  })
+})
+
+it('refuses, or at first boot defers, a dataDir on a declared volume that is not mounted', () => {
+  withProvisionFixture(({ root, execute, calls }) => {
+    const refused = execute({ apiKey: key, dataDir: '/data/typesense' }, { volumeMounts: ['/data'] })
+    expect(refused.exitCode).not.toBe(0)
+    expect(Buffer.from(refused.stderr).toString()).toContain('which is not mounted')
+    const deferred = execute({ apiKey: key, dataDir: '/data/typesense' }, { volumeMounts: ['/data'], unmountedVolume: 'defer' })
+    expect(deferred.exitCode).toBe(0)
+    expect(calls()).not.toContain('restart')
+    writeFileSync(join(root, 'mounted'), '')
+    expect(execute({ apiKey: key, dataDir: '/data/typesense' }, { volumeMounts: ['/data'] }).exitCode).toBe(0)
   })
 })

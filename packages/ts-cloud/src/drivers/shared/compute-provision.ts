@@ -106,7 +106,9 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
   extras.push(...buildNotifierScript(config.notifications))
   if (compute.managedServices) {
     extras.push(
-      ...buildServicesProvisionScript(compute.managedServices, { mail: mail.enabled ? mail : undefined }),
+      // Declared volumes are attached after first boot: a service whose data
+      // lives on one waits for the reconcile that runs once it is mounted.
+      ...buildServicesProvisionScript(compute.managedServices, { mail: mail.enabled ? mail : undefined, volumeMounts: volumeMountPaths(compute), unmountedVolume: 'defer' }),
       ...buildDatabaseSetupScript(appDatabase, compute.managedServices),
     )
   }
@@ -164,13 +166,17 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
   }
 }
 
+function volumeMountPaths(compute: NonNullable<CloudConfig['infrastructure']>['compute']): string[] {
+  return Object.values(compute?.volumes ?? {}).map(volume => volume.mountPath)
+}
+
 /** Reconcile explicitly declared operational services when an owned box is reused. */
 export function buildOwnedServicesReconcileScript(config: CloudConfig, environment: string): string[] {
   if (config.cloud?.attachTo) return []
   const compute = config.infrastructure?.compute
   const mail = resolveMailService(config, { environment })
   return [
-    ...buildTypesenseProvisionScript(compute?.managedServices?.typesense),
+    ...buildTypesenseProvisionScript(compute?.managedServices?.typesense, { volumeMounts: volumeMountPaths(compute) }),
     // Retrofits the restart guard onto tablets provisioned before it existed,
     // and heals a primary already stuck read-only. Units themselves are only
     // written at first boot, so without this a fix never reaches a live box.

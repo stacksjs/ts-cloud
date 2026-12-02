@@ -1,6 +1,6 @@
 # Managed Typesense
 
-Hetzner and SSH deployments can provision Typesense from the official Pantry
+Hetzner, SSH and lightweight AWS (single EC2 box) deployments can provision Typesense from the official Pantry
 package on the application's own host:
 
 ```ts
@@ -37,6 +37,57 @@ restart this service only. Admission requires both a healthy engine and an
 authenticated collection request.
 Provisioning is serialized, and an applied-configuration record is saved only
 after authentication succeeds, so a retry also repairs an interrupted key update.
+
+## Data directory and limits
+
+On a box Typesense shares with a database, a cache and the application, its
+placement and limits matter: it keeps the whole index in memory and its raw
+documents on disk.
+
+```ts
+typesense: {
+  apiKey: process.env.TYPESENSE_API_KEY || '',
+  dataDir: '/data/typesense', // on a compute.volumes mount
+  memoryHigh: '8G',           // systemd MemoryHigh: reclaim starts here
+  memoryMax: '9G',            // systemd MemoryMax: hard ceiling
+  cpuQuota: '200%',           // systemd CPUQuota
+  threadPoolSize: 8,          // --thread-pool-size
+  cacheNumEntries: 2000,      // --cache-num-entries
+  enableCors: false,          // --enable-cors
+  flags: { 'snapshot-interval-seconds': 3600 },
+}
+```
+
+`dataDir` must be an absolute data path (not under `/etc`, `/usr` and other
+system directories). A directory outside the default is created for the service
+user and added to the hardened unit's `ReadWritePaths`. When it lies on a
+declared `compute.volumes` mount, a deployment refuses to start Typesense while
+that volume is not mounted, so the index never lands on the root disk beneath
+it. At first boot, before volumes are attached, Typesense waits and is installed
+by the reconcile that runs once the volume is mounted.
+
+`flags` passes other Typesense server flags through by name. Only known flags
+are accepted; the ones ts-cloud sets itself (key, addresses, ports, data
+directory) cannot be overridden.
+
+### Moving the data directory
+
+ts-cloud records the directory it last started Typesense with. If `dataDir`
+changes on a box whose previous directory holds data while the new one is empty,
+the deployment stops before touching the service and prints these steps:
+
+```sh
+systemctl stop ts-cloud-typesense
+mkdir -p /data/typesense
+rsync -a /var/lib/ts-cloud-typesense/ /data/typesense/
+chown -R ts-cloud-typesense: /data/typesense
+# then deploy again
+```
+
+To start with an empty index on purpose instead, create
+`<dataDir>/.ts-cloud-start-empty` and deploy again.
+
+## Reconciliation
 
 Existing owned hosts reconcile the declared service on each deployment too.
 An SSH bootstrap marker, or `TS_CLOUD_SSH_SKIP_BOOTSTRAP=1`, skips machine

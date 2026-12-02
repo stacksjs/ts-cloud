@@ -12,6 +12,7 @@
  */
 import type { ComputeServicesConfig, DatabaseConfig, DatabaseUserConfig, ResolvedMailService } from '@ts-cloud/core'
 import type { PantrySpec } from './package-manager'
+import type { TypesenseProvisionOptions } from './typesense-provision'
 import { buildMailProvisionScript } from './mail-provision'
 import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, pantryEnvActivation } from './package-manager'
 import { buildVitessProvisionScript } from './vitess-provision'
@@ -131,7 +132,7 @@ function planServices(services: ComputeServicesConfig): ServicePlan {
  */
 export function buildServicesProvisionScript(
   services: ComputeServicesConfig = {},
-  options: { bindPrivate?: boolean, mail?: ResolvedMailService } = {},
+  options: { bindPrivate?: boolean, mail?: ResolvedMailService } & Pick<TypesenseProvisionOptions, 'volumeMounts' | 'unmountedVolume'> = {},
 ): string[] {
   const plan = planServices(services)
   // Vitess is appended rather than folded into `planServices` because it is

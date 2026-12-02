@@ -7,7 +7,32 @@ interface ResolvedTypesense {
   apiKey: string
   bindAddress: string
   port: number
+  dataDir: string
+  memoryMax?: string
+  memoryHigh?: string
+  cpuQuota?: string
+  /** Extra server arguments, already validated. */
+  args: string[]
 }
+
+/** Where Typesense keeps its data unless `dataDir` says otherwise (systemd's StateDirectory). */
+export const TYPESENSE_DEFAULT_DATA_DIR = '/var/lib/ts-cloud-typesense'
+
+/**
+ * Server flags `flags` may pass through. The ones ts-cloud sets itself
+ * (api-key, data-dir, api/peering address and port, nodes) are not here.
+ */
+export const TYPESENSE_PASSTHROUGH_FLAGS: ReadonlySet<string> = new Set([
+  'cors-domains', 'log-dir', 'log-slow-requests-time-ms', 'log-slow-searches-time-ms', 'enable-search-logging',
+  'healthy-read-lag', 'healthy-write-lag', 'housekeeping-interval', 'db-compaction-interval',
+  'num-collections-parallel-load', 'num-documents-parallel-load', 'snapshot-interval-seconds',
+  'snapshot-max-byte-count-per-rpc', 'memory-used-max-percentage', 'disk-used-max-percentage',
+  'max-per-page', 'filter-by-max-ops', 'max-group-limit', 'max-indexing-concurrency',
+  'enable-lazy-filter', 'enable-search-analytics', 'analytics-dir', 'analytics-flush-interval',
+  'skip-writes', 'reset-peers-on-error', 'ssl-certificate', 'ssl-certificate-key', 'ssl-refresh-interval-seconds',
+])
+
+const SYSTEM_DIRS = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/boot', '/dev', '/proc', '/sys', '/run', '/root', '/tmp']
 
 function resolveTypesense(config: false | TypesenseServiceConfig | undefined): ResolvedTypesense | null {
   if (config === undefined || config === false) return null
@@ -19,7 +44,50 @@ function resolveTypesense(config: false | TypesenseServiceConfig | undefined): R
   if (!isIP(bindAddress) || bindAddress.includes('%')) throw new Error('managedServices.typesense.bindAddress must be an IP address without a zone suffix')
   const port = config.port ?? 8108
   if (!Number.isInteger(port) || port < 1025 || port > 65535) throw new Error('managedServices.typesense.port must leave an adjacent peering port')
-  return { version, apiKey: config.apiKey, bindAddress, port }
+  const dataDir = (config.dataDir ?? TYPESENSE_DEFAULT_DATA_DIR).replace(/\/+$/, '')
+  if (!dataDir.startsWith('/') || !/^\/[\w./-]+$/.test(dataDir) || dataDir.split('/').some(part => part === '..' || part === '.')
+    || SYSTEM_DIRS.some(dir => dataDir === dir || dataDir.startsWith(`${dir}/`)) || dataDir === '/var' || dataDir === '/var/lib')
+    throw new Error(`managedServices.typesense.dataDir must be an absolute data path, not ${config.dataDir}`)
+  const memory = /^\d+(?:\.\d+)?[KMGT]?$|^\d{1,3}%$|^infinity$/
+  for (const [name, value] of [['memoryMax', config.memoryMax], ['memoryHigh', config.memoryHigh]] as const) {
+    if (value !== undefined && !memory.test(value)) throw new Error(`managedServices.typesense.${name} must be a systemd size such as '9G' or '60%', not ${value}`)
+  }
+  if (config.cpuQuota !== undefined && !/^\d{1,5}%$/.test(config.cpuQuota))
+    throw new Error(`managedServices.typesense.cpuQuota must be a percentage such as '200%', not ${config.cpuQuota}`)
+  const args: string[] = []
+  if (config.threadPoolSize !== undefined) {
+    if (!Number.isInteger(config.threadPoolSize) || config.threadPoolSize < 1) throw new Error('managedServices.typesense.threadPoolSize must be a positive whole number')
+    args.push(`--thread-pool-size ${config.threadPoolSize}`)
+  }
+  if (config.cacheNumEntries !== undefined) {
+    if (!Number.isInteger(config.cacheNumEntries) || config.cacheNumEntries < 0) throw new Error('managedServices.typesense.cacheNumEntries must be a whole number')
+    args.push(`--cache-num-entries ${config.cacheNumEntries}`)
+  }
+  if (config.enableCors) args.push('--enable-cors')
+  for (const [flag, value] of Object.entries(config.flags ?? {})) {
+    if (!TYPESENSE_PASSTHROUGH_FLAGS.has(flag)) throw new Error(`managedServices.typesense.flags: unknown or reserved Typesense flag '${flag}'`)
+    if (typeof value === 'boolean') {
+      if (value) args.push(`--${flag}`)
+      continue
+    }
+    const text = String(value)
+    if (!/^[\w.,:/@-]+$/.test(text)) throw new Error(`managedServices.typesense.flags.${flag}: unsafe value ${text}`)
+    args.push(`--${flag} ${text}`)
+  }
+  return { version, apiKey: config.apiKey, bindAddress, port, dataDir, memoryMax: config.memoryMax, memoryHigh: config.memoryHigh, cpuQuota: config.cpuQuota, args }
+}
+
+/** How the script treats a dataDir on a declared volume that is not mounted. */
+export interface TypesenseProvisionOptions {
+  bindPrivate?: boolean
+  /** Mount paths of declared `compute.volumes`. */
+  volumeMounts?: string[]
+  /**
+   * `defer` (first boot, before volumes are attached): skip with a notice;
+   * the reconcile that follows mounting installs it. `refuse` (default):
+   * fail, so a deploy never starts Typesense on the root disk underneath.
+   */
+  unmountedVolume?: 'defer' | 'refuse'
 }
 
 /** Applications receive the same key and port; explicit site.env values still win. */
@@ -37,10 +105,18 @@ export function buildTypesenseEnv(config: false | TypesenseServiceConfig | undef
  * the key in a root-only EnvironmentFile, outside argv and the public
  * systemctl Environment property. systemd owns durable data as a service user.
  */
-export function buildTypesenseProvisionScript(config: false | TypesenseServiceConfig | undefined, options: { bindPrivate?: boolean } = {}): string[] {
+export function buildTypesenseProvisionScript(config: false | TypesenseServiceConfig | undefined, options: TypesenseProvisionOptions = {}): string[] {
   const value = resolveTypesense(config)
   if (!value) return []
-  const { version, apiKey, bindAddress, port } = value
+  const { version, apiKey, bindAddress, port, dataDir } = value
+  const customDir = dataDir !== TYPESENSE_DEFAULT_DATA_DIR
+  const volume = (options.volumeMounts ?? []).map(path => path.replace(/\/+$/, '')).filter(path => dataDir === path || dataDir.startsWith(`${path}/`)).sort((a, b) => b.length - a.length)[0]
+  const limits = [
+    ...(value.memoryHigh ? [`MemoryHigh=${value.memoryHigh}`] : []),
+    ...(value.memoryMax ? [`MemoryMax=${value.memoryMax}`] : []),
+    ...(value.cpuQuota ? [`CPUQuota=${value.cpuQuota}`] : []),
+  ]
+  const extraArgs = value.args.length ? ` ${value.args.join(' ')}` : ''
   if (options.bindPrivate && !/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(bindAddress))
     throw new Error('A Typesense services fleet requires an explicit private bindAddress')
   const healthHost = bindAddress === '0.0.0.0' ? '127.0.0.1' : bindAddress === '::' ? '::1' : bindAddress
@@ -50,6 +126,21 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     '(', 'set -eu', 'umask 077',
     'exec 9>/var/lock/ts-cloud-typesense.lock',
     'flock -w 360 9',
+    `TS_CLOUD_TYPESENSE_DATA='${dataDir}'`,
+    ...(volume
+      ? options.unmountedVolume === 'defer'
+        ? [`if ! mountpoint -q '${volume}'; then echo 'ts-cloud: Typesense data directory ${dataDir} is on volume ${volume}, not mounted yet; installing Typesense once it is' >&2; exit 0; fi`]
+        : [`mountpoint -q '${volume}' || { echo 'Typesense data directory ${dataDir} is on volume ${volume}, which is not mounted; refusing to start Typesense on the disk underneath' >&2; exit 1; }`]
+      : []),
+    // A changed dataDir on a box that has data is a migration, not a fresh
+    // start: stop with the steps instead of serving an empty index.
+    `TS_CLOUD_TYPESENSE_PREVIOUS=$(cat /etc/ts-cloud/typesense.data-dir 2>/dev/null || echo '${TYPESENSE_DEFAULT_DATA_DIR}')`,
+    'if [ "$TS_CLOUD_TYPESENSE_PREVIOUS" != "$TS_CLOUD_TYPESENSE_DATA" ] && [ -n "$(ls -A "$TS_CLOUD_TYPESENSE_PREVIOUS" 2>/dev/null)" ] && [ -z "$(ls -A "$TS_CLOUD_TYPESENSE_DATA" 2>/dev/null)" ] && [ ! -e "$TS_CLOUD_TYPESENSE_DATA/.ts-cloud-start-empty" ]; then',
+    '  echo "Typesense dataDir changed from $TS_CLOUD_TYPESENSE_PREVIOUS to $TS_CLOUD_TYPESENSE_DATA, which is empty; not starting on an empty index." >&2',
+    '  echo "To migrate: systemctl stop ts-cloud-typesense && mkdir -p $TS_CLOUD_TYPESENSE_DATA && rsync -a $TS_CLOUD_TYPESENSE_PREVIOUS/ $TS_CLOUD_TYPESENSE_DATA/ && chown -R ts-cloud-typesense: $TS_CLOUD_TYPESENSE_DATA, then deploy again." >&2',
+    '  echo "To start empty on purpose: touch $TS_CLOUD_TYPESENSE_DATA/.ts-cloud-start-empty, then deploy again." >&2',
+    '  exit 1',
+    'fi',
     'TS_CLOUD_TYPESENSE_UNIT=/etc/systemd/system/ts-cloud-typesense.service',
     'if [ -f "$TS_CLOUD_TYPESENSE_UNIT" ] && ! grep -qFx \'# Managed by ts-cloud Typesense\' "$TS_CLOUD_TYPESENSE_UNIT"; then echo \'Typesense unit belongs to another service\' >&2; exit 1; fi',
     'TS_CLOUD_TYPESENSE_LISTENERS=$(ss -ltnpH)',
@@ -64,6 +155,7 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     'TS_CLOUD_TYPESENSE_BIN=$(readlink -f "$(command -v typesense-server)")',
     '[ -x "$TS_CLOUD_TYPESENSE_BIN" ]',
     'id -u ts-cloud-typesense >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/ts-cloud-typesense --no-create-home --shell /usr/sbin/nologin ts-cloud-typesense',
+    ...(customDir ? ['install -d -m 0700 -o ts-cloud-typesense -g ts-cloud-typesense "$TS_CLOUD_TYPESENSE_DATA"', 'chown ts-cloud-typesense:ts-cloud-typesense "$TS_CLOUD_TYPESENSE_DATA"'] : []),
     'mkdir -p /etc/ts-cloud',
     'TS_CLOUD_TYPESENSE_ENV=$(mktemp /etc/ts-cloud/typesense-env.XXXXXX)',
     'TS_CLOUD_TYPESENSE_NEW_UNIT=$(mktemp /etc/systemd/system/typesense-unit.XXXXXX)',
@@ -75,7 +167,9 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     '[Service]', 'Type=simple', 'User=ts-cloud-typesense', 'Group=ts-cloud-typesense',
     'EnvironmentFile=/etc/ts-cloud/typesense.env',
     'StateDirectory=ts-cloud-typesense', 'StateDirectoryMode=0700',
-    `ExecStart=$TS_CLOUD_TYPESENSE_BIN --data-dir /var/lib/ts-cloud-typesense --api-address ${bindAddress} --api-port ${port} --peering-address ${bindAddress} --peering-port ${port - 1}`,
+    `ExecStart=$TS_CLOUD_TYPESENSE_BIN --data-dir ${dataDir} --api-address ${bindAddress} --api-port ${port} --peering-address ${bindAddress} --peering-port ${port - 1}${extraArgs}`,
+    ...(customDir ? [`ReadWritePaths=${dataDir}`] : []),
+    ...limits,
     'Restart=on-failure', 'RestartSec=2', 'LimitNOFILE=65536',
     'NoNewPrivileges=true', 'PrivateTmp=true', 'ProtectHome=true', 'ProtectSystem=strict',
     '[Install]', 'WantedBy=multi-user.target', 'TS_CLOUD_TYPESENSE_UNIT_EOF',
@@ -96,6 +190,7 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     '  sleep 1', 'done',
     '[ "$TS_CLOUD_TYPESENSE_READY" = 1 ] || { echo \'Authenticated Typesense readiness failed\' >&2; exit 1; }',
     'if ! cmp -s "$TS_CLOUD_TYPESENSE_ENV" /etc/ts-cloud/typesense.applied; then install -m 600 "$TS_CLOUD_TYPESENSE_ENV" /etc/ts-cloud/typesense.applied; fi',
+    'printf \'%s\\n\' "$TS_CLOUD_TYPESENSE_DATA" > /etc/ts-cloud/typesense.data-dir',
     ')',
   ]
 }

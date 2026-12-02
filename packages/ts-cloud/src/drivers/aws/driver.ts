@@ -245,6 +245,8 @@ export class AwsDriver implements CloudDriver {
     if (compute.volumes || compute.deploymentStorage || compute.persistentStorage) {
       await this.waitForBoot(region, instanceId)
       await this.applyComputeChanges(options)
+      // A service whose data lives on a volume deferred itself at first boot.
+      await this.reconcileOwnedServices(config, environment, region, instanceId)
     }
     await this.recordState(stackName, { region, instanceId, publicIp: address.publicIp, deployBucketName, instanceProfile: profile.name, elasticIpAllocationId: address.allocationId })
     return {

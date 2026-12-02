@@ -4557,6 +4557,34 @@ export interface TypesenseServiceConfig {
   bindAddress?: string
   /** HTTP port; the adjacent lower port is reserved for peering. Defaults to 8108. */
   port?: number
+  /**
+   * Absolute directory Typesense keeps its data in. Defaults to
+   * `/var/lib/ts-cloud-typesense`. Put it on a declared `compute.volumes`
+   * mount to keep the index off the root disk; the service then refuses to
+   * start while that volume is not mounted. Changing it on a box that already
+   * has data stops the deploy with migration instructions instead of starting
+   * on an empty index (see the Typesense guide).
+   */
+  dataDir?: string
+  /** systemd `MemoryMax`, a hard ceiling (e.g. `'9G'`, `'60%'`). */
+  memoryMax?: string
+  /** systemd `MemoryHigh`, where the kernel starts reclaiming (e.g. `'8G'`). */
+  memoryHigh?: string
+  /** systemd `CPUQuota` (e.g. `'200%'` for two cores). */
+  cpuQuota?: string
+  /** `--thread-pool-size`: request-handling threads. */
+  threadPoolSize?: number
+  /** `--cache-num-entries`: search result cache entries. */
+  cacheNumEntries?: number
+  /** `--enable-cors`. */
+  enableCors?: boolean
+  /**
+   * Other Typesense server flags, by name without the leading dashes
+   * (e.g. `{ 'snapshot-interval-seconds': 3600 }`). Only known flags are
+   * accepted, and the ones ts-cloud sets itself (key, addresses, ports,
+   * data directory) cannot be overridden here.
+   */
+  flags?: Record<string, string | number | boolean>
 }
 
 export interface ComputeServicesConfig {
