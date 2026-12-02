@@ -10,6 +10,9 @@ import { readDriverState, writeDriverState } from '../shared/driver-state'
 import { buildOwnedServicesReconcileScript } from '../shared/compute-provision'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { applyAwsVolumes, buildAwsVolumeGrowWaitScript, planAwsVolumes, removeAwsVolumes } from './volumes'
+import type { AwsSnapshotPolicyApi, AwsSnapshotPolicyPlan } from './volume-snapshots'
+import { applyAwsSnapshotPolicies, describeAwsSnapshotPolicyPlan, planAwsSnapshotPolicies } from './volume-snapshots'
+import { DLMClient } from '../../aws/dlm'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
 import { BudgetsClient } from '../../aws/budgets'
@@ -51,6 +54,8 @@ export interface AwsDriverOptions {
   snsClient?: (region: string) => AlarmTopicApi
   /** Build the AWS Budgets client (global). Same purpose as {@link ec2Client}. */
   budgetsClient?: () => BudgetsApi
+  /** Build the Data Lifecycle Manager client for a region (volume snapshots). Same purpose as {@link ec2Client}. */
+  dlmClient?: (region: string) => AwsSnapshotPolicyApi
   /** The deploying account's id (STS GetCallerIdentity by default). */
   accountId?: () => Promise<string>
   /** Build the S3 client for a region (release staging). Same purpose as {@link ec2Client}. */
@@ -107,6 +112,7 @@ export class AwsDriver implements CloudDriver {
   private readonly s3Client: (region: string) => StagingBucketApi
   private readonly cloudWatchClient: (region: string) => AlarmsApi
   private readonly budgetsClient: () => BudgetsApi
+  private readonly dlmClient: (region: string) => AwsSnapshotPolicyApi
   private readonly accountId: () => Promise<string>
   private readonly snsClient: (region: string) => AlarmTopicApi
   private readonly sleep: (ms: number) => Promise<void>
@@ -121,6 +127,7 @@ export class AwsDriver implements CloudDriver {
     this.s3Client = options.s3Client ?? ((region) => new S3Client(region))
     this.cloudWatchClient = options.cloudWatchClient ?? ((region) => new CloudWatchClient(region))
     this.budgetsClient = options.budgetsClient ?? (() => new BudgetsClient())
+    this.dlmClient = options.dlmClient ?? ((region) => new DLMClient(region))
     this.accountId = options.accountId ?? (async () => {
       const account = (await new STSClient('us-east-1').getCallerIdentity()).Account
       if (!account) throw new Error('Could not determine the AWS account id (STS GetCallerIdentity)')
@@ -327,8 +334,11 @@ export class AwsDriver implements CloudDriver {
 
     const { plan, resizeTo, growRootTo } = planAwsComputeChanges(config, environment, { instance, rootVolume, securityGroup }, { storageOnly: options.storageOnly })
     const compute = config.infrastructure?.compute
-    const volumes = await planAwsVolumes(ec2, instance, slug, environment, resolveComputeVolumes(config, environment))
+    const declaredVolumes = resolveComputeVolumes(config, environment)
+    const volumes = await planAwsVolumes(ec2, instance, slug, environment, declaredVolumes)
     plan.changes.push(...volumes.flatMap(volume => volume.actions.map(action => ({ resource: volume.declaration.name, action, detail: `${volume.declaration.size} GB at ${volume.declaration.mountPath}` }))))
+    const snapshotPolicies = await this.planSnapshotPolicies(region, slug, environment, declaredVolumes)
+    plan.changes.push(...snapshotPolicies.filter(policy => policy.action !== 'keep').map(policy => ({ resource: policy.volume, action: `snapshot-policy-${policy.action}`, detail: describeAwsSnapshotPolicyPlan(policy) })))
     if (compute?.deploymentStorage) plan.changes.push({ resource: compute.deploymentStorage.volume, action: 'place-deployments', detail: `Reconcile release directories on the volume; ${compute.deploymentStorage.migrateExisting ? 'verify and migrate existing files' : 'refuse nonempty directories'}` })
     if (compute?.persistentStorage) plan.changes.push({ resource: compute.persistentStorage.volume, action: 'place-persistent-data', detail: `Verify and migrate ${compute.persistentStorage.paths.length} persistent directories with declared writers stopped during cutover` })
     if (options.dryRun) return plan
@@ -339,6 +349,8 @@ export class AwsDriver implements CloudDriver {
       await this.runOnBox(region, instanceId, buildRootFilesystemGrowScript(growRootTo), 'ts-cloud grow root filesystem', 900)
     }
     const mounted = await applyAwsVolumes(ec2, instance, slug, environment, volumes, this.sleep)
+    // After the volumes exist and carry their Name tags, which the policies target.
+    await applyAwsSnapshotPolicies(this.dlmClient(region), this.iamClient(), slug, environment, snapshotPolicies)
     if (compute?.volumes || compute?.deploymentStorage) {
       const grown = volumes.filter(volume => volume.actions.includes('grow')).map(volume => ({ device: mounted.find(m => m.key === volume.declaration.key)!.device, size: volume.declaration.size }))
       await this.runOnBox(region, instanceId, [
@@ -355,6 +367,24 @@ export class AwsDriver implements CloudDriver {
       if (!await ec2.waitForInstanceState(instanceId, 'running', { maxWaitMs: 600000 })) throw new Error(`Instance ${instanceId} did not come back after the resize to ${resizeTo}`)
     }
     return plan
+  }
+
+  /**
+   * The snapshot policies the declared volumes need. When no volume declares
+   * snapshots this still looks, so a schedule removed from config takes its
+   * policy with it; an account that refuses DLM reads there cannot have had
+   * ts-cloud create a policy, so there is nothing to remove.
+   */
+  private async planSnapshotPolicies(region: string, slug: string, environment: string, volumes: ReturnType<typeof resolveComputeVolumes>): Promise<AwsSnapshotPolicyPlan[]> {
+    if (!volumes.length) return []
+    try {
+      return await planAwsSnapshotPolicies(this.dlmClient(region), slug, environment, volumes)
+    }
+    catch (error) {
+      if (!volumes.some(volume => volume.snapshots) && awsErrorIs(error, 'AccessDenied', 'UnauthorizedOperation', 'not authorized'))
+        return []
+      throw error
+    }
   }
 
   /**

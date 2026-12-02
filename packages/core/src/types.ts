@@ -4095,6 +4095,34 @@ export interface ComputeVolumeConfig {
    * filesystem and no partition table.
    */
   device?: string
+  /**
+   * Take provider snapshots of this volume on a schedule and prune them.
+   *
+   * AWS: an EBS Data Lifecycle Manager policy targets the volume by its `Name`
+   * tag and is reconciled on every deploy that applies compute changes;
+   * removing `snapshots` deletes the policy and keeps the snapshots it made.
+   * Snapshots carry the volume's tags (project, environment, volume) and
+   * `ts-cloud:snapshot-of`.
+   *
+   * Hetzner Cloud has no volume snapshot API, so declaring this on Hetzner
+   * stops the deploy rather than leaving the volume silently unprotected.
+   */
+  snapshots?: ComputeVolumeSnapshotConfig
+}
+
+/** See {@link ComputeVolumeConfig.snapshots}. */
+export interface ComputeVolumeSnapshotConfig {
+  /**
+   * When to snapshot, in UTC:
+   * - `'hourly'`, `'daily'` (at `at`), `'weekly'` (Sundays at `at`);
+   * - `{ everyHours }`: every 1, 2, 3, 4, 6, 8, 12 or 24 hours from `at`;
+   * - `{ cron }`: an AWS six-field cron body, e.g. `'0 3 ? * MON-FRI *'`.
+   */
+  schedule: 'hourly' | 'daily' | 'weekly' | { everyHours: 1 | 2 | 3 | 4 | 6 | 8 | 12 | 24 } | { cron: string }
+  /** UTC `HH:MM` the schedule starts from. @default '03:00' */
+  at?: string
+  /** Keep the newest `count` snapshots, or those younger than `days`; exactly one. */
+  retention: { count: number, days?: never } | { days: number, count?: never }
 }
 
 /**

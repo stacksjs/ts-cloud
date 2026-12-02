@@ -12,6 +12,9 @@ export async function planHetznerVolumes(
   server: HetznerServer,
   declarations: ResolvedComputeVolume[],
 ): Promise<HetznerVolumePlan[]> {
+  const snapshotted = declarations.filter(declaration => declaration.snapshots)
+  if (snapshotted.length)
+    throw new Error(`compute.volumes snapshots are declared for ${snapshotted.map(volume => volume.key).join(', ')}, but Hetzner Cloud has no volume snapshot API (only server images, which leave volumes out). Remove snapshots from these volumes, or back their data up with a scheduled job, rather than deploy them unprotected.`)
   const existing = declarations.length ? await client.listVolumes() : []
   return declarations.map(declaration => {
     const matches = existing.filter(volume => volume.name === declaration.name)
