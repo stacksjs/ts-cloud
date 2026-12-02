@@ -28,6 +28,8 @@ export function awsStagingBucketName(slug: string, environment: string): string 
 export function stagingLifecycleRules(): Parameters<S3Client['putBucketLifecycleConfiguration']>[1] {
   return [
     { ID: 'expire-old-releases', Status: 'Enabled', Filter: { Prefix: 'releases/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },
+    // First-boot scripts too large for user data; only read while a box boots.
+    { ID: 'expire-old-bootstraps', Status: 'Enabled', Filter: { Prefix: 'bootstrap/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },
   ]
 }
 

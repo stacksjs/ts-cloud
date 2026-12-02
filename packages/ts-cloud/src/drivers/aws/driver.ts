@@ -17,7 +17,8 @@ import type { StagingBucketApi } from './staging-bucket'
 import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
 import { ensureElasticIp, releaseElasticIp } from './elastic-ip'
-import { assertImageArchitecture, awsErrorIs, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
+import { UserDataTooLargeError } from '../shared/cloud-init-user-data'
+import { assertImageArchitecture, awsBootstrapObjectKey, awsErrorIs, buildAwsBootstrapFetchStub, packAwsUserData, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
 
 export interface AwsDriverOptions {
   region?: string
@@ -191,7 +192,7 @@ export class AwsDriver implements CloudDriver {
 
     const groupId = await this.ensureSecurityGroup(ec2, config, environment, vpc.VpcId)
 
-    const userData = encodeUserData(buildAwsUserData(config, environment))
+    const userData = encodeUserData(await this.firstBootUserData(config, environment, region, deployBucketName))
 
     // A configured profile is used as-is; otherwise the box gets its own.
     const profile = compute.server?.iamInstanceProfile
@@ -274,6 +275,24 @@ export class AwsDriver implements CloudDriver {
       })
     }
     return groupId
+  }
+
+  /**
+   * The bootstrap as user data: compressed when only that fits; when even
+   * that is too large, a fetch-and-run stub with the bootstrap itself in the
+   * staging bucket (which the instance profile can read).
+   */
+  private async firstBootUserData(config: CloudConfig, environment: string, region: string, bucket: string): Promise<string | Buffer> {
+    const bootstrap = buildAwsUserData(config, environment)
+    try {
+      return packAwsUserData(bootstrap)
+    }
+    catch (error) {
+      if (!(error instanceof UserDataTooLargeError)) throw error
+      const key = awsBootstrapObjectKey(bootstrap)
+      await this.s3Client(region).putObject({ bucket, key, body: bootstrap, contentType: 'text/x-shellscript' })
+      return packAwsUserData(buildAwsBootstrapFetchStub(bucket, key, region))
+    }
   }
 
   /** Merge what provisioning learned into the stack's driver state. */

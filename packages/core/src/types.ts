@@ -3611,8 +3611,9 @@ export interface ComputeConfig {
      * least:
      * - the AWS-managed `AmazonSSMManagedInstanceCore` policy, so deploys
      *   (SSM Run Command) reach the box;
-     * - `s3:GetObject` on `arn:aws:s3:::<slug>-<environment>-deploy/releases/*`,
-     *   so the box can pull the releases it is sent;
+     * - `s3:GetObject` on `arn:aws:s3:::<slug>-<environment>-deploy/releases/*`
+     *   and `.../bootstrap/*`, so the box can pull the releases it is sent
+     *   and a first-boot script too large for user data;
      * - when `compute.backups` writes to AWS S3 without explicit credentials,
      *   `s3:ListBucket` on the backup bucket (limited to its prefix) and
      *   `s3:GetObject`/`s3:PutObject`/`s3:DeleteObject` on `<bucket>/<prefix>/*`.

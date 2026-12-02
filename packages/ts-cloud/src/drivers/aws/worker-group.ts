@@ -25,6 +25,7 @@ import type { BoxConfig } from '@ts-cloud/core'
 import { readFileSync } from 'node:fs'
 import { AWSClient, detectCredentialSource } from '../../aws/client'
 import { buildBoxConvergeScript } from '../shared/box-converge'
+import { EC2_USER_DATA_LIMIT } from '../shared/cloud-init-user-data'
 
 export interface AwsWorkerGroupConfig {
   /** The Auto Scaling group's name, and the prefix of everything it owns. */
@@ -78,8 +79,7 @@ export interface AwsWorkerGroupConfig {
 
 export const UBUNTU_2404_X86_IMAGE = '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id'
 
-/** The most user data EC2 accepts, before base64. */
-export const EC2_USER_DATA_LIMIT = 16_384
+export { EC2_USER_DATA_LIMIT }
 
 export interface AwsTransport {
   request: (options: { service: string, region: string, method: string, path: string, headers?: Record<string, string>, body?: string }) => Promise<any>

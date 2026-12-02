@@ -8,6 +8,7 @@ import type { CloudConfig } from '@ts-cloud/core'
 import type { BoxIamApi } from '../../src/drivers/aws/instance-profile'
 import type { FakeAws } from './aws-fake'
 import { afterAll, beforeEach, describe, expect, it } from 'bun:test'
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -121,6 +122,7 @@ describe('box instance profile', () => {
     const resources = policy.Statement.flatMap(statement => [statement.Resource].flat())
     expect(resources).toEqual([
       'arn:aws:s3:::acme-production-deploy/releases/*',
+      'arn:aws:s3:::acme-production-deploy/bootstrap/*',
       'arn:aws:s3:::acme-backups',
       'arn:aws:s3:::acme-backups/db/*',
     ])
@@ -202,6 +204,7 @@ describe('release staging without a CloudFormation stack', () => {
     expect(aws.callsTo('s3', 'putBucketTagging')[0]!.args[1]).toContainEqual({ Key: 'Project', Value: 'acme' })
     expect(aws.callsTo('s3', 'putBucketLifecycleConfiguration')[0]!.args[1]).toEqual([
       { ID: 'expire-old-releases', Status: 'Enabled', Filter: { Prefix: 'releases/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },
+      { ID: 'expire-old-bootstraps', Status: 'Enabled', Filter: { Prefix: 'bootstrap/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },
     ])
   })
 
@@ -364,5 +367,25 @@ describe('network access: ingress and Elastic IP', () => {
     expect(await releaseElasticIp(aws.client<ElasticIpApi>('ec2')('us-east-1'), 'acme', 'production')).toEqual(['elastic IP 198.51.100.20'])
     expect(aws.callsTo('ec2', 'disassociateAddress')[0]!.args[0]).toEqual({ AssociationId: 'eipassoc-1' })
     expect(aws.callsTo('ec2', 'releaseAddress')[0]!.args[0]).toEqual({ AllocationId: 'eipalloc-1' })
+  })
+})
+
+describe('first-boot user data on the driver path', () => {
+  it('stages a bootstrap too large for user data and launches with the fetch stub', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    // A box whose first boot carries many keys: incompressible, so too big even gzipped.
+    const sshKeys = Array.from({ length: 300 }, (_, i) => ({ name: `key-${i}`, publicKey: `ssh-ed25519 ${randomBytes(48).toString('base64')} key-${i}` }))
+    await driverFor(aws).provisionComputeInfrastructure({ config: config({ sshKeys }), environment: 'production' })
+    const staged = aws.callsTo('s3', 'putObject')[0]!.args[0]
+    expect(staged.bucket).toBe('acme-production-deploy')
+    expect(staged.key).toMatch(/^bootstrap\/[0-9a-f]{64}\.sh$/)
+    const userData = Buffer.from(aws.callsTo('ec2', 'runInstances')[0]!.args[0].UserData, 'base64').toString()
+    expect(userData).toContain(`s3://acme-production-deploy/${staged.key}`)
+  })
+
+  it('sends a bootstrap that fits without touching the bucket', async () => {
+    const aws = fakeAws(freshAccountHandlers())
+    await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(aws.callsTo('s3', 'putObject')).toHaveLength(0)
   })
 })

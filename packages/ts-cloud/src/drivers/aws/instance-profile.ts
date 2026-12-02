@@ -52,7 +52,8 @@ export function buildBoxInlinePolicy(config: CloudConfig, environment: string): 
       Sid: 'ReleaseStagingRead',
       Effect: 'Allow',
       Action: 's3:GetObject',
-      Resource: [`arn:aws:s3:::${staging}/releases/*`],
+      // Releases, and a first-boot script too large for user data.
+      Resource: [`arn:aws:s3:::${staging}/releases/*`, `arn:aws:s3:::${staging}/bootstrap/*`],
     },
   ]
   const backups = config.infrastructure?.compute?.backups

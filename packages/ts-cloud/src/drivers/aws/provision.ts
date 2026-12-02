@@ -11,6 +11,8 @@
 import type { CloudConfig, ComputeConfig } from '@ts-cloud/core'
 import type { IpPermission } from '../../aws/ec2'
 import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { createHash } from 'node:crypto'
+import { EC2_USER_DATA_LIMIT, packCloudInitUserData } from '../shared/cloud-init-user-data'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
 import { buildRpxConfig, buildRpxProvisionScript, usesRpxProxy } from '../shared/rpx-gateway'
 import { sftpFirewallPorts } from '../shared/sftp-provision'
@@ -179,9 +181,48 @@ export function buildAwsUserData(config: CloudConfig, environment?: string): str
   })
 }
 
-/** Base64-encode UserData for the EC2 RunInstances API. */
-export function encodeUserData(userData: string): string {
-  return Buffer.from(userData, 'utf8').toString('base64')
+/** Base64-encode UserData (text or gzipped bytes) for the EC2 RunInstances API. */
+export function encodeUserData(userData: string | Buffer): string {
+  return (typeof userData === 'string' ? Buffer.from(userData, 'utf8') : userData).toString('base64')
+}
+
+/**
+ * The bootstrap as EC2 user data: the shared cloud-config wrapper (the one
+ * Hetzner uses), gzipped whole when only that fits under
+ * {@link EC2_USER_DATA_LIMIT}. Throws `UserDataTooLargeError` with the sizes
+ * when even that is too big.
+ */
+export function packAwsUserData(bootstrapScript: string): string | Buffer {
+  return packCloudInitUserData(bootstrapScript, { limit: EC2_USER_DATA_LIMIT, encoding: 'binary', accepts: 'EC2 accepts user data of' })
+}
+
+/** Staging-bucket key for an over-limit bootstrap: content-addressed, so identical boots share one object. */
+export function awsBootstrapObjectKey(bootstrapScript: string): string {
+  return `bootstrap/${createHash('sha256').update(bootstrapScript).digest('hex')}.sh`
+}
+
+/**
+ * A small first-boot script that fetches the real bootstrap from the staging
+ * bucket with the instance profile and runs it. Used when the bootstrap does
+ * not fit in user data even compressed. The object's SHA-256 is its key, and
+ * it is checked before anything runs.
+ */
+export function buildAwsBootstrapFetchStub(bucket: string, key: string, region: string): string {
+  const sha = key.replace(/^bootstrap\//, '').replace(/\.sh$/, '')
+  return [
+    '#!/bin/bash',
+    'set -euo pipefail',
+    'command -v aws >/dev/null 2>&1 || snap install aws-cli --classic',
+    'for attempt in 1 2 3 4 5 6; do',
+    `  aws s3 cp "s3://${bucket}/${key}" /var/lib/cloud/ts-cloud-bootstrap.sh --region ${region} && break`,
+    '  [ "$attempt" = 6 ] && exit 1',
+    '  sleep 10',
+    'done',
+    `echo "${sha}  /var/lib/cloud/ts-cloud-bootstrap.sh" | sha256sum --check --status`,
+    'chmod 0700 /var/lib/cloud/ts-cloud-bootstrap.sh',
+    'exec bash /var/lib/cloud/ts-cloud-bootstrap.sh',
+    '',
+  ].join('\n')
 }
 
 /**
