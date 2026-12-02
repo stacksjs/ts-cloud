@@ -1,6 +1,6 @@
 import type { RateLimitRule } from './ratelimit'
 import type { WafEvent } from './waf'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, setDefaultTimeout } from 'bun:test'
 import {
   escapeSecLang,
   globToRegex,
@@ -9,6 +9,10 @@ import {
   renderWafInstallScript,
   wafEventTelemetry,
 } from './waf'
+
+// The audit forwarder cases run the generated script in bash repeatedly
+// against a growing log; a loaded runner stretches them past Bun's 5s.
+setDefaultTimeout(30_000)
 
 describe('SecLang escaping', () => {
   it('escapes quotes and backslashes so an argument cannot be ended early', () => {

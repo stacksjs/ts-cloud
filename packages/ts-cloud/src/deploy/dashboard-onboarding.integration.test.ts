@@ -220,5 +220,8 @@ describe('dashboard application onboarding integration', () => {
   // `stx build --no-cache` of the cockpit (~1.7s measured), and this test then
   // detects, resumes, validates and applies a plan on top of it. ~2s
   // standalone, past 5000ms under the full 313-file run.
-  }, 30_000)
+  // Starting the server builds the cockpit with `bunx stx` before any request:
+  // about 6s on an idle machine, several times that when the suite runs files
+  // in parallel and each one is building its own.
+  }, 120_000)
 })

@@ -22,10 +22,12 @@
  */
 
 import type { BoxConfig } from '@ts-cloud/core'
+import { isArmInstanceType } from '@ts-cloud/core'
 import { readFileSync } from 'node:fs'
 import { AWSClient, detectCredentialSource } from '../../aws/client'
 import { buildBoxConvergeScript } from '../shared/box-converge'
 import { EC2_USER_DATA_LIMIT } from '../shared/cloud-init-user-data'
+import { ubuntuImageParameter } from './provision'
 
 export interface AwsWorkerGroupConfig {
   /** The Auto Scaling group's name, and the prefix of everything it owns. */
@@ -57,7 +59,10 @@ export interface AwsWorkerGroupConfig {
    * off. See `planLaunchBackoff`.
    */
   launchBackoffSeconds?: number
-  /** SSM public parameter naming the image. Defaults to Ubuntu 24.04 LTS, x86. */
+  /**
+   * SSM public parameter naming the image. Defaults to Ubuntu 24.04 LTS of the
+   * instance types' architecture: arm64 for Graviton types, amd64 otherwise.
+   */
   imageParameter?: string
   /** Extra tags on every instance. */
   tags?: Record<string, string>
@@ -78,6 +83,24 @@ export interface AwsWorkerGroupConfig {
 }
 
 export const UBUNTU_2404_X86_IMAGE = '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id'
+
+/**
+ * The image parameter a group's launch template boots. The mixed instances
+ * policy launches any of `instanceTypes` from that one template, so they must
+ * share an architecture: a group of Graviton types (m7g, r7g, t4g) gets the
+ * arm64 Ubuntu image, an x86 group the amd64 one, and a group mixing them is
+ * refused rather than left with types that can never launch.
+ */
+export function workerGroupImageParameter(config: Pick<AwsWorkerGroupConfig, 'name' | 'instanceTypes' | 'imageParameter'>): string {
+  if (config.instanceTypes.length === 0)
+    throw new Error(`Worker group ${config.name} declares no instance types`)
+  const arm = config.instanceTypes.filter(type => isArmInstanceType(type))
+  if (arm.length > 0 && arm.length < config.instanceTypes.length) {
+    const x86 = config.instanceTypes.filter(type => !isArmInstanceType(type))
+    throw new Error(`Worker group ${config.name} mixes arm64 (${arm.join(', ')}) and x86_64 (${x86.join(', ')}) instance types; one launch template boots one architecture, so split them into two groups`)
+  }
+  return config.imageParameter ?? ubuntuImageParameter(config.instanceTypes[0]!)
+}
 
 export { EC2_USER_DATA_LIMIT }
 
@@ -791,6 +814,8 @@ export async function convergeAwsWorkerGroup(api: AwsWorkerGroupApi, config: Aws
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
   if (options.userData.length > EC2_USER_DATA_LIMIT)
     throw new Error(`User data is ${options.userData.length} bytes; EC2 allows ${EC2_USER_DATA_LIMIT}`)
+  // Before any resource exists: a group mixing architectures cannot launch.
+  const imageParameter = workerGroupImageParameter(config)
 
   const account = await api.accountId()
   report.push(`account ${account}, region ${api.region}`)
@@ -855,7 +880,7 @@ export async function convergeAwsWorkerGroup(api: AwsWorkerGroupApi, config: Aws
   if (createdProfile)
     await sleep(15_000)
 
-  const image = await api.image(config.imageParameter)
+  const image = await api.image(imageParameter)
   const tags = { Name: config.name, 'ts-cloud:worker-group': config.name, ...config.tags }
   const data: Record<string, unknown> = {
     'LaunchTemplateData.ImageId': image,

@@ -1,5 +1,5 @@
 import type { PreflightContext, SshPreflightFacts } from '../../src/drivers/ssh/preflight'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import {
   evaluatePreflight,
@@ -8,6 +8,10 @@ import {
   preflightFailed,
   SSH_PREFLIGHT_SCRIPT,
 } from '../../src/drivers/ssh/preflight'
+
+// The preflight script is executed in bash with a stripped PATH and shims; a
+// loaded runner stretches those process starts past Bun's default 5s.
+setDefaultTimeout(20_000)
 
 const GIB = 1024 ** 3
 

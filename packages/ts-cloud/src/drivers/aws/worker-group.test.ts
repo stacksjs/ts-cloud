@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { AwsWorkerGroupConfig } from './worker-group'
-import { AwsWorkerGroupApi, awsWorkerGroupApi, buildWorkerUserData, convergeAwsWorkerGroup, flattenQuery, LAUNCH_BACKOFF_AFTER, launchedInstance, onEc2, planLaunchBackoff, planMarket, planWorkerGroup, queryList, queryResult, spotLaunchRefused, spotReclaimed, subnetCidr, transitionTime } from './worker-group'
+import { AwsWorkerGroupApi, awsWorkerGroupApi, UBUNTU_2404_X86_IMAGE, workerGroupImageParameter, buildWorkerUserData, convergeAwsWorkerGroup, flattenQuery, LAUNCH_BACKOFF_AFTER, launchedInstance, onEc2, planLaunchBackoff, planMarket, planWorkerGroup, queryList, queryResult, spotLaunchRefused, spotReclaimed, subnetCidr, transitionTime } from './worker-group'
 
 const config: AwsWorkerGroupConfig = {
   name: 'ci-workers',
@@ -122,10 +122,13 @@ describe('query parameters', () => {
 describe('convergeAwsWorkerGroup', () => {
   function fake(existing: { group?: boolean } = {}) {
     const calls: { service: string, action: string, params: URLSearchParams, region: string }[] = []
+    const images: string[] = []
     const api = new AwsWorkerGroupApi({
       request: async (options: any) => {
-        if (options.service === 'ssm')
+        if (options.service === 'ssm') {
+          images.push(JSON.parse(options.body).Name)
           return { Parameter: { Value: 'ami-0123456789abcdef0' } }
+        }
         const params = new URLSearchParams(options.body)
         const action = String(params.get('Action'))
         calls.push({ service: options.service, action, params, region: options.region })
@@ -143,8 +146,17 @@ describe('convergeAwsWorkerGroup', () => {
         return { [`${action}Response`]: { [`${action}Result`]: answers[action] ?? {} } }
       },
     }, 'us-east-1')
-    return { api, calls }
+    return { api, calls, images }
   }
+
+  test('launches Graviton groups from the arm64 image and x86 groups from the amd64 one', async () => {
+    const arm = fake()
+    await convergeAwsWorkerGroup(arm.api, { ...config, instanceTypes: ['m7g.xlarge', 'r7g.large', 't4g.medium'] }, { userData: '#!/bin/bash\n', sleep: async () => {} })
+    expect(arm.images).toEqual(['/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id'])
+    const x86 = fake()
+    await convergeAwsWorkerGroup(x86.api, config, { userData: '#!/bin/bash\n', sleep: async () => {} })
+    expect(x86.images).toEqual([UBUNTU_2404_X86_IMAGE])
+  })
 
   test('creates a spot mixed instances group and everything it needs', async () => {
     const { api, calls } = fake()
@@ -184,6 +196,23 @@ describe('convergeAwsWorkerGroup', () => {
   test('refuses user data EC2 would reject', async () => {
     const { api } = fake()
     await expect(convergeAwsWorkerGroup(api, config, { userData: 'x'.repeat(20_000) })).rejects.toThrow('16384')
+  })
+})
+
+describe('workerGroupImageParameter', () => {
+  test('follows the shared architecture helper and keeps a declared parameter', () => {
+    expect(workerGroupImageParameter({ ...config, instanceTypes: ['c7g.2xlarge', 'c7gn.xlarge'] })).toContain('/arm64/')
+    expect(workerGroupImageParameter(config)).toBe(UBUNTU_2404_X86_IMAGE)
+    expect(workerGroupImageParameter({ ...config, imageParameter: '/custom/ami' })).toBe('/custom/ami')
+  })
+
+  test('refuses a group mixing architectures before anything is created', async () => {
+    expect(() => workerGroupImageParameter({ ...config, instanceTypes: ['m7g.xlarge', 'm7i.xlarge'] })).toThrow('mixes arm64 (m7g.xlarge) and x86_64 (m7i.xlarge)')
+    expect(() => workerGroupImageParameter({ ...config, instanceTypes: [] })).toThrow('declares no instance types')
+    let requests = 0
+    const api = new AwsWorkerGroupApi({ request: async () => { requests++; return {} } }, 'us-east-1')
+    await expect(convergeAwsWorkerGroup(api, { ...config, instanceTypes: ['m7g.xlarge', 'm7i.xlarge'] }, { userData: '#!/bin/bash\n' })).rejects.toThrow('one launch template boots one architecture')
+    expect(requests).toBe(0)
   })
 })
 

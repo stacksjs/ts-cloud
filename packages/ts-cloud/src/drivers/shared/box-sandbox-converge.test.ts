@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -87,6 +87,12 @@ sys.exit(9)
 }
 
 describe('policy-only sandbox convergence', () => {
+  // Each case runs the generated bash several times, and every id, stat,
+  // install, cat and apparmor_parser it calls is a Python stub: tens of
+  // interpreter starts per case. Fast when idle, well past Bun's default 5s on
+  // a loaded runner, so the budget is explicit.
+  setDefaultTimeout(30_000)
+
   test('has no provisioning, package, account or service operations', () => {
     const script = buildBoxSandboxConvergeScript(box)
     for (const forbidden of ['curl', 'apt-get', 'PANTRY=', 'WANTED_PACKAGES', 'systemctl', 'useradd', 'usermod', 'loginctl', '/etc/rpx', 'resize', 'scp', 'ssh ']) expect(script).not.toContain(forbidden)

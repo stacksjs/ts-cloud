@@ -5,6 +5,14 @@ import { tmpdir } from 'node:os'
 
 const cli = join(import.meta.dir, '../cli.ts')
 
+// Each case cold-starts the whole CLI in a fresh Bun process, which loads and
+// transpiles the command tree before it reaches the check under test. That is
+// well under a second on an idle machine and several seconds on a loaded
+// runner. The kill guard only stops a hung child; it must sit inside the test
+// timeout, and neither may be so tight that a slow cold start reads as a hang.
+const CHILD_GUARD_MS = 45_000
+const TEST_TIMEOUT_MS = 60_000
+
 describe('runtime CLI dry-run safety', () => {
   for (const args of [
     ['runtime:action', 'systemd:fixture:worker.service', 'stop', '--confirm', 'worker'],
@@ -30,7 +38,7 @@ describe('runtime CLI dry-run safety', () => {
             stdout: 'pipe',
             stderr: 'pipe',
           })
-          timeout = setTimeout(() => child?.kill(), 5_000)
+          timeout = setTimeout(() => child?.kill(), CHILD_GUARD_MS)
           const [stdout, stderr, code] = await Promise.all([
             new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
           ])
@@ -47,7 +55,7 @@ describe('runtime CLI dry-run safety', () => {
           if (child) await child.exited
           await rm(root, { recursive: true, force: true })
         }
-      }, 20_000)
+      }, TEST_TIMEOUT_MS)
     }
   }
 })

@@ -14,7 +14,7 @@ import type { ComputeServicesConfig, DatabaseConfig, DatabaseUserConfig, Resolve
 import type { PantrySpec } from './package-manager'
 import type { TypesenseProvisionOptions } from './typesense-provision'
 import { buildMailProvisionScript } from './mail-provision'
-import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, pantryEnvActivation } from './package-manager'
+import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
 import { buildVitessProvisionScript } from './vitess-provision'
 import { buildTypesenseProvisionScript } from './typesense-provision'
 
@@ -87,6 +87,76 @@ interface ServicePlan {
   services: string[]
 }
 
+/**
+ * The PostgreSQL and Redis releases a box installs when `managedServices` names
+ * none. Unpinned, Pantry would hand each box the newest release it publishes,
+ * so a box provisioned later could run a newer major than the ones before it
+ * (Pantry already publishes a PostgreSQL 19 build). These are the releases
+ * ts-cloud is tested against, with builds for both linux architectures.
+ */
+export const DEFAULT_POSTGRES_VERSION = '18.7'
+export const DEFAULT_REDIS_VERSION = '8.12.0'
+
+const EXACT_RELEASE = /^\d+\.\d+(?:\.\d+)?$/
+
+function pinnedRelease(service: 'postgres' | 'redis', spec: ServiceSpec, fallback: string): string {
+  const version = typeof spec === 'object' && spec ? spec.version : undefined
+  if (version === undefined) return fallback
+  if (typeof version !== 'string' || !EXACT_RELEASE.test(version))
+    throw new Error(`managedServices.${service}.version must be an exact release such as ${fallback}, got ${JSON.stringify(version)}`)
+  return version
+}
+
+/** The exact `postgresql.org` release a config installs. */
+export function managedPostgresVersion(services: ComputeServicesConfig = {}): string {
+  return pinnedRelease('postgres', services.postgres, DEFAULT_POSTGRES_VERSION)
+}
+
+/** The exact `redis.io` release a config installs. */
+export function managedRedisVersion(services: ComputeServicesConfig = {}): string {
+  return pinnedRelease('redis', services.redis, DEFAULT_REDIS_VERSION)
+}
+
+/**
+ * Stop before installing a PostgreSQL release of another major than the one a
+ * box already runs. A new major's server cannot open the old major's data
+ * directory: installing over it would leave the database down after the
+ * deploy. The engine in use is asked first (`server_version_num`); with the
+ * server stopped, the releases Pantry has installed stand in for it. A box
+ * with nothing installed, or already on the wanted major, passes untouched.
+ */
+export function buildPostgresMajorGuardScript(version: string): string[] {
+  const want = version.split('.')[0]
+  const root = `${PANTRY_PROJECT_DIR}/pantry/postgresql.org`
+  const explanation = [
+    `[ts-cloud] PostgreSQL $TS_CLOUD_PG_HAVE_MAJOR runs on this box and managedServices.postgres.version asks for ${version} (major ${want}).`,
+    'ts-cloud does not change a PostgreSQL major version in place: the new server cannot read the old data directory, so the database would not come back up.',
+    `To keep deploying, pin managedServices.postgres.version to the installed $TS_CLOUD_PG_HAVE_MAJOR.x release. To upgrade, dump and restore:`,
+    '  1. pg_dumpall -p 5432 -U postgres > /root/postgres-$TS_CLOUD_PG_HAVE_MAJOR.sql   (with the release still serving, or after stopping writes)',
+    '  2. (cd /opt/pantry && pantry stop postgres), then move the old data directory aside',
+    `  3. set managedServices.postgres.version to ${version} and deploy, which installs it and initialises an empty cluster`,
+    '  4. psql -p 5432 -U postgres -f /root/postgres-$TS_CLOUD_PG_HAVE_MAJOR.sql, then remove the old directory once the data is verified',
+  ]
+  return [
+    'TS_CLOUD_PG_HAVE_MAJOR=""',
+    `if [ -d ${root} ]; then`,
+    `  TS_CLOUD_PG_HAVE_NUM="$( (${pantryEnvActivation()}; psql -p 5432 -U postgres -tAc 'SHOW server_version_num') 2>/dev/null || true)"`,
+    '  case "$TS_CLOUD_PG_HAVE_NUM" in',
+    '    \'\'|*[!0-9]*)',
+    // Not answering: the installed releases are the engine its data belongs to.
+    // One that already includes the wanted major means the move was made.
+    `      TS_CLOUD_PG_MAJORS="$(for d in ${root}/v*; do [ -d "$d" ] && basename "$d" | sed -n 's/^v\\([0-9][0-9]*\\)\\..*/\\1/p'; done | sort -u)"`,
+    `      if [ -n "$TS_CLOUD_PG_MAJORS" ] && ! printf '%s\\n' "$TS_CLOUD_PG_MAJORS" | grep -Fx '${want}' >/dev/null; then TS_CLOUD_PG_HAVE_MAJOR="$(printf '%s\\n' "$TS_CLOUD_PG_MAJORS" | tail -n 1)"; fi ;;`,
+    '    *) TS_CLOUD_PG_HAVE_MAJOR=$((TS_CLOUD_PG_HAVE_NUM / 10000)) ;;',
+    '  esac',
+    'fi',
+    `if [ -n "$TS_CLOUD_PG_HAVE_MAJOR" ] && [ "$TS_CLOUD_PG_HAVE_MAJOR" != '${want}' ]; then`,
+    ...explanation.map(line => `  echo "${line}" >&2`),
+    '  exit 1',
+    'fi',
+  ]
+}
+
 function planServices(services: ComputeServicesConfig): ServicePlan {
   const packages: PantrySpec[] = []
   const names: string[] = []
@@ -106,11 +176,11 @@ function planServices(services: ComputeServicesConfig): ServicePlan {
     names.push('mariadb')
   }
   if (enabled(services.postgres)) {
-    packages.push('postgresql.org')
+    packages.push(`postgresql.org@${managedPostgresVersion(services)}`)
     names.push('postgres')
   }
   if (enabled(services.redis)) {
-    packages.push('redis.io')
+    packages.push(`redis.io@${managedRedisVersion(services)}`)
     names.push('redis')
   }
   if (enabled(services.memcached)) {
@@ -161,6 +231,7 @@ export function buildServicesProvisionScript(
   const typesense = buildTypesenseProvisionScript(services.typesense, options)
   if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense]
   return [
+    ...(enabled(services.postgres) ? buildPostgresMajorGuardScript(managedPostgresVersion(services)) : []),
     ...buildPantryInstallScript(plan.packages),
     ...buildPantryServiceScript(plan.services),
     ...vitess,

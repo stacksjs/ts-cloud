@@ -72,6 +72,9 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
     cloudwatch: {
       describeAlarms: () => [],
     },
+    dlm: {
+      getLifecyclePolicies: () => [],
+    },
     budgets: {
       describeBudget: () => null,
       isCostAllocationTagActive: () => true,

@@ -29,12 +29,12 @@ async function findProjectAddress(ec2: ElasticIpApi, slug: string, environment: 
  * time. Idempotent: an address already on the instance is left as it is, and
  * one still on a previous (replaced) instance is moved.
  */
-export async function ensureElasticIp(ec2: ElasticIpApi, slug: string, environment: string, instanceId: string): Promise<{ allocationId: string, publicIp: string }> {
+export async function ensureElasticIp(ec2: ElasticIpApi, slug: string, environment: string, instanceId: string, extraTags: Record<string, string> = {}): Promise<{ allocationId: string, publicIp: string }> {
   let address = await findProjectAddress(ec2, slug, environment)
   if (!address) {
     const allocated = await ec2.allocateAddress({
       Domain: 'vpc',
-      TagSpecifications: [{ ResourceType: 'elastic-ip', Tags: [{ Key: 'Name', Value: `${slug}-${environment}-app` }, ...awsResourceTags(slug, environment)] }],
+      TagSpecifications: [{ ResourceType: 'elastic-ip', Tags: [{ Key: 'Name', Value: `${slug}-${environment}-app` }, ...awsResourceTags(slug, environment, 'app', extraTags)] }],
     })
     if (!allocated.AllocationId || !allocated.PublicIp) throw new Error('AllocateAddress returned no allocation')
     address = { AllocationId: allocated.AllocationId, PublicIp: allocated.PublicIp }

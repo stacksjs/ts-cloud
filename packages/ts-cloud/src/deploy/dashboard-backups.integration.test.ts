@@ -191,5 +191,8 @@ describe('dashboard recovery integration', () => {
   // real dashboard, builds the cockpit, and drives a full HTTP round trip per
   // assertion; it was left below that standard and timed out at 15010ms
   // under a loaded full-suite run — a margin of nothing.
-  }, 30_000)
+  // Starting the server builds the cockpit with `bunx stx` before any request:
+  // about 6s on an idle machine, several times that when the suite runs files
+  // in parallel and each one is building its own.
+  }, 120_000)
 })

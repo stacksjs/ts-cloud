@@ -3,6 +3,7 @@
  * Manages EC2 instances, VPCs, security groups, and related resources using direct API calls
  */
 import { AWSClient } from './client'
+import { isTrue } from './xml-result'
 
 export interface Instance {
   InstanceId?: string
@@ -627,7 +628,7 @@ export class EC2Client {
         State: item.state,
         DhcpOptionsId: item.dhcpOptionsId,
         InstanceTenancy: item.instanceTenancy,
-        IsDefault: item.isDefault === 'true',
+        IsDefault: isTrue(item.isDefault),
         Tags: this.parseTags(item.tagSet?.item),
       })),
     }
@@ -678,7 +679,7 @@ export class EC2Client {
         AvailabilityZone: item.availabilityZone,
         AvailableIpAddressCount: Number.parseInt(item.availableIpAddressCount),
         State: item.state,
-        MapPublicIpOnLaunch: item.mapPublicIpOnLaunch === 'true',
+        MapPublicIpOnLaunch: isTrue(item.mapPublicIpOnLaunch),
         Tags: this.parseTags(item.tagSet?.item),
       })),
     }
@@ -1082,7 +1083,7 @@ export class EC2Client {
             State: vpc.state,
             DhcpOptionsId: vpc.dhcpOptionsId,
             InstanceTenancy: vpc.instanceTenancy,
-            IsDefault: vpc.isDefault === 'true',
+            IsDefault: isTrue(vpc.isDefault),
             Tags: this.parseTags(vpc.tagSet?.item),
           }
         : undefined,
@@ -1146,7 +1147,7 @@ export class EC2Client {
               ? Number.parseInt(subnet.availableIpAddressCount)
               : undefined,
             State: subnet.state,
-            MapPublicIpOnLaunch: subnet.mapPublicIpOnLaunch === 'true',
+            MapPublicIpOnLaunch: isTrue(subnet.mapPublicIpOnLaunch),
             Tags: this.parseTags(subnet.tagSet?.item),
           }
         : undefined,
@@ -1218,6 +1219,31 @@ export class EC2Client {
   /**
    * Delete an EC2 key pair by name. Deleting one that does not exist succeeds.
    */
+  /** Key pairs, optionally filtered (e.g. by tag). */
+  async describeKeyPairs(options: { Filters?: { Name: string; Values: string[] }[] } = {}): Promise<{ KeyPairs: Array<{ KeyName?: string; KeyPairId?: string; CreateTime?: string; Tags?: { Key: string; Value: string }[] }> }> {
+    const params: Record<string, string> = { Action: 'DescribeKeyPairs', Version: '2016-11-15' }
+    options.Filters?.forEach((filter, i) => {
+      params[`Filter.${i + 1}.Name`] = filter.Name
+      filter.Values.forEach((value, j) => { params[`Filter.${i + 1}.Value.${j + 1}`] = value })
+    })
+    const result = await this.client.request({
+      service: 'ec2',
+      region: this.region,
+      method: 'POST',
+      path: '/',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+    })
+    return {
+      KeyPairs: this.parseArray(result?.keySet?.item).map((item: any) => ({
+        KeyName: item.keyName,
+        KeyPairId: item.keyPairId,
+        CreateTime: item.createTime,
+        Tags: this.parseArray(item.tagSet?.item).map((tag: any) => ({ Key: String(tag.key ?? ''), Value: String(tag.value ?? '') })),
+      })),
+    }
+  }
+
   async deleteKeyPair(keyName: string): Promise<void> {
     await this.client.request({
       service: 'ec2',
@@ -1662,6 +1688,8 @@ export class EC2Client {
     Iops?: number
     Throughput?: number
     Encrypted?: boolean
+    /** Create the volume from this snapshot's data. */
+    SnapshotId?: string
     TagSpecifications?: { ResourceType: string; Tags: { Key: string; Value: string }[] }[]
   }): Promise<Volume> {
     const params: Record<string, string> = {
@@ -1670,6 +1698,7 @@ export class EC2Client {
       AvailabilityZone: options.AvailabilityZone,
       Size: String(options.Size),
     }
+    if (options.SnapshotId) params.SnapshotId = options.SnapshotId
     if (options.VolumeType) params.VolumeType = options.VolumeType
     if (options.Iops !== undefined) params.Iops = String(options.Iops)
     if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
@@ -1698,6 +1727,32 @@ export class EC2Client {
     if (options.Iops !== undefined) params.Iops = String(options.Iops)
     if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
     await this.send(params)
+  }
+
+  /** Detach an EBS volume from the instance it is attached to. */
+  async detachVolume(options: { VolumeId: string; InstanceId?: string }): Promise<void> {
+    const params: Record<string, string> = { Action: 'DetachVolume', Version: '2016-11-15', VolumeId: options.VolumeId }
+    if (options.InstanceId) params.InstanceId = options.InstanceId
+    await this.send(params)
+  }
+
+  /** Snapshots, e.g. this account's (`OwnerIds: ['self']`) filtered by tag. */
+  async describeSnapshots(options: { OwnerIds?: string[]; Filters?: { Name: string; Values: string[] }[] } = {}): Promise<{ Snapshots: Array<{ SnapshotId?: string; VolumeId?: string; State?: string; StartTime?: string; VolumeSize?: number; Tags?: { Key: string; Value: string }[] }> }> {
+    const params: Record<string, string> = { Action: 'DescribeSnapshots', Version: '2016-11-15' }
+    options.OwnerIds?.forEach((owner, i) => { params[`Owner.${i + 1}`] = owner })
+    this.encodeFilters(params, options.Filters)
+    const result = await this.send(params)
+    const response = result.DescribeSnapshotsResponse || result
+    return {
+      Snapshots: this.parseArray(response.snapshotSet?.item).map((item: any) => ({
+        SnapshotId: item.snapshotId,
+        VolumeId: item.volumeId,
+        State: item.status,
+        StartTime: item.startTime,
+        VolumeSize: item.volumeSize !== undefined ? Number(item.volumeSize) : undefined,
+        Tags: this.parseArray(item.tagSet?.item).map((tag: any) => ({ Key: String(tag.key ?? ''), Value: String(tag.value ?? '') })),
+      })),
+    }
   }
 
   /** Delete an EBS volume (it must be detached). */
@@ -1771,6 +1826,8 @@ export class EC2Client {
      * one-off job delete its own machine when it is done.
      */
     InstanceInitiatedShutdownBehavior?: 'stop' | 'terminate'
+    /** Launch on the Spot market: a one-time request whose interruption terminates the instance. */
+    InstanceMarketOptions?: { MarketType: 'spot', SpotOptions?: { SpotInstanceType?: 'one-time', InstanceInterruptionBehavior?: 'terminate', MaxPrice?: string } }
     /** Root and extra EBS volumes, e.g. a larger root disk. */
     BlockDeviceMappings?: {
       DeviceName: string
@@ -1823,6 +1880,14 @@ export class EC2Client {
 
     if (options.InstanceInitiatedShutdownBehavior) {
       params.InstanceInitiatedShutdownBehavior = options.InstanceInitiatedShutdownBehavior
+    }
+
+    if (options.InstanceMarketOptions) {
+      params['InstanceMarketOptions.MarketType'] = options.InstanceMarketOptions.MarketType
+      const spot = options.InstanceMarketOptions.SpotOptions
+      if (spot?.SpotInstanceType) params['InstanceMarketOptions.SpotOptions.SpotInstanceType'] = spot.SpotInstanceType
+      if (spot?.InstanceInterruptionBehavior) params['InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior'] = spot.InstanceInterruptionBehavior
+      if (spot?.MaxPrice) params['InstanceMarketOptions.SpotOptions.MaxPrice'] = spot.MaxPrice
     }
 
     options.BlockDeviceMappings?.forEach((mapping, i) => {
@@ -2007,7 +2072,7 @@ export class EC2Client {
               VolumeId: b.ebs.volumeId,
               Status: b.ebs.status,
               AttachTime: b.ebs.attachTime,
-              DeleteOnTermination: b.ebs.deleteOnTermination === 'true',
+              DeleteOnTermination: isTrue(b.ebs.deleteOnTermination),
             }
           : undefined,
       })),

@@ -259,5 +259,7 @@ describe('validateCredentials', () => {
       // This is expected behavior in test environment
       expect(error).toBeDefined()
     }
-  })
+    // Resolves the default profile and, when one exists, calls STS over the
+    // network: a round trip that is not bounded by Bun's 5s default.
+  }, 30_000)
 })

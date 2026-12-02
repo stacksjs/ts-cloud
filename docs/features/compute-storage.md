@@ -62,6 +62,57 @@ monitoring's persisted state. Storage policy lives at
 `/etc/ts-cloud/compute-storage.json`; reports and migration health comparisons
 live under `/var/lib/ts-cloud`. The runtime is TypeScript executed by Bun.
 
+## Scheduled volume snapshots (AWS)
+
+A volume can declare snapshots on a schedule, with a retention by count or by
+age:
+
+```typescript
+volumes: {
+  data: {
+    size: 100,
+    mountPath: '/data',
+    snapshots: { schedule: 'daily', at: '03:00', retention: { count: 7 } },
+  },
+}
+```
+
+`schedule` is `'hourly'`, `'daily'`, `'weekly'` (Sundays), `{ everyHours: 6 }`
+(1, 2, 3, 4, 6, 8, 12 or 24) or an AWS six-field cron body such as
+`{ cron: '0 3 ? * MON-FRI *' }`. Times are UTC; `at` defaults to `03:00`.
+`retention` is exactly one of `{ count }` (1 to 1000) or `{ days }`.
+
+On AWS each snapshotted volume gets an Amazon Data Lifecycle Manager policy
+that targets it by its `Name` tag, reconciled whenever compute changes are
+applied (`cloud apply`, and provisioning an existing box). The first policy
+creates `AWSDataLifecycleManagerDefaultRole` if the account lacks it. Snapshots
+copy the volume's tags and add `Project`, `Environment` and
+`ts-cloud:snapshot-of=<volume name>`. Removing `snapshots` from a volume
+deletes its policy; the snapshots already taken are kept and expire only when
+you delete them.
+
+Hetzner Cloud has no volume snapshot API (server images leave volumes out),
+and the ssh provider has no provider snapshots, so declaring `snapshots` there
+stops the deploy instead of leaving the volume unprotected.
+
+### Restoring a volume from a snapshot
+
+1. Find the snapshot:
+   `aws ec2 describe-snapshots --owner-ids self --filters Name=tag:ts-cloud:snapshot-of,Values=<project>-<environment>-<key>`
+2. Stop the services writing to the volume and unmount it on the box
+   (`systemctl stop <units>`, `umount <mountPath>`).
+3. Detach the live volume and keep it until the restore is verified:
+   `aws ec2 detach-volume --volume-id <live volume>`. Rename it (its `Name`
+   tag) so the next apply does not adopt it again.
+4. Create a volume from the snapshot in the instance's availability zone,
+   tagged like the original so ts-cloud adopts it by name:
+   `aws ec2 create-volume --snapshot-id <snap> --availability-zone <az> --volume-type gp3 --tag-specifications 'ResourceType=volume,Tags=[{Key=Name,Value=<project>-<environment>-<key>},{Key=Project,Value=<project>},{Key=Environment,Value=<environment>},{Key=ts-cloud:volume,Value=<key>}]'`
+5. Run `cloud apply`: it attaches the restored volume, and the storage agent
+   mounts it by its filesystem UUID (the restored filesystem keeps the
+   original's UUID) without reformatting it.
+6. Check the data (for example a checksum of a known file), start the
+   services, and delete the old volume once you are satisfied.
+
 ## Linux mount integration check
 
 The storage agent keeps its root recovery view private before binding releases.

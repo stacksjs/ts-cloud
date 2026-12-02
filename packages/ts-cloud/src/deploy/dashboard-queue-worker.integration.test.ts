@@ -73,5 +73,8 @@ describe('dashboard durable queue worker integration', () => {
   // 30s to match the other dashboard integrations (#177). Booting a real
   // dashboard costs 6.3s on an idle machine, and a loaded full-suite run was
   // measured slowing these 2.4-3.6x, which overran the previous limit outright.
-  }, 30_000)
+  // Starting the server builds the cockpit with `bunx stx` before any request:
+  // about 6s on an idle machine, several times that when the suite runs files
+  // in parallel and each one is building its own.
+  }, 120_000)
 })

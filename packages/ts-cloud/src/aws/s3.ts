@@ -8,6 +8,7 @@ import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AWSClient, resolveS3Endpoint } from './client'
 import { resolveCredentials } from './credentials'
+import { isTrue } from './xml-result'
 
 /**
  * Convert binary data to a fetch-compatible body.
@@ -405,8 +406,13 @@ export class S3Client {
     cacheControl?: string
     contentType?: string
     metadata?: Record<string, string>
+    /** Object tags (`x-amz-tagging`). */
+    tags?: Record<string, string>
   }): Promise<void> {
     const headers: Record<string, string> = {}
+
+    if (options.tags && Object.keys(options.tags).length)
+      headers['x-amz-tagging'] = new URLSearchParams(options.tags).toString()
 
     if (options.acl) {
       headers['x-amz-acl'] = options.acl
@@ -1457,7 +1463,8 @@ export class S3Client {
    * Put bucket tagging
    */
   async putBucketTagging(bucket: string, tags: Array<{ Key: string; Value: string }>): Promise<void> {
-    const tagsXml = tags.map((t) => `<Tag><Key>${t.Key}</Key><Value>${t.Value}</Value></Tag>`).join('')
+    const esc = (v: string): string => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+    const tagsXml = tags.map((t) => `<Tag><Key>${esc(t.Key)}</Key><Value>${esc(t.Value)}</Value></Tag>`).join('')
 
     const body = `<?xml version="1.0" encoding="UTF-8"?>
 <Tagging>
@@ -2526,7 +2533,7 @@ export class S3Client {
         versions.push({
           Key: v.Key,
           VersionId: v.VersionId,
-          IsLatest: v.IsLatest === 'true',
+          IsLatest: isTrue(v.IsLatest),
         })
       }
     }
@@ -2538,7 +2545,7 @@ export class S3Client {
         deleteMarkers.push({
           Key: m.Key,
           VersionId: m.VersionId,
-          IsLatest: m.IsLatest === 'true',
+          IsLatest: isTrue(m.IsLatest),
         })
       }
     }

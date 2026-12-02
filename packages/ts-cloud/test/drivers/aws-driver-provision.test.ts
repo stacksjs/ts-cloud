@@ -48,6 +48,7 @@ function driverFor(aws: FakeAws): AwsDriver {
     cloudWatchClient: aws.client('cloudwatch'),
     snsClient: aws.client('sns'),
     budgetsClient: () => aws.client<BudgetsApi>('budgets')('us-east-1'),
+    dlmClient: aws.client('dlm'),
     accountId: async () => '123456789012',
     cwd: stateDir,
     sleep: async () => {},

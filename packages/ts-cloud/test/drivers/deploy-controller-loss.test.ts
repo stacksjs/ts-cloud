@@ -2,9 +2,21 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { expect, it } from 'bun:test'
+import { expect, it, setDefaultTimeout } from 'bun:test'
 import { LocalBoxDriver } from '../../src/drivers/local-box/driver'
 import { ownedScriptRunner, runLeasedCommand } from '../../src/drivers/shared/owned-script'
+
+// Every case here runs the real owned-script runner: bash, ps, process groups
+// and a lease, some of them under a freshly started Bun controller. The default
+// 5s covers that on an idle machine only.
+setDefaultTimeout(20_000)
+
+// A Bun process that loads the local-box driver from source and starts the
+// deployment: well under a second when idle, many seconds on a loaded runner.
+const CONTROLLER_ADMISSION_MS = 30_000
+// After the controller is killed the runner notices the lost lease and ends the
+// owned group; that is a few seconds of lease expiry plus process teardown.
+const ORPHAN_REAP_MS = 15_000
 
 function identity(pid: number): string {
   try {
@@ -43,7 +55,7 @@ it.each([undefined, 60])('ends only the cancelled deployment and its descendants
   })
   const owned = new Map<number, string>()
   try {
-    const admission = Date.now() + 5000
+    const admission = Date.now() + CONTROLLER_ADMISSION_MS
     while (!existsSync(ready) && identity(controller.pid) && Date.now() < admission)
       await Bun.sleep(20)
     if (!existsSync(ready)) throw new Error(`Controller did not start: ${readFileSync(join(root, 'controller.stderr'), 'utf8')}`)
@@ -55,7 +67,7 @@ it.each([undefined, 60])('ends only the cancelled deployment and its descendants
     }
     controller.kill('SIGKILL')
     await controller.exited
-    const deadline = Date.now() + 7000
+    const deadline = Date.now() + ORPHAN_REAP_MS
     while ([...owned.keys()].some(pid => identity(pid)) && Date.now() < deadline)
       await Bun.sleep(50)
     expect([...owned.keys()].filter(pid => identity(pid))).toEqual([])
@@ -69,7 +81,7 @@ it.each([undefined, 60])('ends only the cancelled deployment and its descendants
     await unrelated.exited
     rmSync(root, { recursive: true, force: true })
   }
-}, 15_000)
+}, CONTROLLER_ADMISSION_MS + ORPHAN_REAP_MS + 15_000)
 
 it('preserves success, failure and private staging without sharing the lease with commands', async () => {
   const result = await runLeasedCommand(['bash', '-c', ownedScriptRunner()], [
@@ -122,7 +134,8 @@ it('expires a silent controller even while its input pipe remains open', async (
   const child = Bun.spawn(['bash', '-c', ownedScriptRunner({ leaseSeconds: 2 })], {
     stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
   })
-  const guard = setTimeout(() => child.kill('SIGTERM'), 8000)
+  // The two-second lease ends the run; the guard only stops a hung child.
+  const guard = setTimeout(() => child.kill('SIGTERM'), 25_000)
   try {
     child.stdin.write(`${Buffer.byteLength(script)}\n${script}ts-cloud-alive\n`)
     await child.stdin.flush()
@@ -137,7 +150,7 @@ it('expires a silent controller even while its input pipe remains open', async (
     try { child.stdin.end() } catch {}
     await child.exited
   }
-}, 10_000)
+}, 30_000)
 
 it('refuses to execute the payload when process ownership cannot be verified', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ts-cloud-group-admission-'))
@@ -161,9 +174,12 @@ it('refuses to execute the payload when process ownership cannot be verified', a
 })
 
 it('enforces the host deadline on TERM-ignoring descendants in the owned group', async () => {
+  // The payload ignores TERM and would sleep for five minutes. Ending within a
+  // fraction of that proves the one-second deadline and its KILL escalation
+  // did the work, with room for a loaded runner's process start-up.
   const started = Date.now()
-  const result = await runLeasedCommand(['bash', '-c', ownedScriptRunner({ timeoutSeconds: 1 })], "trap '' TERM\nsleep 30\n")
+  const result = await runLeasedCommand(['bash', '-c', ownedScriptRunner({ timeoutSeconds: 1 })], "trap '' TERM\nsleep 300\n")
   expect(result.code).toBe(124)
   expect(result.stderr).toContain('deadline exceeded')
-  expect(Date.now() - started).toBeLessThan(8500)
-}, 10_000)
+  expect(Date.now() - started).toBeLessThan(30_000)
+}, 45_000)

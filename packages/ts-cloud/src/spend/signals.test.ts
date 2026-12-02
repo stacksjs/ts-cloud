@@ -240,7 +240,8 @@ describe('busiest routes', () => {
         route: `/r${index}`,
       })
     expect(signals.busiestRoutes(scope, WINDOW, 5).length).toBe(5)
-  })
+    // Seeds 7,200 telemetry rows first: setup that a loaded runner stretches.
+  }, 30_000)
 })
 
 describe('per-signal detector options', () => {
@@ -291,9 +292,10 @@ describe('the cycle covers every signal', () => {
   /**
    * seedTraffic writes ten days of 200 requests an hour, ~48,000 rows, which
    * takes about 1.5s on its own: a third of bun's 5s default, which a loaded
-   * full-suite run can exceed. The work is fixed; only the clock varies.
+   * full-suite run can exceed, and a parallel run on a busy machine has taken
+   * 40s. The work is fixed; only the clock varies.
    */
-  const SEEDED_TIMEOUT_MS = 30_000
+  const SEEDED_TIMEOUT_MS = 90_000
 
   function seedTraffic(context: ReturnType<typeof fixture>, spikeErrors: number) {
     const start = new Date('2026-07-05T12:00:00Z').getTime()

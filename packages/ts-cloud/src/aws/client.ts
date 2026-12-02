@@ -227,6 +227,25 @@ const REJECTED_CREDENTIAL_CODES = new Set([
   'AuthFailure',
 ])
 
+/**
+ * S3 refuses several writes without an integrity header (PutBucketTagging,
+ * PutBucketLifecycleConfiguration, PutBucketCors, DeleteObjects…: "Missing
+ * required header for this request: Content-MD5 OR x-amz-checksum-*"). Every
+ * S3 PUT or POST with an in-memory body gets a Content-MD5 unless the caller
+ * already sent one, so no individual call can forget it. It is added before
+ * signing, so it is covered by the signature.
+ */
+export function withS3Checksum(options: AWSRequestOptions): AWSRequestOptions {
+  if (options.service !== 's3' || options.body === undefined || (options.method !== 'PUT' && options.method !== 'POST'))
+    return options
+  const headers = options.headers ?? {}
+  const has = Object.keys(headers).some(k => k.toLowerCase() === 'content-md5' || k.toLowerCase().startsWith('x-amz-checksum-'))
+  if (has)
+    return options
+  const md5 = crypto.createHash('md5').update(options.body).digest('base64')
+  return { ...options, headers: { ...headers, 'Content-MD5': md5 } }
+}
+
 export class AWSClient {
   private credentials?: AWSCredentials
   /**
@@ -425,6 +444,7 @@ export class AWSClient {
    * Make a signed AWS API request with retry logic and caching
    */
   async request(options: AWSRequestOptions): Promise<any> {
+    options = withS3Checksum(options)
     // Check cache first for GET requests
     if (options.method === 'GET' && this.config.cacheEnabled && options.cacheKey) {
       const cached = this.getFromCache(options.cacheKey)

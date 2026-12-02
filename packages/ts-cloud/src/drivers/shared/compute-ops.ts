@@ -37,7 +37,7 @@ export interface ComputeOpsContext {
   environment: EnvironmentType
   attachTo?: string
   stackName?: string
-  /** Region the cloud config names, for drivers that route by region (AWS). */
+  /** The config's region (`config.project.region`), for drivers that have one. */
   region?: string
   /** Target role label. @default 'app' */
   role?: string
@@ -91,11 +91,11 @@ export async function rollbackComputeSite(
   // through by buddy and not understood here, so a "dry run" was a rollback.
   if (options.dryRun) {
     const plan = await ctx.driver.runRemoteDeploy({
+      region: ctx.region,
       targets,
       commands: ['set -uo pipefail', ...guard, ...buildRollbackPlanScript(paths, options.to ? { to: options.to } : {})],
       comment: `ts-cloud rollback plan ${ctx.slug}/${options.siteName}`,
       tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
-      region: ctx.region,
     })
     return { success: plan.success, error: plan.error, perInstance: plan.perInstance }
   }
@@ -125,11 +125,11 @@ export async function rollbackComputeSite(
     `Rolling back ${options.siteName}${options.to ? ` to ${options.to}` : ' to the previous release'} on ${targets.length} server(s)...`,
   )
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands,
     comment: `ts-cloud rollback ${ctx.slug}/${options.siteName}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
-    region: ctx.region,
   })
   if (!result.success) logger.error(`Rollback failed: ${result.error || 'unknown error'}`)
   else logger.success(`Rolled back ${options.siteName}.`)
@@ -168,11 +168,11 @@ export async function getComputeDeployHistory(
     `[ -f ${history} ] && tail -n ${limit} ${history} || echo "no deploy history for ${options.siteName}"`,
   ]
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands,
     comment: `ts-cloud deploy:history ${ctx.slug}/${options.siteName}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
-    region: ctx.region,
   })
   return { success: result.success, error: result.error, perInstance: result.perInstance }
 }
@@ -193,11 +193,11 @@ export async function runComputeRecipe(
 
   logger.step(`Running recipe '${options.name}' as ${options.user || 'root'} on ${targets.length} server(s)...`)
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands: buildServerRecipeScript({ name: options.name, script: options.script, user: options.user }),
     comment: `ts-cloud recipe ${options.name}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
-    region: ctx.region,
   })
   if (!result.success) logger.error(`Recipe '${options.name}' failed: ${result.error || 'unknown error'}`)
   else logger.success(`Recipe '${options.name}' completed.`)
@@ -223,11 +223,11 @@ export async function restoreDatabaseBackup(
     `Restoring database '${options.database.name}'${options.from ? ` from ${options.from}` : ' from the latest backup'} on ${targets.length} server(s)...`,
   )
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands: buildBackupRestoreScript(options.database, { from: options.from }),
     comment: `ts-cloud db:restore ${ctx.slug}/${options.database.name}`,
     tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
-    region: ctx.region,
   })
   if (!result.success) logger.error(`Restore failed: ${result.error || 'unknown error'}`)
   else logger.success(`Restored ${options.database.name}.`)

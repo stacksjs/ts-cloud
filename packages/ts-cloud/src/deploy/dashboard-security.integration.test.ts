@@ -92,5 +92,8 @@ describe('dashboard security posture integration', () => {
   // login (deliberately slow password hashing), a blocked deploy, a waiver and
   // a remediation. It runs in ~3s locally but measured 5013ms on CI — flaking
   // the whole pipeline on a 13ms margin.
-  }, 30_000)
+  // Starting the server builds the cockpit with `bunx stx` before any request:
+  // about 6s on an idle machine, several times that when the suite runs files
+  // in parallel and each one is building its own.
+  }, 120_000)
 })

@@ -14,7 +14,7 @@ import { awsErrorIs, awsResourceTags } from './provision'
 
 /** The S3 calls staging needs, so tests can supply a fake. */
 export type StagingBucketApi = Pick<S3Client,
-  'headBucket' | 'createBucket' | 'putPublicAccessBlock' | 'putBucketEncryption' | 'putBucketTagging' | 'putBucketLifecycleConfiguration' | 'putObject'>
+  'headBucket' | 'createBucket' | 'putPublicAccessBlock' | 'putBucketEncryption' | 'putBucketTagging' | 'putBucketLifecycleConfiguration' | 'putObject' | 'deleteBucket'>
 
 /** Release archives older than this are expired; a rollback uses the copy already on the box. */
 export const STAGING_RELEASE_EXPIRY_DAYS = 7
@@ -38,7 +38,7 @@ export function stagingLifecycleRules(): Parameters<S3Client['putBucketLifecycle
  * Idempotent: an existing bucket of ours is reused, and re-applying the
  * settings is what makes a changed expiry reach it.
  */
-export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, environment: string): Promise<string> {
+export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, environment: string, extraTags: Record<string, string> = {}): Promise<string> {
   const bucket = awsStagingBucketName(slug, environment)
   let exists: boolean
   try {
@@ -49,9 +49,11 @@ export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, en
       throw new Error(`The release staging bucket ${bucket} exists but this account cannot read it (it may belong to another AWS account). Bucket names are global; rename the project slug or delete the other bucket.`)
     throw error
   }
+  let created = false
   if (!exists) {
     try {
       await s3.createBucket(bucket)
+      created = true
     }
     catch (error) {
       if (awsErrorIs(error, 'BucketAlreadyOwnedByYou')) {
@@ -65,9 +67,25 @@ export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, en
       }
     }
   }
-  await s3.putPublicAccessBlock(bucket, { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
-  await s3.putBucketEncryption(bucket, 'AES256')
-  await s3.putBucketTagging(bucket, awsResourceTags(slug, environment, 'deploy'))
-  await s3.putBucketLifecycleConfiguration(bucket, stagingLifecycleRules())
+  try {
+    // Tags first: if a later step fails, the bucket is at least identifiable as ours.
+    await s3.putBucketTagging(bucket, awsResourceTags(slug, environment, 'deploy', extraTags))
+    await s3.putPublicAccessBlock(bucket, { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
+    await s3.putBucketEncryption(bucket, 'AES256')
+    await s3.putBucketLifecycleConfiguration(bucket, stagingLifecycleRules())
+  }
+  catch (error) {
+    // A bucket this call created and could not configure is removed again, so a
+    // failed provision never leaves an empty, unconfigured bucket behind.
+    if (created) {
+      try {
+        await s3.deleteBucket(bucket)
+      }
+      catch (cleanup) {
+        throw new Error(`Configuring the new staging bucket ${bucket} failed (${error instanceof Error ? error.message : String(error)}), and removing it failed too (${cleanup instanceof Error ? cleanup.message : String(cleanup)}); delete it by hand.`)
+      }
+    }
+    throw error
+  }
   return bucket
 }

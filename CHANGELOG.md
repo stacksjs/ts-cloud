@@ -1,3 +1,31 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.159...v0.16.160)
+
+## ✨ Features
+
+- **deploy**: replace deploys on AWS through deploy, --dry-run and rollback ([548e31a](https://github.com/stacksjs/ts-cloud/commit/548e31a)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **jobs**: job:run, job:status, job:logs and job:reap commands ([6ca6868](https://github.com/stacksjs/ts-cloud/commit/6ca6868)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **jobs**: ephemeral job machines that rent, run, upload and reap ([0bcd8c6](https://github.com/stacksjs/ts-cloud/commit/0bcd8c6)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **deploy**: replacement-instance deploy strategy state machine ([5b5c153](https://github.com/stacksjs/ts-cloud/commit/5b5c153)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **storage**: declarative EBS snapshot schedules for compute volumes ([a96f74e](https://github.com/stacksjs/ts-cloud/commit/a96f74e)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260))
+- **services**: pin managed Postgres and Redis releases ([7c514cc](https://github.com/stacksjs/ts-cloud/commit/7c514cc)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#268](https://github.com/stacksjs/ts-cloud/issues/268))
+
+## 🐛 Bug Fixes
+
+- **aws**: boot worker groups from the image of their architecture ([98d28d4](https://github.com/stacksjs/ts-cloud/commit/98d28d4)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#267](https://github.com/stacksjs/ts-cloud/issues/267))
+- **aws**: run the deploy path in the config's region ([bd27abd](https://github.com/stacksjs/ts-cloud/commit/bd27abd)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#269](https://github.com/stacksjs/ts-cloud/issues/269))
+
+## ✅ Tests
+
+- remove real waits and size explicit timeouts for load ([71aae01](https://github.com/stacksjs/ts-cloud/commit/71aae01)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#270](https://github.com/stacksjs/ts-cloud/issues/270))
+
+## 🔧 Chores
+
+- release v0.16.160 ([01d1132](https://github.com/stacksjs/ts-cloud/commit/01d1132)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.158...v0.16.159)
 
 ## ✨ Features
