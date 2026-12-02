@@ -154,6 +154,61 @@ export function buildPantryInstallScript(specs: readonly PantrySpec[]): string[]
   return [`(umask 022; mkdir -p ${directories} && chmod 0755 ${directories} && cd ${PANTRY_PROJECT_DIR} && pantry install ${unique.map(sh).join(' ')})`]
 }
 
+/** The Pantry binary registry `pantry install` resolves packages from. */
+export const PANTRY_REGISTRY_URL = 'https://registry.pantry.dev'
+
+/**
+ * Before anything is installed, check that Pantry publishes a build of every
+ * package for this host's architecture (`linux-arm64` on Graviton or a Pi,
+ * `linux-x86-64` otherwise): a complete artifact of the pinned version, or,
+ * unpinned, of some stable version. A missing one stops the bootstrap at the
+ * start, naming the package and architecture, instead of half way through
+ * when that package's `pantry install` fails after the others are set up.
+ *
+ * Best effort on anything else: a host without python3, or a registry that
+ * cannot be reached, skips the check with a notice and the install decides.
+ */
+export function buildPantryPlatformPreflightScript(specs: readonly PantrySpec[]): string[] {
+  const unique = [...new Set(specs)]
+  if (unique.length === 0) return []
+  for (const spec of unique) {
+    if (!/^[a-zA-Z0-9._/-]+(?:@[a-zA-Z0-9._+-]+)?$/.test(spec)) throw new Error(`Invalid pantry package spec: ${spec}`)
+  }
+  const check = [
+    'import json, sys, urllib.request',
+    'platform, registry = sys.argv[1], sys.argv[2]',
+    'missing = []',
+    'for spec in sys.argv[3:]:',
+    '    domain, _, version = spec.partition("@")',
+    '    try:',
+    '        with urllib.request.urlopen(f"{registry}/binaries/{domain}/metadata.json", timeout=20) as answer:',
+    '            versions = json.load(answer).get("versions", {})',
+    '    except Exception as error:',
+    '        print(f"ts-cloud: could not read Pantry metadata for {domain} ({error}); the install will decide", file=sys.stderr)',
+    '        continue',
+    '    def complete(info):',
+    '        record = (info or {}).get("platforms", {}).get(platform) or {}',
+    '        return bool(record.get("sha256")) and (record.get("size") or 1) > 0',
+    '    if version:',
+    '        ok = complete(versions.get(version))',
+    '    else:',
+    '        ok = any(complete(info) for name, info in versions.items() if not any(c.isalpha() for c in name.split("-")[0]))',
+    '    if not ok:',
+    '        missing.append(spec)',
+    'if missing:',
+    '    print(f"ts-cloud: Pantry publishes no {platform} build of: {chr(44).join(missing)}. Pin a version that has one, pick an instance type of the other architecture, or publish the build to Pantry first.", file=sys.stderr)',
+    '    sys.exit(1)',
+  ].join('\n')
+  return [
+    'case "$(uname -m)" in aarch64|arm64) TS_CLOUD_PANTRY_PLATFORM=linux-arm64 ;; *) TS_CLOUD_PANTRY_PLATFORM=linux-x86-64 ;; esac',
+    'if command -v python3 >/dev/null 2>&1; then',
+    `  python3 -c ${sh(check)} "$TS_CLOUD_PANTRY_PLATFORM" ${sh(PANTRY_REGISTRY_URL)} ${unique.map(sh).join(' ')} || exit 1`,
+    'else',
+    '  echo "ts-cloud: python3 not found; skipping the Pantry architecture preflight" >&2',
+    'fi',
+  ]
+}
+
 /**
  * Enable (start on boot) and start pantry-managed services now. Service names
  * are pantry's own (`'php-fpm'`, `'nginx'`, `'mysql'`, `'redis'`, …), not the

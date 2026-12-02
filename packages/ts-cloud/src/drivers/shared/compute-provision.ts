@@ -12,14 +12,14 @@
 import type { CloudConfig } from '@ts-cloud/core'
 import { mailFirewallPorts, resolveAppDatabase, resolveCloudProvider, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildBackupProvisionScript } from './backups'
-import { buildDatabaseSetupScript, buildServicesProvisionScript } from './db-provision'
+import { buildDatabaseSetupScript, buildServicesProvisionScript, managedServicePackages } from './db-provision'
 import { buildAppUpdatesScript } from './app-updates'
 import { buildAutoUpdatesScript } from './maintenance'
 import { buildMonitoringScript } from './monitoring'
 import { buildMailProvisionScript } from './mail-provision'
 import { buildNginxServiceScript } from './nginx-vhost'
 import { buildNotifierScript } from './notifications'
-import { buildPantryBootstrapScript } from './package-manager'
+import { buildPantryBootstrapScript, buildPantryPlatformPreflightScript } from './package-manager'
 import { buildPhpProvisionScript } from './php-provision'
 import { usesRpxProxy } from './rpx-gateway'
 import { buildAuthorizedKeysScript } from './ssh-keys'
@@ -78,7 +78,11 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
   // Prepended to the php provision on a PHP box, or to the services block when
   // the box only runs managed services.
   const needsPantry = phpBox || !!compute.managedServices
-  const pantryBootstrap = needsPantry ? buildPantryBootstrapScript() : []
+  // Checked before anything installs: a service with no build for this
+  // host's architecture (an arm64 box) stops the bootstrap at the start.
+  const pantryBootstrap = needsPantry
+    ? [...buildPantryPlatformPreflightScript(managedServicePackages(compute.managedServices)), ...buildPantryBootstrapScript()]
+    : []
 
   const useNginx = !usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment: options?.environment }) })
   const phpProvision = phpBox

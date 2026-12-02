@@ -125,6 +125,18 @@ function planServices(services: ComputeServicesConfig): ServicePlan {
 }
 
 /**
+ * Every Pantry package the managed services install, with the version each
+ * one is pinned to (if any): what the architecture preflight checks.
+ */
+export function managedServicePackages(services: ComputeServicesConfig = {}): PantrySpec[] {
+  const typesense = services.typesense
+  return [
+    ...planServices(services).packages,
+    ...(typesense && typeof typesense === 'object' ? [`typesense.org@${typesense.version ?? '30.2'}` as PantrySpec] : []),
+  ]
+}
+
+/**
  * Build pantry install + enable/start commands for each requested on-box
  * service. Idempotent (pantry install/enable/start are no-ops when satisfied).
  * `options.bindPrivate` is accepted for fleet compatibility; pantry's services

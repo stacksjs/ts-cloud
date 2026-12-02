@@ -1,0 +1,39 @@
+name: arm64 managed services
+
+# Provisions Typesense, Postgres and Redis from Pantry on an arm64 (Graviton
+# class) Ubuntu 24.04 runner with the same scripts a box's first boot runs,
+# and checks each one answers. See scripts/managed-services-smoke.ts.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+  push:
+    branches:
+      - main
+    paths:
+      - packages/ts-cloud/src/drivers/shared/package-manager.ts
+      - packages/ts-cloud/src/drivers/shared/db-provision.ts
+      - packages/ts-cloud/src/drivers/shared/typesense-provision.ts
+      - scripts/managed-services-smoke.ts
+      - .github/workflows/arm64-services.yml
+
+jobs:
+  services:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2.2.0
+
+      - name: Install Dependencies
+        run: bun install
+
+      - name: Generate the provision script
+        run: bun run scripts/managed-services-smoke.ts > smoke.sh
+
+      - name: Provision and check the services
+        run: sudo bash smoke.sh

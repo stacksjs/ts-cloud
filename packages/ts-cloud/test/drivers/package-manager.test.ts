@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   buildPantryBootstrapScript,
   buildPantryInstallScript,
+  buildPantryPlatformPreflightScript,
   buildPantryServiceScript,
   PANTRY_INSTALL_DIR,
   PANTRY_PACKAGES,
@@ -80,5 +81,60 @@ describe('pantryDomain', () => {
 
   it('passes an explicit domain through unchanged', () => {
     expect(pantryDomain('nginx.org')).toBe('nginx.org')
+  })
+})
+
+describe('buildPantryPlatformPreflightScript', () => {
+  const python = Bun.which('python3')
+  const complete = { tarball: 't', sha256: 'abc', size: 10 }
+  const metadata: Record<string, unknown> = {
+    'typesense.org': { versions: { '30.2': { platforms: { 'linux-arm64': complete, 'linux-x86-64': complete } } } },
+    'postgresql.org': { versions: { '18.7': { platforms: { 'linux-arm64': complete } }, '19.0': { platforms: { 'darwin-arm64': complete } } } },
+    'onlyx86.org': { versions: { '1.0': { platforms: { 'linux-x86-64': complete, 'linux-arm64': { tarball: 't', sha256: '', size: 0 } } } } },
+  }
+
+  async function run(specs: string[], arch: string): Promise<{ status: number | null, stderr: string }> {
+    const server = Bun.serve({
+      port: 0,
+      fetch: (request) => {
+        const domain = new URL(request.url).pathname.split('/')[2]!
+        return metadata[domain] ? Response.json(metadata[domain]) : new Response('missing', { status: 404 })
+      },
+    })
+    try {
+      const script = buildPantryPlatformPreflightScript(specs).join('\n')
+        .replace('https://registry.pantry.dev', `http://127.0.0.1:${server.port}`)
+        .replace('"$(uname -m)"', arch)
+      // Async: a synchronous spawn would block the server answering it.
+      const child = Bun.spawn(['bash', '-c', script], { stderr: 'pipe' })
+      const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+      return { status, stderr }
+    }
+    finally { server.stop(true) }
+  }
+
+  it('passes when every package has a complete build for the host architecture', async () => {
+    if (!python) return
+    expect((await run(['typesense.org@30.2', 'postgresql.org'], 'aarch64')).status).toBe(0)
+  })
+
+  it('stops with the package and architecture when a build is missing or a placeholder', async () => {
+    if (!python) return
+    const result = await run(['typesense.org@30.2', 'onlyx86.org@1.0'], 'aarch64')
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('Pantry publishes no linux-arm64 build of: onlyx86.org@1.0')
+    expect((await run(['onlyx86.org@1.0'], 'x86_64')).status).toBe(0)
+  })
+
+  it('leaves an unreachable package to the install instead of failing the preflight', async () => {
+    if (!python) return
+    const result = await run(['unknown.org'], 'aarch64')
+    expect(result.status).toBe(0)
+    expect(result.stderr).toContain('could not read Pantry metadata for unknown.org')
+  })
+
+  it('rejects malformed specs and emits nothing for none', () => {
+    expect(buildPantryPlatformPreflightScript([])).toEqual([])
+    expect(() => buildPantryPlatformPreflightScript(['bad spec;rm' as any])).toThrow()
   })
 })

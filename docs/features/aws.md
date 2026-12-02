@@ -56,6 +56,29 @@ infrastructure: {
 }
 ```
 
+#### Graviton (arm64) and managed services
+
+A Graviton instance type (`m7g.xlarge`, `t4g.small`, ...) boots the arm64
+Ubuntu 24.04 image, and the bootstrap installs the arm64 builds of Pantry and
+of every managed service. Before anything installs, the bootstrap checks that
+Pantry publishes a build of each declared service for the box's architecture,
+and stops at once, naming the package, when one is missing.
+
+Support by architecture, as published in Pantry's registry (checked
+2026-12-01; the arm64 path runs weekly in CI,
+`.github/workflows/arm64-services.yml`):
+
+| Service | Version installed | linux-x86-64 | linux-arm64 |
+|---|---|---|---|
+| Typesense | 30.2 (default `version`) | yes | yes |
+| Postgres | newest stable with a build for the platform: 18.7 (19.0 is published for macOS only) | yes | yes |
+| Redis | newest stable: 8.12.0 | yes | yes |
+| MySQL | 8.0.43 (default pin) | yes | yes |
+
+Postgres and Redis are installed unpinned, so a box provisioned later can get
+a newer release than one provisioned today; Pantry picks the newest stable
+version with a complete build for the box's own architecture.
+
 ### Containers (ECS Fargate)
 
 ```typescript

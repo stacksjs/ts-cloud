@@ -45,6 +45,14 @@ describe('buildAwsUserData', () => {
     expect(ud).toContain('mysql.com')
   })
 
+  it('checks every managed service has a build for the box architecture before installing anything', () => {
+    const ud = buildAwsUserData({ ...phpConfig, infrastructure: { compute: { ...phpConfig.infrastructure!.compute, managedServices: { postgres: true, redis: true, typesense: { apiKey: 'k'.repeat(40) } } } } })
+    const preflight = ud.indexOf('Pantry publishes no')
+    expect(preflight).toBeGreaterThan(-1)
+    expect(preflight).toBeLessThan(ud.indexOf('pantry install'))
+    expect(ud).toContain("'postgresql.org' 'redis.io' 'typesense.org@30.2'")
+  })
+
   it('skips installs for a baked golden image', () => {
     const baked: CloudConfig = {
       ...phpConfig,
