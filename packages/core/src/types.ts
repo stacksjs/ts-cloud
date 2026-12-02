@@ -1929,7 +1929,7 @@ export interface DaemonConfig {
 }
 
 /** A lifecycle event that can trigger a notification. */
-export type NotifyEvent = 'deploy' | 'deploy-failed' | 'ssl' | 'health' | 'backup'
+export type NotifyEvent = 'deploy' | 'deploy-failed' | 'ssl' | 'health' | 'backup' | 'job' | 'job-failed'
 
 /** A literal URL, or a value read on the server without evaluating its env file. */
 export type NotificationEndpoint = string | { envFile: string, variable: string }

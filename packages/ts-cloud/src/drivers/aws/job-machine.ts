@@ -28,8 +28,10 @@
  * Every external effect goes through {@link JobMachineApi}, so each branch is
  * testable with fakes.
  */
-import type { CloudConfig, JobMachineConfig } from '@ts-cloud/core'
+import type { CloudConfig, JobMachineConfig, NotificationsConfig } from '@ts-cloud/core'
 import type { EC2Client, Instance } from '../../aws/ec2'
+import type { SendNotificationsOptions } from '../shared/notifications'
+import { sendNotifications } from '../shared/notifications'
 import { ubuntuImageParameter } from './provision'
 
 export const JOB_TAG = 'ts-cloud:job'
@@ -540,6 +542,60 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
     report.deletedKeyPairs.push(pair.KeyName)
   }
   return report
+}
+
+/** Every declared job, resolved; `only` narrows it to one. */
+export function resolveJobMachines(config: CloudConfig, only?: string): ResolvedJobMachine[] {
+  const names = only ? [only] : Object.keys(config.jobMachines ?? {})
+  return names.map(name => resolveJobMachine(config, name))
+}
+
+/** A job's run records, newest first (run ids sort by time). */
+export async function listJobRuns(store: JobStore, job: ResolvedJobMachine): Promise<JobStatus[]> {
+  const prefix = `${job.artifact.prefix ? `${job.artifact.prefix}/` : ''}_runs/`
+  const keys = (await store.list(prefix)).filter(key => key.endsWith('/status.json')).sort().reverse()
+  const runs: JobStatus[] = []
+  for (const key of keys) {
+    const status = await readStatus(store, key)
+    if (status) runs.push(status)
+  }
+  return runs
+}
+
+/** One run's record: `runId`, or the newest. */
+export async function readJobRun(store: JobStore, job: ResolvedJobMachine, runId?: string): Promise<JobStatus | null> {
+  if (runId) return readStatus(store, jobRunKeys(job, runId).status)
+  return (await listJobRuns(store, job))[0] ?? null
+}
+
+/** What a launch would do, without doing any of it. */
+export function planJobLaunch(job: ResolvedJobMachine): string[] {
+  const destination = `${job.artifact.bucket}/${job.artifact.prefix ? `${job.artifact.prefix}/` : ''}`
+  return [
+    `check ${destination} is writable with $${job.artifact.accessKeyIdEnv}`,
+    'create a temporary key pair and a security group admitting SSH from this machine only',
+    `launch the first available of ${job.instanceTypes.join(', ')} (${job.market}) in ${job.region} with a ${job.diskGb} GB root disk, terminating on shutdown`,
+    `hand over ${job.script} and the credentials over SSH, start it, and delete the key pair`,
+    `the machine reports every 5 min, uploads $JOB_ARTIFACT_DIR to ${destination}<run>/ and terminates itself; it shuts down after ${job.maxAgeHours} h regardless`,
+  ]
+}
+
+/** The message a reap outcome sends. */
+export function formatJobReapEvent(project: string, event: JobReapEvent): string {
+  const head = event.outcome === 'succeeded'
+    ? `[${project}] job ${event.job} run ${event.runId} finished`
+    : `[${project}] job ${event.job} run ${event.runId} FAILED: ${event.reason}`
+  const tail = event.tail.slice(-15)
+  return tail.length && event.outcome === 'failed' ? `${head}\n${tail.join('\n')}` : head
+}
+
+/**
+ * Send a reap outcome to the project's notification channels: `job` for a
+ * success, `job-failed` for a failure (filterable with `notifications.events`).
+ * Returns the channels attempted.
+ */
+export function notifyJobReapEvent(notifications: NotificationsConfig | undefined, project: string, event: JobReapEvent, options: SendNotificationsOptions = {}): Promise<string[]> {
+  return sendNotifications(notifications, event.outcome === 'succeeded' ? 'job' : 'job-failed', formatJobReapEvent(project, event), options)
 }
 
 /**

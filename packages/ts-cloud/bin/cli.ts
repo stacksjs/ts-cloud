@@ -64,6 +64,7 @@ import {
   registerTelemetryCommands,
   registerAlertingCommands,
   registerJobCommands,
+  registerJobMachineCommands,
   registerTunnelCommands,
 } from './commands'
 
@@ -147,6 +148,7 @@ registerRuntimeCommands(app)
 registerTelemetryCommands(app)
 registerAlertingCommands(app)
 registerJobCommands(app)
+registerJobMachineCommands(app)
 
 // Cost & Resources
 registerCostCommands(app)
