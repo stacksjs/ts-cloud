@@ -1,4 +1,4 @@
-import type { CloudConfig, CloudDriver, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, RemoteDeployResult, RunRemoteDeployOptions, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
+import type { ApplyComputeChangesOptions, CloudConfig, CloudDriver, ComputeChangePlan, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, RemoteDeployResult, RunRemoteDeployOptions, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
 import type { Instance } from '../../aws/ec2'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,7 +7,9 @@ import { CloudFormationClient } from '../../aws/cloudformation'
 import { normalizePublicIpv6 } from '../../deploy/server-dns'
 import type { AwsDriverState } from '../shared/driver-state'
 import { readDriverState, writeDriverState } from '../shared/driver-state'
+import { buildOwnedServicesReconcileScript } from '../shared/compute-provision'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
+import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
 import { EC2Client } from '../../aws/ec2'
 import { IAMClient } from '../../aws/iam'
 import { S3Client } from '../../aws/s3'
@@ -138,6 +140,11 @@ export class AwsDriver implements CloudDriver {
         const address = await ensureElasticIp(ec2, slug, environment, first.id)
         publicIp = address.publicIp
         elasticIpAllocationId = address.allocationId
+        // Declared size and disk changes, as on Hetzner, then the owned
+        // operational services (Typesense, backups, mail...) so a config change
+        // reaches a live box instead of only a brand-new one.
+        if (compute.resize || compute.disk?.size !== undefined) await this.applyComputeChanges(options)
+        await this.reconcileOwnedServices(config, environment, region, first.id)
       }
       await this.recordState(stackName, { region, instanceId: first.id, publicIp, deployBucketName, elasticIpAllocationId })
       return {
@@ -235,6 +242,73 @@ export class AwsDriver implements CloudDriver {
       sshUser: 'ubuntu',
       deployStoragePath: '/var/ts-cloud/staging',
     }
+  }
+
+  /**
+   * Converge an existing box to config without deploying sites: security
+   * group rules, root volume growth (filesystem grown online over SSM), and,
+   * only when `compute.resize` asks, the instance type (stop, modify, start).
+   * With `dryRun` it returns the plan and changes nothing.
+   */
+  async applyComputeChanges(options: ApplyComputeChangesOptions): Promise<ComputeChangePlan> {
+    const { config, environment } = options
+    if (config.cloud?.attachTo) throw new Error('Only the compute owner may reconcile server size and storage')
+    const region = this.resolveRegion(config)
+    const slug = config.project.slug
+    const ec2 = this.ec2Client(region)
+
+    const owned = (await ec2.describeInstances({
+      Filters: [
+        { Name: 'tag:Project', Values: [slug] },
+        { Name: 'tag:Environment', Values: [environment] },
+        { Name: 'tag:Role', Values: ['app'] },
+        { Name: 'instance-state-name', Values: ['running', 'pending', 'stopped'] },
+      ],
+    })).Reservations?.flatMap(reservation => reservation.Instances ?? []) ?? []
+    const instance = owned[0]
+    if (!instance?.InstanceId) throw new Error('No existing compute instance found; provision the server first')
+    const instanceId = instance.InstanceId
+
+    const rootVolumeId = instance.BlockDeviceMappings?.find(mapping => mapping.DeviceName === instance.RootDeviceName)?.Ebs?.VolumeId
+    const rootVolume = rootVolumeId ? (await ec2.describeVolumes({ VolumeIds: [rootVolumeId] })).Volumes?.[0] : undefined
+    const sgName = awsSecurityGroupName(slug, environment)
+    const securityGroup = instance.VpcId
+      ? (await ec2.describeSecurityGroups({ Filters: [{ Name: 'group-name', Values: [sgName] }, { Name: 'vpc-id', Values: [instance.VpcId] }] })).SecurityGroups?.[0]
+      : undefined
+
+    const { plan, resizeTo, growRootTo } = planAwsComputeChanges(config, environment, { instance, rootVolume, securityGroup }, { storageOnly: options.storageOnly })
+    if (options.dryRun) return plan
+
+    if (instance.VpcId) await this.ensureSecurityGroup(ec2, config, environment, instance.VpcId)
+    if (growRootTo !== undefined && rootVolumeId) {
+      await ec2.modifyVolume({ VolumeId: rootVolumeId, Size: growRootTo })
+      await this.runOnBox(region, instanceId, buildRootFilesystemGrowScript(growRootTo), 'ts-cloud grow root filesystem', 900)
+    }
+    if (resizeTo) {
+      await ec2.stopInstances([instanceId])
+      if (!await ec2.waitForInstanceState(instanceId, 'stopped', { maxWaitMs: 600000 })) throw new Error(`Instance ${instanceId} did not stop; its type was not changed`)
+      await ec2.modifyInstanceType({ InstanceId: instanceId, InstanceType: resizeTo })
+      await ec2.startInstances([instanceId])
+      if (!await ec2.waitForInstanceState(instanceId, 'running', { maxWaitMs: 600000 })) throw new Error(`Instance ${instanceId} did not come back after the resize to ${resizeTo}`)
+    }
+    return plan
+  }
+
+  /**
+   * Re-apply the box owner's operational services (the same script the
+   * Hetzner and ssh drivers run on a reused box). Idempotent, so it is safe on
+   * every provision; a failure carries the remote error output.
+   */
+  private async reconcileOwnedServices(config: CloudConfig, environment: string, region: string, instanceId: string): Promise<void> {
+    const scripts = buildOwnedServicesReconcileScript(config, environment)
+    if (!scripts.length) return
+    await this.runOnBox(region, instanceId, ['set -e', ...scripts], 'ts-cloud reconcile owned services', 1800)
+  }
+
+  /** Run a script on one instance over SSM, throwing with the remote output on failure. */
+  private async runOnBox(region: string, instanceId: string, commands: string[], comment: string, timeoutSeconds: number): Promise<void> {
+    const result = await this.runSsm(region, { targets: [{ id: instanceId }], commands, comment, timeoutSeconds })
+    if (!result.success) throw new Error(`${comment} failed on ${instanceId}: ${result.error ?? 'unknown error'}`)
   }
 
   /**
@@ -541,7 +615,10 @@ export class AwsDriver implements CloudDriver {
   }
 
   async runRemoteDeploy(options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {
-    const region = this.region
+    return this.runSsm(this.region, options)
+  }
+
+  private async runSsm(region: string, options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {
     const ssm = this.ssmClient(region)
 
     if (options.targets.length > 0) {
@@ -609,7 +686,7 @@ export class AwsDriver implements CloudDriver {
     }> = []
 
     while (Date.now() - startTime < maxWait) {
-      await new Promise((resolve) => setTimeout(resolve, pollInterval))
+      await this.sleep(pollInterval)
       try {
         const invocations = await ssm.listCommandInvocations({ CommandId: commandId, Details: true })
         lastInvocations = invocations

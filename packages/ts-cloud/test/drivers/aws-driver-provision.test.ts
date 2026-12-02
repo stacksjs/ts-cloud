@@ -389,3 +389,91 @@ describe('first-boot user data on the driver path', () => {
     expect(aws.callsTo('s3', 'putObject')).toHaveLength(0)
   })
 })
+
+describe('converging an existing box', () => {
+  const tags = [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'Role', Value: 'app' }, { Key: 'ManagedBy', Value: 'ts-cloud' }]
+  const typesense = { apiKey: 'k'.repeat(40) }
+  const live = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    InstanceId: 'i-live',
+    InstanceType: 't3.small',
+    VpcId: 'vpc-1',
+    RootDeviceName: '/dev/sda1',
+    BlockDeviceMappings: [{ DeviceName: '/dev/sda1', Ebs: { VolumeId: 'vol-root' } }],
+    Tags: tags,
+    ...overrides,
+  })
+  const liveBox = (instance = live(), extra: Record<string, (...args: any[]) => unknown> = {}) => freshAccountHandlers({
+    ec2: {
+      describeInstances: () => ({ Reservations: [{ Instances: [instance] }] }),
+      describeSecurityGroups: () => ({ SecurityGroups: [{ GroupId: 'sg-1', GroupName: 'acme-production-app-sg', IpPermissions: [
+        { IpProtocol: 'tcp', FromPort: 80, ToPort: 80, IpRanges: [{ CidrIp: '0.0.0.0/0' }] },
+        { IpProtocol: 'tcp', FromPort: 443, ToPort: 443, IpRanges: [{ CidrIp: '0.0.0.0/0' }] },
+      ] }] }),
+      describeAddresses: () => ({ Addresses: [{ AllocationId: 'eipalloc-1', PublicIp: '198.51.100.20', InstanceId: 'i-live', Tags: tags }] }),
+      describeVolumes: () => ({ Volumes: [{ VolumeId: 'vol-root', Size: 20 }] }),
+      waitForInstanceState: (id: string) => ({ InstanceId: id }),
+      ...extra,
+    },
+    ssm: {
+      sendCommand: () => ({ CommandId: 'cmd-1' }),
+      listCommandInvocations: () => [{ InstanceId: 'i-live', Status: 'Success' }],
+    },
+  })
+  const commandsOf = (aws: FakeAws, index = 0): string => aws.callsTo('ssm', 'sendCommand')[index]!.args[0].Parameters.commands.join('\n')
+
+  it('re-applies managed services over SSM when the box already exists, the same way every time', async () => {
+    const aws = fakeAws(liveBox())
+    const driver = driverFor(aws)
+    const cfg = config({ managedServices: { typesense } })
+    await driver.provisionComputeInfrastructure({ config: cfg, environment: 'production' })
+    await driver.provisionComputeInfrastructure({ config: cfg, environment: 'production' })
+    expect(aws.callsTo('ssm', 'sendCommand')[0]!.args[0].InstanceIds).toEqual(['i-live'])
+    expect(commandsOf(aws)).toContain('ts-cloud-typesense.service')
+    expect(commandsOf(aws, 1)).toBe(commandsOf(aws, 0))
+    expect(aws.callsTo('ec2', 'runInstances')).toHaveLength(0)
+  })
+
+  it('surfaces a failed reconcile with the remote error output', async () => {
+    const handlers = liveBox()
+    handlers.ssm!.listCommandInvocations = () => [{ InstanceId: 'i-live', Status: 'Failed', StandardErrorContent: 'Authenticated Typesense readiness failed' }]
+    const failing = fakeAws(handlers)
+    await expect(driverFor(failing).provisionComputeInfrastructure({ config: config({ managedServices: { typesense } }), environment: 'production' }))
+      .rejects.toThrow(/reconcile owned services failed on i-live:.*Authenticated Typesense readiness failed/s)
+  })
+
+  it('plans without changing anything on a dry run', async () => {
+    const aws = fakeAws(liveBox())
+    const plan = await driverFor(aws).applyComputeChanges({ config: config({ disk: { size: 40 }, size: 't3.large', allowSsh: true }), environment: 'production', dryRun: true })
+    expect(plan.serverId).toBe('i-live')
+    expect(plan.changes).toEqual([
+      { resource: 'acme-production-app-sg', action: 'authorize', detail: 'tcp 22 from 0.0.0.0/0' },
+      { resource: 'vol-root', action: 'grow', detail: '20 GB to 40 GB, filesystem grown online' },
+      { resource: 'i-live', action: 'hold', detail: 't3.small differs from the declared t3.large; set compute.resize to change it (stops the instance)' },
+    ])
+    for (const write of ['authorizeSecurityGroupIngress', 'revokeSecurityGroupIngress', 'modifyVolume', 'stopInstances', 'modifyInstanceType'])
+      expect(aws.callsTo('ec2', write)).toHaveLength(0)
+    expect(aws.callsTo('ssm', 'sendCommand')).toHaveLength(0)
+  })
+
+  it('grows the root volume and filesystem, and resizes only when compute.resize asks', async () => {
+    const aws = fakeAws(liveBox())
+    await driverFor(aws).applyComputeChanges({ config: config({ disk: { size: 40 }, size: 't3.large', resize: {} }), environment: 'production' })
+    expect(aws.callsTo('ec2', 'modifyVolume')[0]!.args[0]).toEqual({ VolumeId: 'vol-root', Size: 40 })
+    expect(commandsOf(aws)).toContain('resize2fs "$root_src"')
+    expect(aws.callsTo('ec2', 'stopInstances')[0]!.args[0]).toEqual(['i-live'])
+    expect(aws.callsTo('ec2', 'modifyInstanceType')[0]!.args[0]).toEqual({ InstanceId: 'i-live', InstanceType: 't3.large' })
+    expect(aws.callsTo('ec2', 'startInstances')).toHaveLength(1)
+  })
+
+  it('refuses to shrink the root volume or to cross CPU architectures in place', async () => {
+    await expect(driverFor(fakeAws(liveBox())).applyComputeChanges({ config: config({ disk: { size: 10 } }), environment: 'production', dryRun: true }))
+      .rejects.toThrow(/Refusing to shrink the root volume of i-live: 20 GB to 10 GB/)
+    const plan = await driverFor(fakeAws(liveBox())).applyComputeChanges({ config: config({ size: 'm7g.xlarge', resize: {} }), environment: 'production', dryRun: true })
+    expect(plan.changes.at(-1)).toMatchObject({ action: 'hold', detail: expect.stringContaining('changes CPU architecture') })
+  })
+
+  it('reports nothing to do when config already matches', async () => {
+    const plan = await driverFor(fakeAws(liveBox())).applyComputeChanges({ config: config({ disk: { size: 20 } }), environment: 'production', dryRun: true })
+    expect(plan.changes).toEqual([])
+  })
+})

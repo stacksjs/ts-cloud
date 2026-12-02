@@ -64,4 +64,17 @@ describe('EC2 launch options', () => {
     expect(sent[1]).toMatchObject({ Action: 'DisassociateAddress', AssociationId: 'eipassoc-1' })
     expect(sent[2]).toMatchObject({ Action: 'ReleaseAddress', AllocationId: 'eipalloc-1' })
   })
+
+  test('volume calls and the instance type change send what EC2 expects', async () => {
+    const { ec2, sent } = capture({ DescribeVolumesResponse: { volumeSet: { item: { volumeId: 'vol-1', size: '150', volumeType: 'gp3', availabilityZone: 'us-east-1a', status: 'in-use', encrypted: 'true', attachmentSet: { item: { instanceId: 'i-1', device: '/dev/sdf', status: 'attached' } }, tagSet: { item: [{ key: 'Project', value: 'acme' }] } } } } })
+    const { Volumes } = await ec2.describeVolumes({ Filters: [{ Name: 'tag:Project', Values: ['acme'] }] })
+    expect(sent[0]).toMatchObject({ 'Action': 'DescribeVolumes', 'Filter.1.Name': 'tag:Project', 'Filter.1.Value.1': 'acme' })
+    expect(Volumes![0]).toMatchObject({ VolumeId: 'vol-1', Size: 150, Encrypted: true, State: 'in-use', Attachments: [{ InstanceId: 'i-1', Device: '/dev/sdf', State: 'attached' }], Tags: [{ Key: 'Project', Value: 'acme' }] })
+    await ec2.modifyVolume({ VolumeId: 'vol-1', Size: 200 })
+    await ec2.modifyInstanceType({ InstanceId: 'i-1', InstanceType: 'm7g.xlarge' })
+    await ec2.attachVolume({ VolumeId: 'vol-1', InstanceId: 'i-1', Device: '/dev/sdf' })
+    expect(sent[1]).toMatchObject({ Action: 'ModifyVolume', VolumeId: 'vol-1', Size: '200' })
+    expect(sent[2]).toMatchObject({ 'Action': 'ModifyInstanceAttribute', 'InstanceId': 'i-1', 'InstanceType.Value': 'm7g.xlarge' })
+    expect(sent[3]).toMatchObject({ Action: 'AttachVolume', VolumeId: 'vol-1', InstanceId: 'i-1', Device: '/dev/sdf' })
+  })
 })

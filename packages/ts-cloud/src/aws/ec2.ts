@@ -133,6 +133,20 @@ export interface Image {
   }[]
 }
 
+export interface Volume {
+  VolumeId?: string
+  Size?: number
+  VolumeType?: string
+  Iops?: number
+  Throughput?: number
+  Encrypted?: boolean
+  AvailabilityZone?: string
+  /** `creating`, `available`, `in-use`, `deleting`, `deleted`, `error`. */
+  State?: string
+  Attachments?: { InstanceId?: string; Device?: string; State?: string; DeleteOnTermination?: boolean }[]
+  Tags?: { Key?: string; Value?: string }[]
+}
+
 export interface ConsoleOutput {
   InstanceId?: string
   Output?: string
@@ -1626,6 +1640,94 @@ export class EC2Client {
   /** Release an Elastic IP back to AWS. */
   async releaseAddress(options: { AllocationId: string }): Promise<void> {
     await this.send({ Action: 'ReleaseAddress', Version: '2016-11-15', AllocationId: options.AllocationId })
+  }
+
+  /** Describe EBS volumes by id or filter. */
+  async describeVolumes(options: { VolumeIds?: string[]; Filters?: { Name: string; Values: string[] }[] } = {}): Promise<{ Volumes?: Volume[] }> {
+    const params: Record<string, string> = { Action: 'DescribeVolumes', Version: '2016-11-15' }
+    options.VolumeIds?.forEach((id, i) => {
+      params[`VolumeId.${i + 1}`] = id
+    })
+    this.encodeFilters(params, options.Filters)
+    const result = await this.send(params)
+    const response = result.DescribeVolumesResponse || result
+    return { Volumes: this.parseArray(response.volumeSet?.item).map((item: any) => this.parseVolume(item)) }
+  }
+
+  /** Create an EBS volume. */
+  async createVolume(options: {
+    AvailabilityZone: string
+    Size: number
+    VolumeType?: string
+    Iops?: number
+    Throughput?: number
+    Encrypted?: boolean
+    TagSpecifications?: { ResourceType: string; Tags: { Key: string; Value: string }[] }[]
+  }): Promise<Volume> {
+    const params: Record<string, string> = {
+      Action: 'CreateVolume',
+      Version: '2016-11-15',
+      AvailabilityZone: options.AvailabilityZone,
+      Size: String(options.Size),
+    }
+    if (options.VolumeType) params.VolumeType = options.VolumeType
+    if (options.Iops !== undefined) params.Iops = String(options.Iops)
+    if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
+    if (options.Encrypted !== undefined) params.Encrypted = String(options.Encrypted)
+    options.TagSpecifications?.forEach((spec, i) => {
+      params[`TagSpecification.${i + 1}.ResourceType`] = spec.ResourceType
+      spec.Tags.forEach((tag, j) => {
+        params[`TagSpecification.${i + 1}.Tag.${j + 1}.Key`] = tag.Key
+        params[`TagSpecification.${i + 1}.Tag.${j + 1}.Value`] = tag.Value
+      })
+    })
+    const result = await this.send(params)
+    return this.parseVolume(result.CreateVolumeResponse || result)
+  }
+
+  /** Attach an EBS volume to an instance at a device name. */
+  async attachVolume(options: { VolumeId: string; InstanceId: string; Device: string }): Promise<void> {
+    await this.send({ Action: 'AttachVolume', Version: '2016-11-15', VolumeId: options.VolumeId, InstanceId: options.InstanceId, Device: options.Device })
+  }
+
+  /** Change an EBS volume's size, type, IOPS or throughput online. */
+  async modifyVolume(options: { VolumeId: string; Size?: number; VolumeType?: string; Iops?: number; Throughput?: number }): Promise<void> {
+    const params: Record<string, string> = { Action: 'ModifyVolume', Version: '2016-11-15', VolumeId: options.VolumeId }
+    if (options.Size !== undefined) params.Size = String(options.Size)
+    if (options.VolumeType) params.VolumeType = options.VolumeType
+    if (options.Iops !== undefined) params.Iops = String(options.Iops)
+    if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
+    await this.send(params)
+  }
+
+  /** Delete an EBS volume (it must be detached). */
+  async deleteVolume(volumeId: string): Promise<void> {
+    await this.send({ Action: 'DeleteVolume', Version: '2016-11-15', VolumeId: volumeId })
+  }
+
+  /** Change a stopped instance's type. */
+  async modifyInstanceType(options: { InstanceId: string; InstanceType: string }): Promise<void> {
+    await this.send({ 'Action': 'ModifyInstanceAttribute', 'Version': '2016-11-15', 'InstanceId': options.InstanceId, 'InstanceType.Value': options.InstanceType })
+  }
+
+  private parseVolume(item: any): Volume {
+    return {
+      VolumeId: item.volumeId,
+      Size: item.size !== undefined ? Number(item.size) : undefined,
+      VolumeType: item.volumeType,
+      Iops: item.iops !== undefined ? Number(item.iops) : undefined,
+      Throughput: item.throughput !== undefined ? Number(item.throughput) : undefined,
+      Encrypted: item.encrypted === undefined ? undefined : String(item.encrypted) === 'true',
+      AvailabilityZone: item.availabilityZone,
+      State: item.status,
+      Attachments: this.parseArray(item.attachmentSet?.item).map((attachment: any) => ({
+        InstanceId: attachment.instanceId,
+        Device: attachment.device,
+        State: attachment.status,
+        DeleteOnTermination: attachment.deleteOnTermination === undefined ? undefined : String(attachment.deleteOnTermination) === 'true',
+      })),
+      Tags: this.parseTags(item.tagSet?.item),
+    }
   }
 
   /** Send one EC2 Query API call. */
