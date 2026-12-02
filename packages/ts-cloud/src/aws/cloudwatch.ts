@@ -166,7 +166,10 @@ export class CloudWatchClient {
     Statistic: 'Sum' | 'Average' | 'Maximum' | 'Minimum'
     Dimensions?: Array<{ Name: string; Value: string }>
     AlarmActions?: string[]
+    OKActions?: string[]
     AlarmDescription?: string
+    TreatMissingData?: 'breaching' | 'notBreaching' | 'ignore' | 'missing'
+    Tags?: Array<{ Key: string; Value: string }>
   }): Promise<void> {
     const params: Record<string, any> = {
       Action: 'PutMetricAlarm',
@@ -186,6 +189,14 @@ export class CloudWatchClient {
     })
     ;(options.AlarmActions ?? []).forEach((a, i) => {
       params[`AlarmActions.member.${i + 1}`] = a
+    })
+    ;(options.OKActions ?? []).forEach((a, i) => {
+      params[`OKActions.member.${i + 1}`] = a
+    })
+    if (options.TreatMissingData) params.TreatMissingData = options.TreatMissingData
+    ;(options.Tags ?? []).forEach((t, i) => {
+      params[`Tags.member.${i + 1}.Key`] = t.Key
+      params[`Tags.member.${i + 1}.Value`] = t.Value
     })
     await this.query(params)
   }

@@ -18,6 +18,7 @@ import { ensureStagingBucket, STAGING_RELEASE_EXPIRY_DAYS } from '../../src/driv
 import { resolveAwsInstanceType } from '@ts-cloud/core'
 import type { ElasticIpApi } from '../../src/drivers/aws/elastic-ip'
 import { releaseElasticIp } from '../../src/drivers/aws/elastic-ip'
+import { buildBoxAlarms } from '../../src/drivers/aws/alarms'
 import { awsComputeIngressRules, awsRootBlockDeviceMappings, planAwsIngressChanges } from '../../src/drivers/aws/provision'
 import { assertImageArchitecture, awsInstanceArchitecture, ubuntuImageParameter } from '../../src/drivers/aws/provision'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
@@ -42,6 +43,8 @@ function driverFor(aws: FakeAws): AwsDriver {
     ssmClient: aws.client('ssm'),
     iamClient: () => aws.client<BoxIamApi>('iam')('us-east-1'),
     s3Client: aws.client('s3'),
+    cloudWatchClient: aws.client('cloudwatch'),
+    snsClient: aws.client('sns'),
     cwd: stateDir,
     sleep: async () => {},
   })
@@ -498,5 +501,52 @@ describe('converging an existing box', () => {
   it('reports nothing to do when config already matches', async () => {
     const plan = await driverFor(fakeAws(liveBox())).applyComputeChanges({ config: config({ disk: { size: 20 } }), environment: 'production', dryRun: true })
     expect(plan.changes).toEqual([])
+  })
+})
+
+describe('box CloudWatch alarms', () => {
+  it('builds status-check alarms with EC2 recover by default, and an opt-in CPU alarm', () => {
+    const alarms = buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { cpu: { threshold: 85 } }, topicArn: 'arn:aws:sns:us-east-1:1:acme-production-alarms' })
+    expect(alarms.map(alarm => alarm.AlarmName)).toEqual(['acme-production-box-instance-status-check', 'acme-production-box-system-status-check', 'acme-production-box-cpu'])
+    const system = alarms[1]!
+    expect(system).toMatchObject({ Namespace: 'AWS/EC2', MetricName: 'StatusCheckFailed_System', Statistic: 'Maximum', Threshold: 1, Period: 60, EvaluationPeriods: 2, Dimensions: [{ Name: 'InstanceId', Value: 'i-1' }] })
+    expect(system.AlarmActions).toEqual(['arn:aws:automate:us-east-1:ec2:recover', 'arn:aws:sns:us-east-1:1:acme-production-alarms'])
+    expect(alarms[2]).toMatchObject({ MetricName: 'CPUUtilization', Threshold: 85, Period: 300, EvaluationPeriods: 3 })
+    expect(system.Tags).toContainEqual({ Key: 'Project', Value: 'acme' })
+  })
+
+  it('can turn alarms and recovery off and rejects malformed periods', () => {
+    const alarms = buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { instanceStatusCheck: false, systemStatusCheck: { recover: false } } })
+    expect(alarms.map(alarm => alarm.AlarmName)).toEqual(['acme-production-box-system-status-check'])
+    expect(alarms[0]!.AlarmActions).toEqual([])
+    expect(() => buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { cpu: { periodSeconds: 45 } } })).toThrow(/periodSeconds/)
+  })
+
+  it('creates the alarms on provision with an email topic and deletes ones removed from config', async () => {
+    const aws = fakeAws(freshAccountHandlers({
+      sns: {
+        createTopic: () => ({ TopicArn: 'arn:aws:sns:us-east-1:1:acme-production-alarms' }),
+        listSubscriptionsByTopic: () => ({ Subscriptions: [{ Protocol: 'email', Endpoint: 'ops@acme.test' }] }),
+      },
+      cloudwatch: {
+        describeAlarms: () => [{ AlarmName: 'acme-production-box-instance-status-check' }, { AlarmName: 'acme-production-box-cpu' }],
+      },
+    }))
+    const cfg = config({ monitoring: { alarms: { notify: { emails: ['ops@acme.test', 'oncall@acme.test'] } } } })
+    await driverFor(aws).provisionComputeInfrastructure({ config: cfg, environment: 'production' })
+    const put = aws.callsTo('cloudwatch', 'putMetricAlarm').map(call => call.args[0])
+    expect(put.map(alarm => alarm.AlarmName)).toEqual(['acme-production-box-instance-status-check', 'acme-production-box-system-status-check'])
+    expect(put[0].Dimensions).toEqual([{ Name: 'InstanceId', Value: 'i-new' }])
+    expect(put[0].AlarmActions).toEqual(['arn:aws:sns:us-east-1:1:acme-production-alarms'])
+    // Only the address not yet subscribed is subscribed.
+    expect(aws.callsTo('sns', 'subscribe').map(call => call.args[0].Endpoint)).toEqual(['oncall@acme.test'])
+    expect(aws.callsTo('cloudwatch', 'deleteAlarms')[0]!.args[0]).toEqual(['acme-production-box-cpu'])
+  })
+
+  it('removes every box alarm when the section is dropped', async () => {
+    const aws = fakeAws(freshAccountHandlers({ cloudwatch: { describeAlarms: () => [{ AlarmName: 'acme-production-box-system-status-check' }] } }))
+    await driverFor(aws).provisionComputeInfrastructure({ config: config(), environment: 'production' })
+    expect(aws.callsTo('cloudwatch', 'putMetricAlarm')).toHaveLength(0)
+    expect(aws.callsTo('cloudwatch', 'deleteAlarms')[0]!.args[0]).toEqual(['acme-production-box-system-status-check'])
   })
 })

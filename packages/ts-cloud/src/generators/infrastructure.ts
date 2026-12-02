@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveAwsInstanceType, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -2543,13 +2543,16 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
 
     // Monitoring
     if (this.mergedConfig.infrastructure?.monitoring?.alarms) {
+      // An alarm that names no metric watches the stack's own compute: EC2
+      // CPU in server mode, Lambda errors in serverless mode.
+      const serverMode = resolveDeploymentMode(this.mergedConfig) === 'server'
       for (const [name, alarmConfig] of Object.entries(this.mergedConfig.infrastructure.monitoring.alarms)) {
         const { alarm, logicalId } = Monitoring.createAlarm({
           slug,
           environment: env,
           alarmName: `${slug}-${env}-${name}`,
-          metricName: alarmConfig.metricName || 'Errors',
-          namespace: alarmConfig.namespace || 'AWS/Lambda',
+          metricName: alarmConfig.metricName || (serverMode ? 'CPUUtilization' : 'Errors'),
+          namespace: alarmConfig.namespace || (serverMode ? 'AWS/EC2' : 'AWS/Lambda'),
           threshold: alarmConfig.threshold || 1,
           comparisonOperator: (alarmConfig.comparisonOperator || 'GreaterThanThreshold') as 'GreaterThanThreshold',
         })

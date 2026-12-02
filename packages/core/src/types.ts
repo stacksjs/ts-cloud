@@ -4224,6 +4224,44 @@ export interface ComputeMonitoringConfig {
    * Each endpoint must return an {@link EgressReport}.
    */
   egressEndpoints?: EgressEndpointConfig[]
+
+  /**
+   * Alarms raised from outside the box, by the provider (AWS CloudWatch on
+   * the lightweight EC2 path). The on-box collector cannot report that the
+   * instance itself is down or impaired; these can. Reconciled on every
+   * provision: an alarm removed here is deleted, and alarms follow a
+   * replacement instance.
+   */
+  alarms?: ServerAlarmsConfig
+}
+
+/** An alarm on a box metric. `false` turns it off. */
+export interface ServerAlarmThreshold {
+  /** Seconds per evaluation period. @default 60 (status checks), 300 (CPU) */
+  periodSeconds?: number
+  /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU) */
+  evaluationPeriods?: number
+}
+
+/** Box-level alarms. See {@link ComputeMonitoringConfig.alarms}. */
+export interface ServerAlarmsConfig {
+  /** `StatusCheckFailed_Instance`: the OS is unreachable. @default true */
+  instanceStatusCheck?: boolean | ServerAlarmThreshold
+  /**
+   * `StatusCheckFailed_System`: the host underneath is impaired. With
+   * `recover` (the default) EC2 moves the instance to healthy hardware,
+   * keeping its id, Elastic IP and EBS volumes.
+   * @default true
+   */
+  systemStatusCheck?: boolean | (ServerAlarmThreshold & { recover?: boolean })
+  /** Sustained CPU utilization. Off unless set. */
+  cpu?: false | (ServerAlarmThreshold & { /** Percent. @default 80 */ threshold?: number })
+  /**
+   * Where alarms notify: an existing SNS topic, and/or email addresses (ts-cloud
+   * creates `<slug>-<environment>-alarms` and subscribes them; each address
+   * confirms once by email). Without either, alarms still fire and recover.
+   */
+  notify?: { topicArn?: string, emails?: string[] }
 }
 
 /** An application endpoint reporting its own object-storage egress. */

@@ -69,6 +69,9 @@ export function freshAccountHandlers(overrides: AwsHandlers = {}): AwsHandlers {
     s3: {
       headBucket: () => ({ exists: false }),
     },
+    cloudwatch: {
+      describeAlarms: () => [],
+    },
     iam: {
       getRole: () => {
         throw new Error('NoSuchEntity: The role cannot be found.')

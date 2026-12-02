@@ -637,3 +637,21 @@ describe('compute.appUpdates', () => {
     expect(userData).toContain('#!/bin/bash')
   })
 })
+
+describe('stack alarms that name no metric', () => {
+  const alarmsOf = (template: any) => Object.values(template.Resources).filter((resource: any) => resource.Type === 'AWS::CloudWatch::Alarm') as any[]
+
+  it('watch EC2 CPU in server mode, not Lambda errors', () => {
+    const template = generate({ ...baseConfig, infrastructure: { ...baseConfig.infrastructure, monitoring: { alarms: { busy: { threshold: 90 } } } } })
+    const [alarm] = alarmsOf(template)
+    expect(alarm.Properties.Namespace).toBe('AWS/EC2')
+    expect(alarm.Properties.MetricName).toBe('CPUUtilization')
+  })
+
+  it('keep the Lambda default in serverless mode and an explicit namespace everywhere', () => {
+    const serverless = generate({ ...baseConfig, mode: 'serverless', infrastructure: { monitoring: { alarms: { errors: { threshold: 1 } } } } } as CloudConfig)
+    expect(alarmsOf(serverless)[0].Properties.Namespace).toBe('AWS/Lambda')
+    const explicit = generate({ ...baseConfig, infrastructure: { ...baseConfig.infrastructure, monitoring: { alarms: { q: { threshold: 5, namespace: 'AWS/SQS', metricName: 'ApproximateNumberOfMessagesVisible' } } } } })
+    expect(alarmsOf(explicit)[0].Properties.Namespace).toBe('AWS/SQS')
+  })
+})

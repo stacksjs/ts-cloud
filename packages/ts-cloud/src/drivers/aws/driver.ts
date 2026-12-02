@@ -12,14 +12,18 @@ import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shar
 import { applyAwsVolumes, buildAwsVolumeGrowWaitScript, planAwsVolumes, removeAwsVolumes } from './volumes'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
+import { CloudWatchClient } from '../../aws/cloudwatch'
 import { EC2Client } from '../../aws/ec2'
 import { IAMClient } from '../../aws/iam'
 import { S3Client } from '../../aws/s3'
+import { SNSClient } from '../../aws/sns'
 import { SSMClient } from '../../aws/ssm'
 import type { BoxIamApi } from './instance-profile'
 import type { StagingBucketApi } from './staging-bucket'
 import { awsStagingBucketName, ensureStagingBucket } from './staging-bucket'
 import { ensureBoxInstanceProfile, removeBoxInstanceProfile } from './instance-profile'
+import type { AlarmsApi, AlarmTopicApi } from './alarms'
+import { buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } from './alarms'
 import { ensureElasticIp, releaseElasticIp } from './elastic-ip'
 import { UserDataTooLargeError } from '../shared/cloud-init-user-data'
 import { assertImageArchitecture, awsBootstrapObjectKey, awsErrorIs, buildAwsBootstrapFetchStub, packAwsUserData, awsRootBlockDeviceMappings, matchesAwsProjectTags, planAwsIngressChanges, awsComputeIngressRules, awsResourceTags, awsSecurityGroupName, buildAwsUserData, encodeUserData, resolveAwsImageId, selectProjectSecurityGroup, ubuntuImageParameter } from './provision'
@@ -37,6 +41,10 @@ export interface AwsDriverOptions {
   ssmClient?: (region: string) => SSMClient
   /** Build the IAM client (global; signed in us-east-1). Same purpose as {@link ec2Client}. */
   iamClient?: () => BoxIamApi
+  /** Build the CloudWatch client for a region (box alarms). Same purpose as {@link ec2Client}. */
+  cloudWatchClient?: (region: string) => AlarmsApi
+  /** Build the SNS client for a region (alarm notifications). Same purpose as {@link ec2Client}. */
+  snsClient?: (region: string) => AlarmTopicApi
   /** Build the S3 client for a region (release staging). Same purpose as {@link ec2Client}. */
   s3Client?: (region: string) => StagingBucketApi
   /**
@@ -89,6 +97,8 @@ export class AwsDriver implements CloudDriver {
   private readonly ssmClient: (region: string) => SSMClient
   private readonly iamClient: () => BoxIamApi
   private readonly s3Client: (region: string) => StagingBucketApi
+  private readonly cloudWatchClient: (region: string) => AlarmsApi
+  private readonly snsClient: (region: string) => AlarmTopicApi
   private readonly sleep: (ms: number) => Promise<void>
   private readonly cwd?: string
 
@@ -99,6 +109,8 @@ export class AwsDriver implements CloudDriver {
     this.ssmClient = options.ssmClient ?? ((region) => new SSMClient(region))
     this.iamClient = options.iamClient ?? (() => new IAMClient('us-east-1'))
     this.s3Client = options.s3Client ?? ((region) => new S3Client(region))
+    this.cloudWatchClient = options.cloudWatchClient ?? ((region) => new CloudWatchClient(region))
+    this.snsClient = options.snsClient ?? ((region) => new SNSClient(region))
     this.cwd = options.cwd
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   }
@@ -147,6 +159,7 @@ export class AwsDriver implements CloudDriver {
         const address = await ensureElasticIp(ec2, slug, environment, first.id)
         publicIp = address.publicIp
         elasticIpAllocationId = address.allocationId
+        await this.reconcileAlarms(config, environment, region, first.id)
         // Declared size and disk changes, as on Hetzner, then the owned
         // operational services (Typesense, backups, mail...) so a config change
         // reaches a live box instead of only a brand-new one.
@@ -240,6 +253,7 @@ export class AwsDriver implements CloudDriver {
     if (!running) throw new Error(`Instance ${instanceId} did not reach 'running' before timeout`)
     // A stable address that outlives this instance (stop/start, replacement).
     const address = await ensureElasticIp(ec2, slug, environment, instanceId)
+    await this.reconcileAlarms(config, environment, region, instanceId)
     // Volumes are formatted and mounted on the box by the storage agent, which
     // needs the first boot (and its Bun) to have finished.
     if (compute.volumes || compute.deploymentStorage || compute.persistentStorage) {
@@ -416,6 +430,20 @@ export class AwsDriver implements CloudDriver {
     }
   }
 
+  /**
+   * Reconcile the box's CloudWatch alarms to `compute.monitoring.alarms`,
+   * pointed at `instanceId`. With no alarms declared, any left from earlier
+   * config are deleted.
+   */
+  private async reconcileAlarms(config: CloudConfig, environment: string, region: string, instanceId: string): Promise<void> {
+    const slug = config.project.slug
+    const monitoring = config.infrastructure?.compute?.monitoring
+    const alarms = typeof monitoring === 'object' ? monitoring.alarms : undefined
+    const topicArn = alarms ? await ensureAlarmTopic(this.snsClient(region), slug, environment, alarms.notify) : undefined
+    const desired = alarms ? buildBoxAlarms({ slug, environment, region, instanceId, alarms, topicArn }) : []
+    await reconcileBoxAlarms(this.cloudWatchClient(region), slug, environment, desired)
+  }
+
   /** Merge what provisioning learned into the stack's driver state. */
   private async recordState(stackName: string, update: Omit<AwsDriverState, 'provider' | 'stackName'>): Promise<void> {
     const previous = await readDriverState<AwsDriverState>(stackName, this.cwd)
@@ -499,6 +527,9 @@ export class AwsDriver implements CloudDriver {
     const declaredVolumes = resolveComputeVolumes(config, environment)
     if (declaredVolumes.some(volume => volume.deleteProtection === false))
       destroyed.push(...await removeAwsVolumes(ec2, slug, environment, declaredVolumes, this.sleep))
+
+    // Alarms watch an instance that no longer exists.
+    destroyed.push(...(await reconcileBoxAlarms(this.cloudWatchClient(region), slug, environment, [])).deleted.map(name => `alarm ${name}`))
 
     // The address is released once its instance is gone.
     destroyed.push(...await releaseElasticIp(ec2, slug, environment))
