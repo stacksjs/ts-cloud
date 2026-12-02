@@ -3474,6 +3474,20 @@ export interface ComputeConfig {
    */
   deployConcurrency?: number
 
+  /**
+   * How a server-mode deploy reaches the box.
+   *
+   * - `'in-place'` (default): the release is deployed onto the running box.
+   * - `{ type: 'replace' }`: a second box is launched from the same config,
+   *   provisioned, given the release and warmed up without public traffic;
+   *   only once it passes its health check does the public address move to
+   *   it. The old box is kept for `retainOldForMinutes` so a rollback is an
+   *   address switch alone, then terminated. A failed warm-up removes the new
+   *   box and leaves the old one serving. For services that cannot restart
+   *   without an outage, such as an in-memory index that rebuilds for minutes.
+   */
+  deployStrategy?: 'in-place' | ComputeReplaceStrategy
+
   /** Desired PTR hostname on a single owned Hetzner server's public IPs. */
   reverseDns?: string
   /** Explicitly reconcile an existing Hetzner server's size. Never resize by default. */
@@ -4108,6 +4122,32 @@ export interface ComputeVolumeConfig {
    * stops the deploy rather than leaving the volume silently unprotected.
    */
   snapshots?: ComputeVolumeSnapshotConfig
+}
+
+/** See {@link ComputeConfig.deployStrategy}. */
+export interface ComputeReplaceStrategy {
+  type: 'replace'
+  /** Readiness of the new box before it takes the address. */
+  warmUp?: {
+    /** Run on the new box after the release is deployed; a non-zero exit fails the deploy. */
+    command?: string
+    /** Polled on the new box's private address until it answers 2xx/3xx. */
+    healthCheck?: { path: string, port?: number }
+  }
+  /** Longest the warm-up may take before the new box is abandoned. @default 1800 */
+  timeoutSeconds?: number
+  /** Keep the old box this long after the switch, for rollback by address. @default 60 */
+  retainOldForMinutes?: number
+  /**
+   * Per declared volume (`compute.volumes` key), how the new box gets it:
+   * - `'move'` (default): detached from the old box and attached to the new
+   *   one after warm-up, just before the address switch; its writers on the
+   *   old box stop for that moment.
+   * - `'from-snapshot'`: a new volume is created from the volume's latest
+   *   snapshot before the release is deployed, so the new box warms up on
+   *   its own copy and the old one keeps serving from the original.
+   */
+  volumes?: Record<string, 'move' | 'from-snapshot'>
 }
 
 /** See {@link ComputeVolumeConfig.snapshots}. */

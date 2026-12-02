@@ -3,6 +3,10 @@ export { resolveComputeVolumes, buildComputeStorageInstallScript, buildComputeSt
 export type { ResolvedComputeVolume, MountedComputeVolume, ComputeStoragePolicy } from './shared/compute-storage'
 export { planHetznerVolumes, applyHetznerVolumes } from './hetzner/volumes'
 export type { HetznerVolumePlan } from './hetzner/volumes'
+export { finalizeReplaceDeploy, planReplaceDeploy, resolveReplaceStrategy, rollbackReplaceDeploy, runReplaceDeploy } from './shared/replace-deploy'
+export type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ReplacePhase, ResolvedReplaceStrategy } from './shared/replace-deploy'
+export { applyAwsSnapshotPolicies, buildAwsSnapshotPolicyDetails, planAwsSnapshotPolicies } from './aws/volume-snapshots'
+export type { AwsSnapshotPolicyPlan } from './aws/volume-snapshots'
 export { AwsDriver } from './aws/driver'
 export {
   applyWorkerGroupPlan,
