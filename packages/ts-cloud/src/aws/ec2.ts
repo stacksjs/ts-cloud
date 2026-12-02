@@ -3,6 +3,7 @@
  * Manages EC2 instances, VPCs, security groups, and related resources using direct API calls
  */
 import { AWSClient } from './client'
+import { isTrue } from './xml-result'
 
 export interface Instance {
   InstanceId?: string
@@ -627,7 +628,7 @@ export class EC2Client {
         State: item.state,
         DhcpOptionsId: item.dhcpOptionsId,
         InstanceTenancy: item.instanceTenancy,
-        IsDefault: item.isDefault === 'true',
+        IsDefault: isTrue(item.isDefault),
         Tags: this.parseTags(item.tagSet?.item),
       })),
     }
@@ -678,7 +679,7 @@ export class EC2Client {
         AvailabilityZone: item.availabilityZone,
         AvailableIpAddressCount: Number.parseInt(item.availableIpAddressCount),
         State: item.state,
-        MapPublicIpOnLaunch: item.mapPublicIpOnLaunch === 'true',
+        MapPublicIpOnLaunch: isTrue(item.mapPublicIpOnLaunch),
         Tags: this.parseTags(item.tagSet?.item),
       })),
     }
@@ -1082,7 +1083,7 @@ export class EC2Client {
             State: vpc.state,
             DhcpOptionsId: vpc.dhcpOptionsId,
             InstanceTenancy: vpc.instanceTenancy,
-            IsDefault: vpc.isDefault === 'true',
+            IsDefault: isTrue(vpc.isDefault),
             Tags: this.parseTags(vpc.tagSet?.item),
           }
         : undefined,
@@ -1146,7 +1147,7 @@ export class EC2Client {
               ? Number.parseInt(subnet.availableIpAddressCount)
               : undefined,
             State: subnet.state,
-            MapPublicIpOnLaunch: subnet.mapPublicIpOnLaunch === 'true',
+            MapPublicIpOnLaunch: isTrue(subnet.mapPublicIpOnLaunch),
             Tags: this.parseTags(subnet.tagSet?.item),
           }
         : undefined,
@@ -2071,7 +2072,7 @@ export class EC2Client {
               VolumeId: b.ebs.volumeId,
               Status: b.ebs.status,
               AttachTime: b.ebs.attachTime,
-              DeleteOnTermination: b.ebs.deleteOnTermination === 'true',
+              DeleteOnTermination: isTrue(b.ebs.deleteOnTermination),
             }
           : undefined,
       })),

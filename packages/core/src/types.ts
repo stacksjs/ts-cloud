@@ -4188,7 +4188,7 @@ export interface ComputeReplaceStrategy {
     /** Polled on the new box itself (over SSM, from loopback) until it answers 2xx/3xx. */
     healthCheck?: {
       path: string
-      /** @default 80 (the gateway) */
+      /** @default 80 (the rpx gateway); without rpx, the checked site's own `port` */
       port?: number
       /** Host header to send. @default the first site's domain */
       host?: string

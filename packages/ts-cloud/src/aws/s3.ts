@@ -8,6 +8,7 @@ import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AWSClient, resolveS3Endpoint } from './client'
 import { resolveCredentials } from './credentials'
+import { isTrue } from './xml-result'
 
 /**
  * Convert binary data to a fetch-compatible body.
@@ -2532,7 +2533,7 @@ export class S3Client {
         versions.push({
           Key: v.Key,
           VersionId: v.VersionId,
-          IsLatest: v.IsLatest === 'true',
+          IsLatest: isTrue(v.IsLatest),
         })
       }
     }
@@ -2544,7 +2545,7 @@ export class S3Client {
         deleteMarkers.push({
           Key: m.Key,
           VersionId: m.VersionId,
-          IsLatest: m.IsLatest === 'true',
+          IsLatest: isTrue(m.IsLatest),
         })
       }
     }

@@ -12,6 +12,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AwsDriver } from '../../src/drivers/aws/driver'
+import { replaceHealthCheckTarget } from '../../src/drivers/aws/replace-transport'
 import { finalizeReplaceDeploy, resolveReplaceStrategy, rollbackReplaceDeploy, runReplaceDeploy } from '../../src/drivers/shared/replace-deploy'
 import { fakeAws, freshAccountHandlers } from './aws-fake'
 
@@ -162,7 +163,8 @@ describe('a replace deploy on AWS', () => {
     expect(onOld.some(script => script.includes('systemd-escape -p --suffix=mount') && script.includes("'/data/uploads'"))).toBe(true)
     const onNew = w.commands.filter(c => c.instance === 'i-new').map(c => c.script)
     expect(onNew.some(script => script.includes('systemctl start acme-index-warm'))).toBe(true)
-    expect(onNew.some(script => script.includes("curl -fsS -o /dev/null --max-time 10 -H 'Host: acme.example' 'http://127.0.0.1:80/health'"))).toBe(true)
+    // No rpx in front: the Bun site answers on its own port, not :80.
+    expect(onNew.some(script => script.includes("curl -fsS -o /dev/null --max-time 10 -H 'Host: acme.example' 'http://127.0.0.1:3000/health'"))).toBe(true)
 
     // The address and the roles moved together.
     expect(w.address.InstanceId).toBe('i-new')
@@ -209,5 +211,28 @@ describe('a replace deploy on AWS', () => {
     expect((await finalizeReplaceDeploy(transport, retaining)).phase).toBe('done')
     expect(w.instances.get('i-old').State.Name).toBe('terminated')
     expect(w.volumes.has('vol-index')).toBe(true)
+  })
+})
+
+describe('replaceHealthCheckTarget', () => {
+  const web = { domain: 'acme.example', port: 3000, root: '.', start: 'bun run start' }
+  const base = (compute: object = {}): CloudConfig => ({ ...config, sites: { web }, infrastructure: { compute: { mode: 'server', ...compute } } }) as CloudConfig
+
+  it('uses the site port when no gateway fronts the box', () => {
+    expect(replaceHealthCheckTarget(base(), {})).toEqual({ port: 3000, host: 'acme.example' })
+  })
+
+  it('uses the rpx gateway on :80 when rpx fronts the box', () => {
+    expect(replaceHealthCheckTarget(base({ proxy: { engine: 'rpx' } }), {})).toEqual({ port: 80, host: 'acme.example' })
+  })
+
+  it('checks the site the host names, and :80 for a site with no port (nginx)', () => {
+    const cfg = { ...base(), sites: { docs: { domain: 'docs.acme.example', root: 'dist' }, web } } as CloudConfig
+    expect(replaceHealthCheckTarget(cfg, { host: 'acme.example' })).toEqual({ port: 3000, host: 'acme.example' })
+    expect(replaceHealthCheckTarget(cfg, {})).toEqual({ port: 80, host: 'docs.acme.example' })
+  })
+
+  it('keeps an explicit port', () => {
+    expect(replaceHealthCheckTarget(base(), { port: 8080 })).toEqual({ port: 8080, host: 'acme.example' })
   })
 })

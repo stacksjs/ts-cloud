@@ -21,11 +21,13 @@
  *   storage agent mounts it there.
  */
 import type { CloudConfig, ComputeTarget } from '@ts-cloud/core'
+import { resolveMailProxy } from '@ts-cloud/core'
 import type { EC2Client, Instance, Volume } from '../../aws/ec2'
 import type { MountedComputeVolume } from '../shared/compute-storage'
 import type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ResolvedReplaceStrategy } from '../shared/replace-deploy'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { ensureElasticIp } from './elastic-ip'
+import { usesRpxProxy } from '../shared/rpx-gateway'
 import { awsEbsSettings, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { AWS_SNAPSHOT_OF_TAG } from './volume-snapshots'
 import { AWS_VOLUME_KEY_TAG, awsVolumeDevicePath, freeDeviceName, waitForVolume } from './volumes'
@@ -53,6 +55,24 @@ export interface AwsReplaceDeps {
   save: (state: ReplaceDeployState) => Promise<void>
   now: () => number
   sleep: (ms: number) => Promise<void>
+}
+
+/**
+ * Where the warm-up health check knocks on the new box. Behind rpx every
+ * site answers on the gateway (:80) by Host header. Without it a server app
+ * listens on its own port (the one the security group opens) and nothing
+ * listens on :80, so the check goes to that site's port. An explicit
+ * `port` or `host` always wins.
+ */
+export function replaceHealthCheckTarget(config: CloudConfig, check: { port?: number, host?: string }, environment?: string): { port: number, host?: string } {
+  const sites = Object.values(config.sites ?? {}).filter(site => !!site)
+  const host = check.host ?? sites.find(site => site.domain)?.domain
+  if (check.port !== undefined) return { port: check.port, ...(host ? { host } : {}) }
+  const compute = config.infrastructure?.compute
+  const gateway = usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })
+  const site = sites.find(item => item.domain === host) ?? sites[0]
+  const port = !gateway && typeof site?.port === 'number' ? site.port : 80
+  return { port, ...(host ? { host } : {}) }
 }
 
 function shellQuote(value: string): string {
@@ -156,8 +176,7 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
   const healthCheck = async (target: ReplaceInstance, deadline: number): Promise<void> => {
     const check = deps.strategy.warmUp.healthCheck
     if (!check) return
-    const port = check.port ?? 80
-    const host = check.host ?? Object.values(config.sites ?? {}).find(site => site?.domain)?.domain
+    const { port, host } = replaceHealthCheckTarget(config, check, environment)
     const curl = `curl -fsS -o /dev/null --max-time 10 ${host ? `-H ${shellQuote(`Host: ${host}`)} ` : ''}${shellQuote(`http://127.0.0.1:${port}${check.path}`)}`
     let last = ''
     for (;;) {
