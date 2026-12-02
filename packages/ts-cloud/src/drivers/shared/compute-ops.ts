@@ -37,6 +37,8 @@ export interface ComputeOpsContext {
   environment: EnvironmentType
   attachTo?: string
   stackName?: string
+  /** The config's region (`config.project.region`), for drivers that have one. */
+  region?: string
   /** Target role label. @default 'app' */
   role?: string
   logger?: ComputeOpsLogger
@@ -56,6 +58,7 @@ async function findTargets(ctx: ComputeOpsContext) {
     role: ctx.role || 'app',
     attachTo: ctx.attachTo,
     stackName: ctx.stackName,
+    region: ctx.region,
   })
   return targets
 }
@@ -88,6 +91,7 @@ export async function rollbackComputeSite(
   // through by buddy and not understood here, so a "dry run" was a rollback.
   if (options.dryRun) {
     const plan = await ctx.driver.runRemoteDeploy({
+      region: ctx.region,
       targets,
       commands: ['set -uo pipefail', ...guard, ...buildRollbackPlanScript(paths, options.to ? { to: options.to } : {})],
       comment: `ts-cloud rollback plan ${ctx.slug}/${options.siteName}`,
@@ -121,6 +125,7 @@ export async function rollbackComputeSite(
     `Rolling back ${options.siteName}${options.to ? ` to ${options.to}` : ' to the previous release'} on ${targets.length} server(s)...`,
   )
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands,
     comment: `ts-cloud rollback ${ctx.slug}/${options.siteName}`,
@@ -163,6 +168,7 @@ export async function getComputeDeployHistory(
     `[ -f ${history} ] && tail -n ${limit} ${history} || echo "no deploy history for ${options.siteName}"`,
   ]
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands,
     comment: `ts-cloud deploy:history ${ctx.slug}/${options.siteName}`,
@@ -187,6 +193,7 @@ export async function runComputeRecipe(
 
   logger.step(`Running recipe '${options.name}' as ${options.user || 'root'} on ${targets.length} server(s)...`)
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands: buildServerRecipeScript({ name: options.name, script: options.script, user: options.user }),
     comment: `ts-cloud recipe ${options.name}`,
@@ -216,6 +223,7 @@ export async function restoreDatabaseBackup(
     `Restoring database '${options.database.name}'${options.from ? ` from ${options.from}` : ' from the latest backup'} on ${targets.length} server(s)...`,
   )
   const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
     targets,
     commands: buildBackupRestoreScript(options.database, { from: options.from }),
     comment: `ts-cloud db:restore ${ctx.slug}/${options.database.name}`,

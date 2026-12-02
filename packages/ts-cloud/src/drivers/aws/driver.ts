@@ -718,7 +718,9 @@ export class AwsDriver implements CloudDriver {
   }
 
   async runRemoteDeploy(options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {
-    return this.runSsm(this.region, options)
+    // The config's region when the caller resolved one: SSM commands must go
+    // where findComputeTargets looked, not wherever this driver was built.
+    return this.runSsm(options.region ?? this.region, options)
   }
 
   private async runSsm(region: string, options: RunRemoteDeployOptions): Promise<RemoteDeployResult> {

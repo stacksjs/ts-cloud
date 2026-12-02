@@ -273,7 +273,8 @@ export async function runDashboardOperation(
     }
   }
 
-  const ctx = { driver, slug, environment, role: 'app' as const }
+  const region = config.project.region
+  const ctx = { driver, slug, environment, region, role: 'app' as const }
 
   if (operation.group === 'deploy') {
     const to = options.to && /^[A-Za-z0-9._-]+$/.test(options.to) ? options.to : undefined
@@ -285,7 +286,7 @@ export async function runDashboardOperation(
     return fromComputeOps(operation.id, 'db restore', r)
   }
 
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app' })
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', region })
   if (!targets.length)
     return { operation: operation.id, ok: false, error: 'No app server target was found for this environment.' }
 
@@ -312,6 +313,7 @@ export async function runDashboardOperation(
   }
 
   const result = await driver.runRemoteDeploy({
+    region,
     targets: [targets[0]],
     commands,
     comment: `ts-cloud dashboard:${operation.id}`,
