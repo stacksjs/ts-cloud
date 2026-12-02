@@ -8,6 +8,8 @@ import { normalizePublicIpv6 } from '../../deploy/server-dns'
 import type { AwsDriverState } from '../shared/driver-state'
 import { readDriverState, writeDriverState } from '../shared/driver-state'
 import { buildOwnedServicesReconcileScript } from '../shared/compute-provision'
+import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
+import { applyAwsVolumes, buildAwsVolumeGrowWaitScript, planAwsVolumes, removeAwsVolumes } from './volumes'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
 import { EC2Client } from '../../aws/ec2'
@@ -69,6 +71,11 @@ export function readPinnedInstanceId(stackName: string): string | null {
   } catch {
     return null
   }
+}
+
+/** Whether a reused box has declared size or storage changes to apply. */
+function needsComputeChanges(compute: NonNullable<NonNullable<CloudConfig['infrastructure']>['compute']>): boolean {
+  return !!(compute.resize || compute.disk?.size !== undefined || compute.volumes || compute.deploymentStorage || compute.persistentStorage)
 }
 
 export class AwsDriver implements CloudDriver {
@@ -143,7 +150,7 @@ export class AwsDriver implements CloudDriver {
         // Declared size and disk changes, as on Hetzner, then the owned
         // operational services (Typesense, backups, mail...) so a config change
         // reaches a live box instead of only a brand-new one.
-        if (compute.resize || compute.disk?.size !== undefined) await this.applyComputeChanges(options)
+        if (needsComputeChanges(compute)) await this.applyComputeChanges(options)
         await this.reconcileOwnedServices(config, environment, region, first.id)
       }
       await this.recordState(stackName, { region, instanceId: first.id, publicIp, deployBucketName, elasticIpAllocationId })
@@ -233,6 +240,12 @@ export class AwsDriver implements CloudDriver {
     if (!running) throw new Error(`Instance ${instanceId} did not reach 'running' before timeout`)
     // A stable address that outlives this instance (stop/start, replacement).
     const address = await ensureElasticIp(ec2, slug, environment, instanceId)
+    // Volumes are formatted and mounted on the box by the storage agent, which
+    // needs the first boot (and its Bun) to have finished.
+    if (compute.volumes || compute.deploymentStorage || compute.persistentStorage) {
+      await this.waitForBoot(region, instanceId)
+      await this.applyComputeChanges(options)
+    }
     await this.recordState(stackName, { region, instanceId, publicIp: address.publicIp, deployBucketName, instanceProfile: profile.name, elasticIpAllocationId: address.allocationId })
     return {
       deployBucketName,
@@ -277,12 +290,26 @@ export class AwsDriver implements CloudDriver {
       : undefined
 
     const { plan, resizeTo, growRootTo } = planAwsComputeChanges(config, environment, { instance, rootVolume, securityGroup }, { storageOnly: options.storageOnly })
+    const compute = config.infrastructure?.compute
+    const volumes = await planAwsVolumes(ec2, instance, slug, environment, resolveComputeVolumes(config, environment))
+    plan.changes.push(...volumes.flatMap(volume => volume.actions.map(action => ({ resource: volume.declaration.name, action, detail: `${volume.declaration.size} GB at ${volume.declaration.mountPath}` }))))
+    if (compute?.deploymentStorage) plan.changes.push({ resource: compute.deploymentStorage.volume, action: 'place-deployments', detail: `Reconcile release directories on the volume; ${compute.deploymentStorage.migrateExisting ? 'verify and migrate existing files' : 'refuse nonempty directories'}` })
+    if (compute?.persistentStorage) plan.changes.push({ resource: compute.persistentStorage.volume, action: 'place-persistent-data', detail: `Verify and migrate ${compute.persistentStorage.paths.length} persistent directories with declared writers stopped during cutover` })
     if (options.dryRun) return plan
 
     if (instance.VpcId) await this.ensureSecurityGroup(ec2, config, environment, instance.VpcId)
     if (growRootTo !== undefined && rootVolumeId) {
       await ec2.modifyVolume({ VolumeId: rootVolumeId, Size: growRootTo })
       await this.runOnBox(region, instanceId, buildRootFilesystemGrowScript(growRootTo), 'ts-cloud grow root filesystem', 900)
+    }
+    const mounted = await applyAwsVolumes(ec2, instance, slug, environment, volumes, this.sleep)
+    if (compute?.volumes || compute?.deploymentStorage) {
+      const grown = volumes.filter(volume => volume.actions.includes('grow')).map(volume => ({ device: mounted.find(m => m.key === volume.declaration.key)!.device, size: volume.declaration.size }))
+      await this.runOnBox(region, instanceId, [
+        'set -e',
+        ...buildAwsVolumeGrowWaitScript(grown),
+        ...buildComputeStorageInstallScript({ volumes: mounted, deploymentStorage: compute?.deploymentStorage, persistentStorage: compute?.persistentStorage, webRoot: '/var/www' }),
+      ], 'ts-cloud apply configured compute storage', 7200)
     }
     if (resizeTo) {
       await ec2.stopInstances([instanceId])
@@ -303,6 +330,24 @@ export class AwsDriver implements CloudDriver {
     const scripts = buildOwnedServicesReconcileScript(config, environment)
     if (!scripts.length) return
     await this.runOnBox(region, instanceId, ['set -e', ...scripts], 'ts-cloud reconcile owned services', 1800)
+  }
+
+  /**
+   * Wait until a new instance answers SSM and its first boot has finished.
+   * The SSM agent registers a minute or so after launch, and until then
+   * SendCommand refuses the instance id.
+   */
+  private async waitForBoot(region: string, instanceId: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.runOnBox(region, instanceId, ['cloud-init status --wait >/dev/null 2>&1 || true'], 'ts-cloud wait for first boot', 3600)
+        return
+      }
+      catch (error) {
+        if (!awsErrorIs(error, 'InvalidInstanceId') || attempt >= 40) throw error
+        await this.sleep(15000)
+      }
+    }
   }
 
   /** Run a script on one instance over SSM, throwing with the remote output on failure. */
@@ -447,6 +492,11 @@ export class AwsDriver implements CloudDriver {
         }
       }
     }
+
+    // Volumes outlive the instance unless declared with deleteProtection: false.
+    const declaredVolumes = resolveComputeVolumes(config, environment)
+    if (declaredVolumes.some(volume => volume.deleteProtection === false))
+      destroyed.push(...await removeAwsVolumes(ec2, slug, environment, declaredVolumes, this.sleep))
 
     // The address is released once its instance is gone.
     destroyed.push(...await releaseElasticIp(ec2, slug, environment))

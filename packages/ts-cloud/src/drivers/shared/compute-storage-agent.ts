@@ -130,6 +130,9 @@ export async function computeStorageAgent(policy: ComputeStoragePolicy, argv: st
       let format = tryRun('blkid', ['-s', 'TYPE', '-o', 'value', volume.device])
       if (!format) {
         if (!volume.allowFormat) throw new Error(`Refusing to format adopted volume ${volume.name}; no recognized filesystem`)
+        // A partitioned disk has no filesystem signature of its own but is not blank.
+        if (tryRun('blkid', ['-p', '-s', 'PTTYPE', '-o', 'value', volume.device]))
+          throw new Error(`Refusing to format ${volume.name}: ${volume.device} carries a partition table`)
         run('mkfs.ext4', ['-m', '1', volume.device]); format = 'ext4'
       }
       if (format !== 'ext4') throw new Error(`Refusing to replace ${format} filesystem on ${volume.name}`)

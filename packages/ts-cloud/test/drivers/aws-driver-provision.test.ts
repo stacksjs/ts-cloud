@@ -472,6 +472,29 @@ describe('converging an existing box', () => {
     expect(plan.changes.at(-1)).toMatchObject({ action: 'hold', detail: expect.stringContaining('changes CPU architecture') })
   })
 
+  it('plans and applies declared EBS volumes through the shared storage agent', async () => {
+    const handlers = liveBox(live({ Placement: { AvailabilityZone: 'us-east-1a' } }), {
+      describeVolumes: (options: { VolumeIds?: string[], Filters?: unknown }) => {
+        if (options.VolumeIds?.[0] === 'vol-root') return { Volumes: [{ VolumeId: 'vol-root', Size: 20 }] }
+        if (options.VolumeIds) return { Volumes: [{ VolumeId: options.VolumeIds[0], State: 'available', Attachments: [{ InstanceId: 'i-live', State: 'attached' }], Tags: tags }] }
+        return { Volumes: [] }
+      },
+      createVolume: () => ({ VolumeId: 'vol-data' }),
+    })
+    const cfg = config({ volumes: { data: { size: 150, mountPath: '/data' } } })
+    const dry = fakeAws(handlers)
+    const plan = await driverFor(dry).applyComputeChanges({ config: cfg, environment: 'production', dryRun: true })
+    expect(plan.changes.filter(change => change.resource === 'acme-production-data').map(change => change.action)).toEqual(['create', 'attach', 'mount'])
+    expect(dry.callsTo('ec2', 'createVolume')).toHaveLength(0)
+
+    const aws = fakeAws(handlers)
+    await driverFor(aws).applyComputeChanges({ config: cfg, environment: 'production' })
+    expect(aws.callsTo('ec2', 'createVolume')).toHaveLength(1)
+    const script = commandsOf(aws)
+    expect(script).toContain('compute-storage.mjs')
+    expect(script).toContain('/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_voldata')
+  })
+
   it('reports nothing to do when config already matches', async () => {
     const plan = await driverFor(fakeAws(liveBox())).applyComputeChanges({ config: config({ disk: { size: 20 } }), environment: 'production', dryRun: true })
     expect(plan.changes).toEqual([])

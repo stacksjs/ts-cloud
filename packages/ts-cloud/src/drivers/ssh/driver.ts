@@ -17,6 +17,7 @@ import type {
   CloudDriver,
   ComputeStackOutputs,
   ComputeTarget,
+  EnvironmentType,
   FindComputeTargetsOptions,
   ProvisionComputeOptions,
   RemoteDeployInstanceResult,
@@ -37,6 +38,7 @@ import { isIP } from 'node:net'
 import { resolveProjectStackName } from '@ts-cloud/core'
 import { buildDiscardUploadScript, buildPublishUploadScript, HOST_ARTIFACT_CACHE_DIR } from '../shared/deploy-script'
 import { buildOwnedServicesReconcileScript } from '../shared/compute-provision'
+import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { readDriverState, writeDriverState } from '../shared/driver-state'
 import { lanTlsMode, localCaCertPath, usesRpxProxy } from '../shared/rpx-gateway'
 import { summarizeRemoteFailures, surfaceRemoteNotices } from '../shared/remote-failure'
@@ -65,6 +67,23 @@ const IGNORED_COMPUTE_KEYS = [
   'bakedImage',
   'allowSsh',
 ] as const
+
+/**
+ * The storage script for an ssh host: its disks are already attached, so only
+ * the shared agent's format-if-blank, mount, persist and grow steps run. Each
+ * declared volume must name its `device`. Exported for tests.
+ */
+export function buildSshComputeStorageScript(config: CloudConfig, environment: EnvironmentType): string[] {
+  const compute = config.infrastructure?.compute
+  if (config.cloud?.attachTo || !(compute?.volumes || compute?.deploymentStorage)) return []
+  const volumes = resolveComputeVolumes(config, environment).map((volume) => {
+    if (!volume.device) throw new Error(`compute.volumes.${volume.key} needs a device on the ssh provider (the disk is already attached; name it, e.g. /dev/disk/by-id/...)`)
+    // The declaration is the request to use this disk; the agent still
+    // formats it only when it has no filesystem and no partition table.
+    return { ...volume, id: volume.device, device: volume.device, allowFormat: true }
+  })
+  return buildComputeStorageInstallScript({ volumes, deploymentStorage: compute.deploymentStorage, persistentStorage: compute.persistentStorage, webRoot: '/var/www' })
+}
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`
@@ -383,6 +402,10 @@ export class SshDriver implements CloudDriver {
       const services = buildOwnedServicesReconcileScript(config, environment)
       if (services.length) surfaceRemoteNotices(await this.exec(target.host, ['set -e', ...services].join('\n')))
     }
+
+    // Pre-attached disks: format only if blank, mount by UUID, persist, grow.
+    const storage = buildSshComputeStorageScript(config, environment)
+    if (storage.length) surfaceRemoteNotices(await this.exec(target.host, ['set -e', ...storage].join('\n'), 7200))
 
     const state: SshDriverState = {
       provider: 'ssh',

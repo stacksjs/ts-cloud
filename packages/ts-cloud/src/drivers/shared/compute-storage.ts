@@ -8,7 +8,8 @@ export interface ResolvedComputeVolume extends ComputeVolumeConfig {
 }
 
 export interface MountedComputeVolume extends ResolvedComputeVolume {
-  id: number
+  /** Provider volume id: a Hetzner number, an EBS `vol-...`, or the ssh device path. */
+  id: number | string
   device: string
   allowFormat: boolean
 }
@@ -32,6 +33,8 @@ export function resolveComputeVolumes(config: CloudConfig, environment: Environm
       || volume.mountPath === '/var' || volume.mountPath === '/var/lib'
       || ['/etc', '/usr', '/var/www', '/root', '/boot', '/dev', '/proc', '/sys', '/run', '/bin', '/sbin', '/lib'].some(path => volume.mountPath === path || volume.mountPath.startsWith(`${path}/`)))
       throw new Error(`Unsafe compute volume mount path: ${volume.mountPath}`)
+    if (volume.device !== undefined && (!/^\/dev\/[\w./:@+-]+$/.test(volume.device) || volume.device.split('/').includes('..')))
+      throw new Error(`compute.volumes.${key}.device must be an absolute path under /dev`)
     const name = volume.name ?? `${config.project.slug}-${environment}-${key}`
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name)) throw new Error(`Invalid compute volume name: ${name}`)
     return { ...volume, key, name, mountPath: volume.mountPath.replace(/\/+$/, '') }

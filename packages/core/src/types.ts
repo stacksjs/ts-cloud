@@ -3458,7 +3458,20 @@ export interface ComputeConfig {
     upgradeDisk?: boolean
   }
 
-  /** Named Hetzner block volumes. Reconciled only by the server owner; host requires Bun. */
+  /**
+   * Named persistent block volumes, kept apart from the root disk so they can
+   * be grown and snapshotted on their own. Reconciled only by the server
+   * owner; the host requires Bun.
+   *
+   * - Hetzner: a Hetzner Cloud volume per entry.
+   * - AWS (lightweight EC2): an EBS volume per entry, created in the
+   *   instance's availability zone (see the EBS fields on
+   *   {@link ComputeVolumeConfig}).
+   * - ssh: a disk already attached to the host, named by `device`.
+   *
+   * A volume is formatted only when it is blank, mounted by filesystem UUID
+   * (persisted in fstab), grown online when its size goes up, and never shrunk.
+   */
   volumes?: Record<string, ComputeVolumeConfig>
 
   /** Place releases and optional deployment backups on a named volume. */
@@ -4035,8 +4048,27 @@ export interface ComputeVolumeConfig {
   size: number
   /** Absolute Linux mount path, persisted by filesystem UUID. */
   mountPath: string
-  /** Refuse provider-side deletion. @default true */
+  /**
+   * Refuse provider-side deletion. On AWS, a volume is deleted with its
+   * instance's teardown only when this is `false`; otherwise it is kept.
+   * @default true
+   */
   deleteProtection?: boolean
+  /** EBS volume type (AWS). Same names as `compute.disk.type`. @default 'gp3' */
+  type?: 'standard' | 'ssd' | 'premium' | 'gp3' | 'gp2' | 'io1' | 'io2' | 'st1' | 'sc1'
+  /** Provisioned IOPS (AWS gp3, io1, io2). */
+  iops?: number
+  /** Throughput in MiB/s (AWS gp3). */
+  throughput?: number
+  /** Encrypt the EBS volume (AWS). @default true */
+  encrypted?: boolean
+  /**
+   * ssh provider: the already-attached disk, as an absolute path under
+   * `/dev` (prefer a stable one: `/dev/disk/by-id/...`, or
+   * `/dev/disk/by-label/<label>`). It is formatted only when it carries no
+   * filesystem and no partition table.
+   */
+  device?: string
 }
 
 /**
