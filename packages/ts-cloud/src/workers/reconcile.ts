@@ -7,10 +7,16 @@
  * taken over), upload only when the hash differs from the deployed one, then
  * attach each custom domain that is not already attached to it.
  *
+ * Hostnames ts-cloud attached are recorded per Worker in the state directory
+ * (`workers/<account>.json`). One that is no longer declared is listed on every
+ * deploy (and in a dry run); with the Worker's `pruneCustomDomains` set it is
+ * detached, and Cloudflare removes the DNS record the custom domain created.
+ *
  * What is NOT done, deliberately:
  *
- *  - Nothing is deleted or detached. A Worker or hostname dropped from config
- *    stays where it is, because removing either takes a URL down.
+ *  - Nothing is deleted, and nothing is detached unless `pruneCustomDomains`
+ *    asks. A Worker dropped from config stays where it is, as does a hostname
+ *    ts-cloud did not attach itself, because removing either takes a URL down.
  *  - A hostname that something else already serves (an R2 bucket's custom
  *    domain, another Worker, an ordinary DNS record) is never taken over. The
  *    deploy warns with what is in the way and how to remove it, and moves on.
@@ -18,7 +24,9 @@
  */
 import type { R2Config, R2Jurisdiction, WorkerConfig } from '@ts-cloud/core'
 import type { WorkerBinding, WorkerCustomDomain, WorkerUpload } from './provider'
-import { isAbsolute, resolve } from 'node:path'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
+import { resolveStatePath } from '@ts-cloud/core'
 import { CloudflareProvider } from '../dns/cloudflare'
 import { R2Provider } from '../r2/provider'
 import { bundleWorker } from './bundle'
@@ -48,6 +56,11 @@ export interface WorkerSummary {
    * run), `conflict` (something else serves it) or `error`.
    */
   domains: Array<{ domain: string, status?: string }>
+  /**
+   * Hostnames ts-cloud attached that config no longer declares: `detached`,
+   * `would detach` (dry run with pruning), or `kept` (pruning off).
+   */
+  staleDomains: Array<{ domain: string, action: 'detached' | 'would detach' | 'kept' | 'error' }>
 }
 
 export interface WorkersReconcileSummary {
@@ -72,6 +85,11 @@ export interface ReconcileCloudflareWorkersOptions {
   log?: (message: string) => void
   /** Bundle and read everything, write nothing, and report what would change. */
   dryRun?: boolean
+  /**
+   * File recording the hostnames ts-cloud attached to each Worker.
+   * @default <stateDir>/workers/<accountId>.json, under `projectRoot`
+   */
+  statePath?: string
   /** Override `fetch` for the Workers, R2 and DNS lookups, for tests. */
   fetch?: (input: string, init?: RequestInit) => Promise<Response>
 }
@@ -120,6 +138,7 @@ export async function reconcileCloudflareWorkers(
   }
 
   const r2 = config.infrastructure?.r2 ?? config.r2
+  const statePath = options.statePath ?? resolveStatePath(options.projectRoot ?? process.cwd(), 'workers', `${options.accountId}.json`)
   const ctx: ReconcileContext = {
     workers: new WorkersProvider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
     r2: new R2Provider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
@@ -133,6 +152,7 @@ export async function reconcileCloudflareWorkers(
     r2ConfigDomains: r2ConfigDomains(r2),
     r2Buckets: r2,
     claimed: new Map(),
+    attachedByUs: readAttachedState(statePath),
   }
 
   for (const [key, worker] of declared) {
@@ -149,14 +169,96 @@ export async function reconcileCloudflareWorkers(
     }
 
     log(`Workers: ${ctx.dryRun ? 'checking' : 'reconciling'} ${name}...`)
-    const workerSummary: WorkerSummary = { name, changes: [], domains: [] }
+    const workerSummary: WorkerSummary = { name, changes: [], domains: [], staleDomains: [] }
     summary.workers.push(workerSummary)
 
     await reconcileWorker(worker, workerSummary, ctx)
+    await reconcileStaleDomains(worker, workerSummary, ctx)
     for (const change of workerSummary.changes) log(`Workers: ${name}: ${change}`)
   }
 
+  if (!ctx.dryRun) writeAttachedState(statePath, ctx.attachedByUs)
   return summary
+}
+
+/** Worker name to the hostnames ts-cloud attached to it. */
+type AttachedState = Record<string, string[]>
+
+function readAttachedState(path: string): AttachedState {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { workers?: unknown }
+    const workers = parsed.workers
+    if (!workers || typeof workers !== 'object') return {}
+    const state: AttachedState = {}
+    for (const [name, domains] of Object.entries(workers as Record<string, unknown>)) {
+      if (Array.isArray(domains)) state[name] = domains.filter((domain): domain is string => typeof domain === 'string')
+    }
+    return state
+  }
+  catch {
+    return {}
+  }
+}
+
+function writeAttachedState(path: string, state: AttachedState): void {
+  const workers = Object.fromEntries(Object.entries(state).filter(([, domains]) => domains.length > 0).map(([name, domains]) => [name, [...new Set(domains)].sort()]))
+  mkdirSync(dirname(path), { recursive: true })
+  const tmp = `${path}.${process.pid}.tmp`
+  writeFileSync(tmp, `${JSON.stringify({ workers }, null, 2)}\n`)
+  renameSync(tmp, path)
+}
+
+/**
+ * Hostnames ts-cloud attached to this Worker that config no longer declares:
+ * detach them when pruning is on (only while they are still attached to this
+ * very Worker), otherwise report them and keep them recorded.
+ */
+async function reconcileStaleDomains(worker: WorkerConfig, summary: WorkerSummary, ctx: ReconcileContext): Promise<void> {
+  const name = worker.name
+  const declared = new Set(normalizeDomains(worker.customDomains))
+  const recorded = ctx.attachedByUs[name] ?? []
+  const stale = recorded.filter(domain => !declared.has(domain))
+  if (!stale.length) return
+
+  if (!worker.pruneCustomDomains) {
+    for (const domain of stale) {
+      summary.staleDomains.push({ domain, action: 'kept' })
+      ctx.warnings.push(`Workers: ${domain} was attached to ${name} by ts-cloud and is no longer declared; it stays attached. Set pruneCustomDomains: true on the Worker to detach it.`)
+    }
+    return
+  }
+
+  const attached = await attachedDomains(ctx)
+  if (attached === null) {
+    for (const domain of stale) summary.staleDomains.push({ domain, action: 'error' })
+    return
+  }
+  const keep = new Set(recorded)
+  for (const domain of stale) {
+    const entry = attached.find(candidate => candidate.hostname.toLowerCase() === domain)
+    if (!entry || entry.service !== name) {
+      // Already gone, or now someone else's: nothing of ours to detach.
+      keep.delete(domain)
+      continue
+    }
+    if (ctx.dryRun) {
+      summary.changes.push(`would detach custom domain ${domain}`)
+      summary.staleDomains.push({ domain, action: 'would detach' })
+      continue
+    }
+    try {
+      await ctx.workers.detachCustomDomain(entry.id)
+      attached.splice(attached.indexOf(entry), 1)
+      keep.delete(domain)
+      summary.changes.push(`custom domain ${domain} detached`)
+      summary.staleDomains.push({ domain, action: 'detached' })
+    }
+    catch (error) {
+      ctx.warnings.push(`Workers: detaching ${domain} from ${name} failed: ${messageOf(error)}`)
+      summary.staleDomains.push({ domain, action: 'error' })
+    }
+  }
+  ctx.attachedByUs[name] = [...keep]
 }
 
 interface ReconcileContext {
@@ -174,6 +276,8 @@ interface ReconcileContext {
   r2Buckets?: R2Config
   /** Hostname to the Worker that claimed it first in this run. */
   claimed: Map<string, string>
+  /** Worker name to the hostnames ts-cloud attached to it, as recorded in state. */
+  attachedByUs: AttachedState
   /** Every Worker custom domain on the account, listed once on first need. */
   attached?: WorkerCustomDomain[] | null
   /** Hostname to bucket name for every R2 custom domain on the account, scanned once on first need. */
@@ -310,6 +414,7 @@ async function reconcileDomain(name: string, domain: string, summary: WorkerSumm
   try {
     await ctx.workers.ensureCustomDomain(domain, { service: name, zoneId }, attached)
     summary.changes.push(`custom domain ${domain} attached`)
+    ctx.attachedByUs[name] = [...new Set([...(ctx.attachedByUs[name] ?? []), domain])]
     // Keep the cached list current, so a later Worker claiming the same
     // hostname sees it as taken.
     attached.push({ id: '', hostname: domain, service: name, zone_id: zoneId })

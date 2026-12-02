@@ -480,8 +480,14 @@ warns and leaves it alone when the hostname:
 - is attached to a different Worker. Detach it there first.
 - has an existing DNS record. Delete the record first.
 
-Nothing is deleted either: removing a Worker or a custom domain from the config
-leaves it in place.
+Nothing is deleted by default: removing a Worker or a custom domain from the
+config leaves it in place. ts-cloud records the hostnames it attached to each
+Worker (in the state directory, `workers/<account id>.json`), and a recorded
+hostname that is no longer declared is listed as a warning on every deploy. Set
+`pruneCustomDomains: true` on the Worker to have the deploy detach it instead;
+Cloudflare removes the DNS record the custom domain created. A hostname attached
+outside ts-cloud is never detached, pruning or not, and a dry run reports
+`would detach custom domain <hostname>`.
 
 `cloud deploy --dry-run` bundles each Worker and reports `would upload` and
 `would attach custom domain tiles.example.com` without writing anything. The
@@ -500,5 +506,5 @@ const summary = await reconcileCloudflareWorkers(config, {
   projectRoot: process.cwd(),
   log: line => console.log(line),
 })
-// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }] }], warnings: string[] }
+// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }] }], warnings: string[] }
 ```

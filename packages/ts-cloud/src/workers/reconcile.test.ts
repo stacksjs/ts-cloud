@@ -1,6 +1,6 @@
 import type { WorkerConfig } from '@ts-cloud/core'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CloudflareFailure, fakeCloudflare } from '../r2/test-fetch'
@@ -278,5 +278,91 @@ describe('workerBindings', () => {
     )
     expect(bindings).toEqual([{ type: 'r2_bucket', name: 'EU', bucket_name: 'eu-bucket', jurisdiction: 'eu' }])
     expect(warnings).toHaveLength(2)
+  })
+})
+
+describe('pruning custom domains removed from config', () => {
+  const settingsInSync = async () => ({
+    bindings: [
+      { type: 'r2_bucket', name: 'TILES', bucket_name: 'my-tiles-bucket' },
+      { type: 'plain_text', name: 'MODE', text: 'prod' },
+      { type: 'plain_text', name: CONTENT_HASH_BINDING, text: await expectedHash() },
+    ],
+  })
+  let statePath: string
+
+  beforeEach(() => {
+    statePath = join(projectRoot, `workers-state-${Math.random().toString(36).slice(2)}.json`)
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('records the hostnames it attaches', async () => {
+    install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${DOMAINS}`]: [],
+      [`GET ${R2_BUCKETS}`]: { buckets: [] },
+      [`GET ${DNS}`]: [],
+      [`PUT ${DOMAINS}`]: { id: 'd1', hostname: 'tiles.example.com', service: 'my-tiles', zone_id: ZONE },
+    })
+    await reconcileCloudflareWorkers(config, options({ statePath }))
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual({ workers: { 'my-tiles': ['tiles.example.com'] } })
+  })
+
+  it('lists a stale hostname and changes nothing when pruning is off', async () => {
+    writeFileSync(statePath, JSON.stringify({ workers: { 'my-tiles': ['tiles.example.com', 'old.example.com'] } }))
+    const fake = install({
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${DOMAINS}`]: [
+        { id: 'd1', hostname: 'tiles.example.com', service: 'my-tiles', zone_id: ZONE },
+        { id: 'd2', hostname: 'old.example.com', service: 'my-tiles', zone_id: ZONE },
+      ],
+    })
+    const summary = await reconcileCloudflareWorkers(config, options({ statePath }))
+    expect(summary.workers[0]!.staleDomains).toEqual([{ domain: 'old.example.com', action: 'kept' }])
+    expect(summary.warnings[0]).toContain('old.example.com was attached to my-tiles by ts-cloud and is no longer declared')
+    expect(fake.writes()).toEqual([])
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).workers['my-tiles']).toEqual(['old.example.com', 'tiles.example.com'])
+  })
+
+  it('detaches a stale hostname it attached when pruning is on, and shows it in a dry run first', async () => {
+    writeFileSync(statePath, JSON.stringify({ workers: { 'my-tiles': ['tiles.example.com', 'old.example.com'] } }))
+    const routes = {
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${DOMAINS}`]: [
+        { id: 'd1', hostname: 'tiles.example.com', service: 'my-tiles', zone_id: ZONE },
+        { id: 'd2', hostname: 'old.example.com', service: 'my-tiles', zone_id: ZONE },
+      ],
+      [`DELETE ${DOMAINS}/d2`]: null,
+    }
+    const pruning = { infrastructure: { workers: { tiles: { ...worker, pruneCustomDomains: true } } } }
+
+    const dry = install(routes)
+    const preview = await reconcileCloudflareWorkers(pruning, options({ statePath, dryRun: true }))
+    expect(preview.workers[0]!.staleDomains).toEqual([{ domain: 'old.example.com', action: 'would detach' }])
+    expect(preview.workers[0]!.changes).toContain('would detach custom domain old.example.com')
+    expect(dry.writes()).toEqual([])
+
+    const live = install(routes)
+    const summary = await reconcileCloudflareWorkers(pruning, options({ statePath }))
+    expect(summary.workers[0]!.staleDomains).toEqual([{ domain: 'old.example.com', action: 'detached' }])
+    expect(live.writes().map(call => `${call.method} ${call.path}`)).toEqual([`DELETE ${DOMAINS}/d2`])
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).workers['my-tiles']).toEqual(['tiles.example.com'])
+  })
+
+  it('never detaches a hostname ts-cloud did not attach', async () => {
+    const fake = install({
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${DOMAINS}`]: [
+        { id: 'd1', hostname: 'tiles.example.com', service: 'my-tiles', zone_id: ZONE },
+        { id: 'd3', hostname: 'manual.example.com', service: 'my-tiles', zone_id: ZONE },
+      ],
+    })
+    const summary = await reconcileCloudflareWorkers({ infrastructure: { workers: { tiles: { ...worker, pruneCustomDomains: true } } } }, options({ statePath }))
+    expect(summary.workers[0]!.staleDomains).toEqual([])
+    expect(fake.writes()).toEqual([])
   })
 })

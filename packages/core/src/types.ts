@@ -2681,10 +2681,21 @@ export interface WorkerConfig {
    * Hostnames the Worker serves as Workers Custom Domains. Cloudflare creates
    * the DNS record and certificate itself, so a hostname must not already have
    * a DNS record or be attached to an R2 bucket or another Worker: the deploy
-   * warns and leaves it alone rather than detaching anything. Attached, never
-   * detached: removing a hostname from config leaves it attached.
+   * warns and leaves it alone rather than detaching anything. ts-cloud
+   * records the hostnames it attached; one later removed from this list is
+   * reported on every deploy and stays attached unless
+   * {@link pruneCustomDomains} is set.
    */
   customDomains?: string[]
+  /**
+   * Detach hostnames ts-cloud attached to this Worker that are no longer in
+   * {@link customDomains}, so the list is the full description of what the
+   * Worker serves. Cloudflare removes the DNS record a Worker custom domain
+   * created when it is detached. A hostname attached outside ts-cloud is never
+   * detached. A dry run lists the pending detaches.
+   * @default false
+   */
+  pruneCustomDomains?: boolean
 }
 
 export interface StorageItemConfig {
