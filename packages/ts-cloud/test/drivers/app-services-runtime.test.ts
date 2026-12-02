@@ -9,6 +9,12 @@ import { buildSiteServicesScript } from '../../src/drivers/shared/app-services'
 import { buildSiteDeployScript } from '../../src/drivers/shared/deploy-script'
 import { buildPromoteStagedRelease, buildPruneReleases, buildResetReleaseDir, buildStrandedReleaseTrap, releasePaths } from '../../src/drivers/shared/releases'
 
+// Each guard bounds one child: a Bun process started from a freshly copied or
+// freshly built runtime, which macOS verifies on first exec and a loaded runner
+// schedules late. The guard only catches a hang, so it is sized well past a
+// slow start, and each test's timeout covers its children run one after another.
+const CHILD_GUARD_MS = 20_000
+
 // Generated units are the deployment boundary; a separate real-process case
 // must qualify executable resolution and child PATH across release switching.
 test('Stacks background units use the explicitly selected release-local Bun', () => {
@@ -92,7 +98,7 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
     const child = running = Bun.spawn(command.slice('ExecStart='.length).split(' '), { cwd: current, env: { ...env, TMPDIR: root }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
     const workerExited = child.exited.then(code => { settledExitCode = code; return code })
     stderrTask = new Response(child.stderr).text()
-    timer = setTimeout(() => { if (settledExitCode === null && child.exitCode === null) { deadlineFired = true; child.kill('SIGKILL') } }, 15000)
+    timer = setTimeout(() => { if (settledExitCode === null && child.exitCode === null) { deadlineFired = true; child.kill('SIGKILL') } }, CHILD_GUARD_MS)
     const reader = child.stdout.getReader(), decoder = new TextDecoder()
     try {
       while (!stdout.includes('\n')) {
@@ -138,7 +144,7 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
         const before = artifact.filter((_, at) => at === 0 || at === trap || (at >= marker - 1 && at <= guardEnd))
         const program = [...before, ...reset, `cp -R ${releaseB}/. "$TS_CLOUD_STAGED"`, ...buildPromoteStagedRelease(paths)].join('\n')
         const replacing = Bun.spawn(['/bin/bash', '-c', program], { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-        const replaceTimer = setTimeout(() => { if (replacing.exitCode === null) replacing.kill('SIGKILL') }, 6000)
+        const replaceTimer = setTimeout(() => { if (replacing.exitCode === null) replacing.kill('SIGKILL') }, CHILD_GUARD_MS)
         let replaceCode: number, replaceOut: string, replaceErr: string
         try { [replaceCode, replaceOut, replaceErr] = await Promise.all([replacing.exited, new Response(replacing.stdout).text(), new Response(replacing.stderr).text()]) }
         finally { clearTimeout(replaceTimer); if (replacing.exitCode === null) { replacing.kill('SIGKILL'); await replacing.exited } }
@@ -167,7 +173,7 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
         await utimes(releaseA, new Date('2000-01-01'), new Date('2000-01-01'))
         await utimes(releaseB, new Date('2026-01-01'), new Date('2026-01-01'))
         const pruning = Bun.spawn(['/bin/bash', '-euo', 'pipefail', '-c', buildPruneReleases(releasePaths(root, 'b'), 1).join('\n')], { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-        const pruneTimer = setTimeout(() => { if (pruning.exitCode === null) pruning.kill('SIGKILL') }, 6000)
+        const pruneTimer = setTimeout(() => { if (pruning.exitCode === null) pruning.kill('SIGKILL') }, CHILD_GUARD_MS)
         let pruneCode: number, pruneOut: string, pruneErr: string
         try { [pruneCode, pruneOut, pruneErr] = await Promise.all([pruning.exited, new Response(pruning.stdout).text(), new Response(pruning.stderr).text()]) }
         finally { clearTimeout(pruneTimer); if (pruning.exitCode === null) { pruning.kill('SIGKILL'); await pruning.exited } }
@@ -200,7 +206,7 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
     if (completed && artifacts.every(result => result.status === 'fulfilled')) await rm(root, { recursive: true })
     else console.error('BACKGROUND_RUNTIME_FIXTURE_RETAINED', root)
   }
-}, 30000)
+}, 120_000)
 
 
 for (const service of ['scheduler', 'queue-worker'] as const) test.skipIf(process.platform === 'win32')(`selected ${service} runtime is admitted before application work`, async () => {
@@ -243,7 +249,7 @@ for (const service of ['scheduler', 'queue-worker'] as const) test.skipIf(proces
       deadlineFired = false
       const running = child = Bun.spawn([scenario.executable, '--no-install', '--no-env-file', entry], { cwd: release, env: { APP_ENV: 'test', NODE_ENV: 'test', TS_CLOUD_BACKGROUND_BUN: scenario.selected, PATH: `${scenario.path}:/usr/bin:/bin` }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
       const exited = running.exited.then(code => { settledExitCode = code; return code })
-      timer = setTimeout(() => { if (settledExitCode === null) { deadlineFired = true; running.kill('SIGKILL') } }, 6000)
+      timer = setTimeout(() => { if (settledExitCode === null) { deadlineFired = true; running.kill('SIGKILL') } }, CHILD_GUARD_MS)
       const [code, stdout, stderr] = await Promise.all([exited, new Response(running.stdout).text(), new Response(running.stderr).text()])
       clearTimeout(timer)
       timer = undefined
@@ -269,7 +275,7 @@ for (const service of ['scheduler', 'queue-worker'] as const) test.skipIf(proces
     if (completed && artifacts.every(result => result.status === 'fulfilled')) await rm(root, { recursive: true })
     else console.error('BACKGROUND_RUNTIME_ADMISSION_RETAINED', root)
   }
-}, 60000)
+}, 180_000)
 
 
 test('selected background queue options cannot introduce unit arguments or directives', () => {
@@ -322,7 +328,7 @@ test.skipIf(process.platform === 'win32')('failed release reconciliation preserv
       assert.deepEqual(artifact.slice(start + 1, start + 1 + pruning.length), pruning)
       const phase = [artifact[0], ...artifact.slice(start, start + 1 + pruning.length)].join('\n')
       const child = Bun.spawn(['/bin/bash', '-c', phase], { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-      const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 6000)
+      const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, CHILD_GUARD_MS)
       let code: number, stdout: string, stderr: string
       try { [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]) }
       finally { clearTimeout(timeout); if (child.exitCode === null) { child.kill('SIGKILL'); await child.exited } }
@@ -339,4 +345,4 @@ test.skipIf(process.platform === 'win32')('failed release reconciliation preserv
     if (completed && written) await rm(root, { recursive: true })
     else console.error('BACKGROUND_RECONCILIATION_PRUNE_RETAINED', root)
   }
-}, 20000)
+}, 60_000)

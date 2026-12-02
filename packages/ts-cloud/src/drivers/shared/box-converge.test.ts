@@ -264,7 +264,7 @@ describe('resizing a declared box', () => {
     const fixture = join(directory, 'runner.ts')
     const systemctl = join(directory, 'systemctl')
     writeFileSync(fixture, `
-      const job = Bun.spawn([process.execPath, '-e', 'const fs = require("node:fs"); const deadline = Date.now() + 5000; const wait = setInterval(() => { if (fs.existsSync(process.env.DRAIN_SIGNALLED)) { clearInterval(wait); setTimeout(() => { fs.writeFileSync(process.env.DRAIN_DONE, "finished"); process.exit(0) }, 800) } else if (Date.now() > deadline) process.exit(4) }, 5)'], { stdout: 'ignore', stderr: 'inherit' })
+      const job = Bun.spawn([process.execPath, '-e', 'const fs = require("node:fs"); const deadline = Date.now() + 30000; const wait = setInterval(() => { if (fs.existsSync(process.env.DRAIN_SIGNALLED)) { clearInterval(wait); setTimeout(() => { fs.writeFileSync(process.env.DRAIN_DONE, "finished"); process.exit(0) }, 800) } else if (Date.now() > deadline) process.exit(4) }, 5)'], { stdout: 'ignore', stderr: 'inherit' })
       process.on('SIGUSR2', () => require('node:fs').writeFileSync(process.env.DRAIN_SIGNALLED, 'draining'))
       await Bun.write(process.env.DRAIN_READY, JSON.stringify({ runner: process.pid, job: job.pid }))
       process.exit(await job.exited)
@@ -286,7 +286,9 @@ describe('resizing a declared box', () => {
     const child = Bun.spawn([process.execPath, fixture], { env, stdout: 'ignore', stderr: 'pipe' })
     let shell: ReturnType<typeof Bun.spawn> | undefined
     try {
-      const deadline = Date.now() + 5000
+      // Three Bun processes start before the runner is ready; a loaded runner
+      // can take many seconds for that, so readiness is polled generously.
+      const deadline = Date.now() + 30_000
       while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(5)
       expect(existsSync(ready)).toBe(true)
       const script = buildBoxDrainScript({ ...draining, user: undefined })
@@ -302,7 +304,7 @@ describe('resizing a declared box', () => {
       await Promise.all([shell?.exited, child.exited])
       rmSync(directory, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 60_000)
 
   test('resizes only when asked, and asks out of stock only when allowed', () => {
     expect(boxResizeDecision({ ...draining, resize: undefined }, plan(type('cx43', 8, true)))).toBe('none')

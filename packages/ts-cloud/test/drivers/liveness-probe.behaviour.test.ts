@@ -2,8 +2,12 @@ import type { LivenessOptions } from '../../src/drivers/shared/deploy-script'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { buildLivenessUnits, buildSiteDeployScript, buildLocalArtifactFetch } from '../../src/drivers/shared/deploy-script'
+
+// These execute the installed probe in bash against shims, many runs per case
+// for the back-off ones, so the budget is explicit rather than Bun's 5s.
+setDefaultTimeout(30_000)
 
 /**
  * These run the generated liveness script instead of asserting on its text.

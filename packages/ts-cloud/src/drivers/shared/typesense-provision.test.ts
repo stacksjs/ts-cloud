@@ -1,6 +1,6 @@
 import type { TypesenseServiceConfig } from '@ts-cloud/core'
 import type { TypesenseProvisionOptions } from './typesense-provision'
-import { expect, it } from 'bun:test'
+import { expect, it, setDefaultTimeout } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,10 @@ import { buildServicesProvisionScript } from './db-provision'
 import { buildOwnedServicesReconcileScript } from './compute-provision'
 import { buildManagedServicesProbeScript, declaredManagedServices } from './managed-services-probe'
 import { buildTypesenseEnv, buildTypesenseProvisionScript } from './typesense-provision'
+
+// The fixtures run the generated provisioning in sh against shim commands:
+// dozens of process starts per case, which a loaded runner stretches past 5s.
+setDefaultTimeout(30_000)
 
 const key = 'fixture-typesense-administrator-key-0123456789'
 
@@ -67,6 +71,11 @@ function withProvisionFixture(run: (fixture: { root: string, execute: (config?: 
     writeCommand('ss', 'cat "$FIXTURE_ROOT/listeners" 2>/dev/null || true')
     writeCommand('id', 'exit 0')
     writeCommand('sleep', 'exit 0')
+    // The readiness loop is a 60-attempt budget (`seq 1 60` with `sleep 1`).
+    // `sleep` is frozen above and no fixture command changes its answer between
+    // attempts, so attempts past the third only repeat it; running all 60
+    // spawned hundreds of shims and timed out on a loaded runner.
+    writeCommand('seq', 'first=1; last="$1"; if [ $# -ge 2 ]; then first="$1"; last="$2"; fi; [ "$last" -gt 3 ] && last=3; exec /usr/bin/seq "$first" "$last"')
     writeCommand('flock', 'exit 0')
     writeCommand('chown', 'exit 0')
     writeCommand('mountpoint', 'test -f "$FIXTURE_ROOT/mounted"')

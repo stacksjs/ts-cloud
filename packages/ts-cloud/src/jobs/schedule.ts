@@ -79,6 +79,28 @@ function parseField(
   return values
 }
 
+// The preview walks minute by minute, so one schedule can ask for thousands of
+// local times. Building an Intl.DateTimeFormat is far costlier than using one;
+// it is built once per zone instead of once per minute.
+const localFormatters = new Map<string, Intl.DateTimeFormat>()
+function localFormatter(zone: string): Intl.DateTimeFormat {
+  let formatter = localFormatters.get(zone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      weekday: 'short',
+      hour: 'numeric',
+      minute: 'numeric',
+      hourCycle: 'h23',
+    })
+    localFormatters.set(zone, formatter)
+  }
+  return formatter
+}
+
 function localParts(
   at: Date,
   zone: string,
@@ -92,16 +114,7 @@ function localParts(
   key: string
 } {
   const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: zone,
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      weekday: 'short',
-      hour: 'numeric',
-      minute: 'numeric',
-      hourCycle: 'h23',
-    })
+    localFormatter(zone)
       .formatToParts(at)
       .map((part) => [part.type, part.value]),
   )

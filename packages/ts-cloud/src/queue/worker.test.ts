@@ -166,16 +166,24 @@ describe('durable queue worker', () => {
       queue,
       { 'deployment.create': async () => {} },
       { parallelism: 8, pollIntervalMs: 10 },
-    ).start()
+    )
+    const started = performance.now()
+    worker.start()
 
-    await Bun.sleep(55)
+    // Wait for five fallback polls after the eight initial lane checks, by
+    // count rather than a fixed sleep: a loaded runner fires timers late, so a
+    // fixed window sees fewer polls than an idle one.
+    const deadline = started + 10_000
+    while (calls < 13 && performance.now() < deadline) await Bun.sleep(5)
     worker.stop()
     await worker.settled()
+    const elapsed = performance.now() - started
 
-    // Eight initial lane checks plus roughly five coordinator polls. The old
-    // lane-per-timer model performed about 48 checks over the same interval.
-    expect(calls).toBeGreaterThanOrEqual(11)
-    expect(calls).toBeLessThanOrEqual(16)
+    expect(calls).toBeGreaterThanOrEqual(13)
+    // Timers never fire early, so a single coordinator polls at most once per
+    // elapsed interval. The old lane-per-timer model polled eight times per
+    // interval and passed the thirteenth check within the first one.
+    expect(calls - 8).toBeLessThanOrEqual(Math.floor(elapsed / 10) + 1)
   })
 
   it('wakes workers opened through another SQLite handle to the same file', async () => {

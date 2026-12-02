@@ -356,5 +356,7 @@ describe('control-plane search', () => {
     expect(results[0]).toMatchObject({ title: 'Service 9876' })
     expect(elapsed).toBeLessThan(500)
     store.close()
-  })
+    // Only the search is held to the interaction budget above. Seeding ten
+    // thousand resources is setup, and on a loaded runner it alone passes 5s.
+  }, 30_000)
 })
