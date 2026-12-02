@@ -1,4 +1,4 @@
-import type { ApplyComputeChangesOptions, CloudConfig, CloudDriver, ComputeChangePlan, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, RemoteDeployResult, RunRemoteDeployOptions, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
+import type { ApplyComputeChangesOptions, CloudConfig, CloudDriver, EnvironmentType, ComputeChangePlan, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, RemoteDeployResult, RunRemoteDeployOptions, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
 import type { Instance } from '../../aws/ec2'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -13,6 +13,8 @@ import { applyAwsVolumes, buildAwsVolumeGrowWaitScript, planAwsVolumes, removeAw
 import type { AwsSnapshotPolicyApi, AwsSnapshotPolicyPlan } from './volume-snapshots'
 import { applyAwsSnapshotPolicies, describeAwsSnapshotPolicyPlan, planAwsSnapshotPolicies } from './volume-snapshots'
 import { DLMClient } from '../../aws/dlm'
+import type { ReplaceDeployState, ReplaceDeployTransport, ResolvedReplaceStrategy } from '../shared/replace-deploy'
+import { awsReplaceTransport, REPLACEMENT_ROLE } from './replace-transport'
 import { summarizeRemoteFailures } from '../shared/remote-failure'
 import { buildRootFilesystemGrowScript, planAwsComputeChanges } from './compute-changes'
 import { BudgetsClient } from '../../aws/budgets'
@@ -67,6 +69,8 @@ export interface AwsDriverOptions {
   cwd?: string
   /** Wait between retries. Tests pass one that returns at once. */
   sleep?: (ms: number) => Promise<void>
+  /** The clock replace deploys measure warm-up deadlines and retain windows with. */
+  now?: () => number
 }
 
 /**
@@ -116,6 +120,7 @@ export class AwsDriver implements CloudDriver {
   private readonly accountId: () => Promise<string>
   private readonly snsClient: (region: string) => AlarmTopicApi
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly now: () => number
   private readonly cwd?: string
 
   constructor(options: AwsDriverOptions = {}) {
@@ -136,6 +141,7 @@ export class AwsDriver implements CloudDriver {
     this.snsClient = options.snsClient ?? ((region) => new SNSClient(region))
     this.cwd = options.cwd
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.now = options.now ?? (() => Date.now())
   }
 
   private resolveRegion(config: CloudConfig): string {
@@ -204,6 +210,41 @@ export class AwsDriver implements CloudDriver {
       }
     }
 
+    const { instanceId, running, profileName } = await this.launchBox(config, environment, region, deployBucketName, 'app')
+    // A stable address that outlives this instance (stop/start, replacement).
+    const address = await ensureElasticIp(ec2, slug, environment, instanceId)
+    await this.reconcileAlarms(config, environment, region, instanceId)
+    // Volumes are formatted and mounted on the box by the storage agent, which
+    // needs the first boot (and its Bun) to have finished.
+    if (compute.volumes || compute.deploymentStorage || compute.persistentStorage) {
+      await this.waitForBoot(region, instanceId)
+      await this.applyComputeChanges(options)
+      // A service whose data lives on a volume deferred itself at first boot.
+      await this.reconcileOwnedServices(config, environment, region, instanceId)
+    }
+    await this.recordState(stackName, { region, instanceId, publicIp: address.publicIp, deployBucketName, instanceProfile: profileName, elasticIpAllocationId: address.allocationId })
+    return {
+      deployBucketName,
+      appInstanceId: instanceId,
+      appPublicIp: address.publicIp,
+      appPublicIpv6: normalizePublicIpv6(running.Ipv6Address),
+      sshUser: 'ubuntu',
+      deployStoragePath: '/var/ts-cloud/staging',
+    }
+  }
+
+
+  /**
+   * Launch one box from the config: image of the instance type's
+   * architecture, the project's security group and instance profile, first
+   * boot user data. Tagged with `role`, so a replacement (`app-replacement`)
+   * is not a deploy target until the address moves to it.
+   */
+  private async launchBox(config: CloudConfig, environment: string, region: string, deployBucketName: string, role: string): Promise<{ instanceId: string, running: Instance, profileName: string }> {
+    const compute = config.infrastructure?.compute
+    if (!compute) throw new Error('infrastructure.compute is required to provision AWS compute')
+    const slug = config.project.slug
+    const ec2 = this.ec2Client(region)
     const instanceType = resolveAwsInstanceType({
       instanceType: compute.server?.instanceType,
       size: compute.size,
@@ -267,7 +308,7 @@ export class AwsDriver implements CloudDriver {
       TagSpecifications: [
         {
           ResourceType: 'instance',
-          Tags: [{ Key: 'Name', Value: `${slug}-${environment}-app` }, ...awsResourceTags(slug, environment)],
+          Tags: [{ Key: 'Name', Value: `${slug}-${environment}-${role}` }, ...awsResourceTags(slug, environment, role)],
         },
       ],
     })
@@ -278,26 +319,55 @@ export class AwsDriver implements CloudDriver {
 
     const running = await ec2.waitForInstanceState(instanceId, 'running')
     if (!running) throw new Error(`Instance ${instanceId} did not reach 'running' before timeout`)
-    // A stable address that outlives this instance (stop/start, replacement).
-    const address = await ensureElasticIp(ec2, slug, environment, instanceId)
-    await this.reconcileAlarms(config, environment, region, instanceId)
-    // Volumes are formatted and mounted on the box by the storage agent, which
-    // needs the first boot (and its Bun) to have finished.
-    if (compute.volumes || compute.deploymentStorage || compute.persistentStorage) {
-      await this.waitForBoot(region, instanceId)
-      await this.applyComputeChanges(options)
-      // A service whose data lives on a volume deferred itself at first boot.
-      await this.reconcileOwnedServices(config, environment, region, instanceId)
-    }
-    await this.recordState(stackName, { region, instanceId, publicIp: address.publicIp, deployBucketName, instanceProfile: profile.name, elasticIpAllocationId: address.allocationId })
+    return { instanceId, running, profileName: profile.name }
+  }
+
+  /**
+   * The transport a replace deploy (`compute.deployStrategy: { type: 'replace' }`)
+   * runs on, for `runReplaceDeploy`, `rollbackReplaceDeploy` and
+   * `finalizeReplaceDeploy`. `deploy` ships the release to exactly the box it
+   * is given; the owned services are reconciled on that box first. The record
+   * is kept in driver state, which also names the box holding the address.
+   */
+  replaceDeployTransport(options: { config: CloudConfig, environment: EnvironmentType, strategy: ResolvedReplaceStrategy, deploy: (target: ComputeTarget) => Promise<void> }): ReplaceDeployTransport {
+    const { config, environment } = options
+    if (config.cloud?.attachTo) throw new Error('Only the compute owner may replace the server')
+    const region = this.resolveRegion(config)
+    const stackName = resolveProjectStackName(config, environment)
+    const transport = awsReplaceTransport({
+      ec2: this.ec2Client(region),
+      config,
+      environment,
+      strategy: options.strategy,
+      launch: async () => {
+        const deployBucketName = await ensureStagingBucket(this.s3Client(region), config.project.slug, environment)
+        const { instanceId } = await this.launchBox(config, environment, region, deployBucketName, REPLACEMENT_ROLE)
+        await this.waitForBoot(region, instanceId)
+        return instanceId
+      },
+      run: (instanceId, commands, comment, timeoutSeconds) => this.runOnBox(region, instanceId, commands, comment, timeoutSeconds),
+      deploy: async (target) => {
+        await this.reconcileOwnedServices(config, environment, region, target.id)
+        await options.deploy(target)
+      },
+      save: (state) => this.recordState(stackName, { region, replace: state, instanceId: state.serving === 'replacement' && state.replacement ? state.replacement.id : state.old.id }),
+      now: this.now,
+      sleep: this.sleep,
+    })
     return {
-      deployBucketName,
-      appInstanceId: instanceId,
-      appPublicIp: address.publicIp,
-      appPublicIpv6: normalizePublicIpv6(running.Ipv6Address),
-      sshUser: 'ubuntu',
-      deployStoragePath: '/var/ts-cloud/staging',
+      ...transport,
+      // The box's status-check alarms (and EC2 recovery) follow the address.
+      switchAddress: async (target) => {
+        await transport.switchAddress(target)
+        await this.reconcileAlarms(config, environment, region, target.id)
+      },
     }
+  }
+
+  /** The last replace deploy's record, if there was one. */
+  async readReplaceState(config: CloudConfig, environment: EnvironmentType): Promise<ReplaceDeployState | undefined> {
+    const state = await readDriverState<AwsDriverState>(resolveProjectStackName(config, environment), this.cwd)
+    return state?.provider === 'aws' ? state.replace : undefined
   }
 
   /**

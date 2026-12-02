@@ -22,6 +22,7 @@ import type { HetznerDriverState } from '../hetzner/state'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isStateDirConfigured, resolveStatePath } from '@ts-cloud/core'
+import type { ReplaceDeployState } from './replace-deploy'
 
 /** The committed driver-state directory used when no state directory is configured. */
 export const LEGACY_DRIVER_STATE_DIR = 'storage/cloud/state'
@@ -65,6 +66,8 @@ export interface AwsDriverState {
   instanceProfile?: string
   /** Elastic IP allocation associated with the box. */
   elasticIpAllocationId?: string
+  /** The last replace deploy (`compute.deployStrategy: { type: 'replace' }`), for rollback and finalize. */
+  replace?: ReplaceDeployState
 }
 
 export type DriverState = HetznerDriverState | SshDriverState | AwsDriverState

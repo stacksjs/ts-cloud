@@ -227,9 +227,10 @@ export async function rollbackReplaceDeploy(transport: ReplaceDeployTransport, s
  * changes nothing and returns the state as it was, so it can run on a timer or
  * on every deploy.
  */
-export async function finalizeReplaceDeploy(transport: ReplaceDeployTransport, state: ReplaceDeployState): Promise<ReplaceDeployState> {
+export async function finalizeReplaceDeploy(transport: ReplaceDeployTransport, state: ReplaceDeployState, options: { immediately?: boolean } = {}): Promise<ReplaceDeployState> {
   if (state.phase !== 'retaining') return state
-  if (state.retainUntil !== undefined && transport.now() < state.retainUntil) return state
+  // `immediately`: a newer replace deploy supersedes this one's rollback.
+  if (!options.immediately && state.retainUntil !== undefined && transport.now() < state.retainUntil) return state
   await transport.terminate(state.old)
   const done: ReplaceDeployState = { ...state, phase: 'done' }
   await transport.save({ ...done, moved: [...done.moved] })

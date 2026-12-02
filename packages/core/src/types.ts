@@ -4175,8 +4175,14 @@ export interface ComputeReplaceStrategy {
   warmUp?: {
     /** Run on the new box after the release is deployed; a non-zero exit fails the deploy. */
     command?: string
-    /** Polled on the new box's private address until it answers 2xx/3xx. */
-    healthCheck?: { path: string, port?: number }
+    /** Polled on the new box itself (over SSM, from loopback) until it answers 2xx/3xx. */
+    healthCheck?: {
+      path: string
+      /** @default 80 (the gateway) */
+      port?: number
+      /** Host header to send. @default the first site's domain */
+      host?: string
+    }
   }
   /** Longest the warm-up may take before the new box is abandoned. @default 1800 */
   timeoutSeconds?: number

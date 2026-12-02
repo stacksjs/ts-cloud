@@ -1687,6 +1687,8 @@ export class EC2Client {
     Iops?: number
     Throughput?: number
     Encrypted?: boolean
+    /** Create the volume from this snapshot's data. */
+    SnapshotId?: string
     TagSpecifications?: { ResourceType: string; Tags: { Key: string; Value: string }[] }[]
   }): Promise<Volume> {
     const params: Record<string, string> = {
@@ -1695,6 +1697,7 @@ export class EC2Client {
       AvailabilityZone: options.AvailabilityZone,
       Size: String(options.Size),
     }
+    if (options.SnapshotId) params.SnapshotId = options.SnapshotId
     if (options.VolumeType) params.VolumeType = options.VolumeType
     if (options.Iops !== undefined) params.Iops = String(options.Iops)
     if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
@@ -1723,6 +1726,32 @@ export class EC2Client {
     if (options.Iops !== undefined) params.Iops = String(options.Iops)
     if (options.Throughput !== undefined) params.Throughput = String(options.Throughput)
     await this.send(params)
+  }
+
+  /** Detach an EBS volume from the instance it is attached to. */
+  async detachVolume(options: { VolumeId: string; InstanceId?: string }): Promise<void> {
+    const params: Record<string, string> = { Action: 'DetachVolume', Version: '2016-11-15', VolumeId: options.VolumeId }
+    if (options.InstanceId) params.InstanceId = options.InstanceId
+    await this.send(params)
+  }
+
+  /** Snapshots, e.g. this account's (`OwnerIds: ['self']`) filtered by tag. */
+  async describeSnapshots(options: { OwnerIds?: string[]; Filters?: { Name: string; Values: string[] }[] } = {}): Promise<{ Snapshots: Array<{ SnapshotId?: string; VolumeId?: string; State?: string; StartTime?: string; VolumeSize?: number; Tags?: { Key: string; Value: string }[] }> }> {
+    const params: Record<string, string> = { Action: 'DescribeSnapshots', Version: '2016-11-15' }
+    options.OwnerIds?.forEach((owner, i) => { params[`Owner.${i + 1}`] = owner })
+    this.encodeFilters(params, options.Filters)
+    const result = await this.send(params)
+    const response = result.DescribeSnapshotsResponse || result
+    return {
+      Snapshots: this.parseArray(response.snapshotSet?.item).map((item: any) => ({
+        SnapshotId: item.snapshotId,
+        VolumeId: item.volumeId,
+        State: item.status,
+        StartTime: item.startTime,
+        VolumeSize: item.volumeSize !== undefined ? Number(item.volumeSize) : undefined,
+        Tags: this.parseArray(item.tagSet?.item).map((tag: any) => ({ Key: String(tag.key ?? ''), Value: String(tag.value ?? '') })),
+      })),
+    }
   }
 
   /** Delete an EBS volume (it must be detached). */

@@ -72,7 +72,7 @@ export async function planAwsVolumes(ec2: AwsVolumeApi, instance: Instance, slug
 }
 
 /** The first free `/dev/sd[f-p]` name: EBS's recommended range for data volumes. */
-function freeDeviceName(instance: Instance, taken: Set<string>): string {
+export function freeDeviceName(instance: Instance, taken: Set<string>): string {
   for (const used of instance.BlockDeviceMappings ?? []) if (used.DeviceName) taken.add(used.DeviceName.replace('/dev/xvd', '/dev/sd'))
   for (const letter of 'fghijklmnop') {
     const name = `/dev/sd${letter}`
@@ -84,7 +84,7 @@ function freeDeviceName(instance: Instance, taken: Set<string>): string {
   throw new Error('No free EBS device name left on the instance (sdf to sdp)')
 }
 
-async function waitForVolume(ec2: AwsVolumeApi, volumeId: string, ready: (volume: Volume) => boolean, what: string, sleep: (ms: number) => Promise<void>): Promise<Volume> {
+export async function waitForVolume(ec2: AwsVolumeApi, volumeId: string, ready: (volume: Volume) => boolean, what: string, sleep: (ms: number) => Promise<void>): Promise<Volume> {
   for (let attempt = 0; attempt < 60; attempt++) {
     const volume = (await ec2.describeVolumes({ VolumeIds: [volumeId] })).Volumes?.[0]
     if (volume && ready(volume)) return volume
