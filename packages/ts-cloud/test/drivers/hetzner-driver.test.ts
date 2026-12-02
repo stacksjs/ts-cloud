@@ -942,6 +942,25 @@ describe('HetznerDriver', () => {
     expect(client.createServer).not.toHaveBeenCalled()
   })
 
+  it('installs a service whose data lives on a volume once a new server has mounted it', async () => {
+    const client = mockHetznerClient()
+    const driver = new HetznerDriver({ client, sshPublicKeyPath: await writeTestPublicKey(), waitForBoot: true })
+    ;(driver as any).waitForSshReady = mock(async () => {})
+    ;(driver as any).waitForCloudInit = mock(async () => {})
+    driver.applyComputeChanges = mock(async () => ({ serverId: '42', changes: [] }))
+    const scripts: string[] = []
+    ;(driver as any).sshExec = (_host: string, script: string) => {
+      scripts.push(script)
+      return ''
+    }
+    const config = structuredClone(baseConfig)
+    config.infrastructure!.compute!.volumes = { search: { size: 50, mountPath: '/data' } }
+    config.infrastructure!.compute!.managedServices = { typesense: { apiKey: 'k'.repeat(40), dataDir: '/data/typesense' } }
+    await driver.provisionComputeInfrastructure({ config, environment: 'production' })
+    expect(driver.applyComputeChanges).toHaveBeenCalledTimes(1)
+    expect(scripts.some(script => script.includes('--data-dir /data/typesense'))).toBe(true)
+  })
+
   it('reuses an existing firewall (updating its rules) instead of creating one', async () => {
     const createFirewall = mock(async () => {
       throw new Error('should not create firewall')

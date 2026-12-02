@@ -390,6 +390,9 @@ export class HetznerDriver implements CloudDriver {
     }
 
     if (compute.resize || compute.volumes || compute.deploymentStorage) await this.applyComputeChanges(options)
+    // A managed service whose data lives on a volume (a Typesense dataDir)
+    // deferred itself at first boot, before the volume was attached.
+    if (compute.volumes && ip && this.waitForBoot) this.reconcileOwnedServices(options, running)
     return this.outputsFromState(state, running)
   }
 
