@@ -283,7 +283,10 @@ async function cloud(cliArgs: string[], label: string): Promise<{ code: number, 
   return { code, output }
 }
 
-const deployArgs = ['deploy', '--env', env, '--yes', '--skip-security-scan', '--skip-dns-verification']
+// The security scan runs: an account whose policy fails closed treats a skipped
+// scanner as degraded and refuses the deploy, and a live check must exercise the
+// same gate a real deploy goes through.
+const deployArgs = ['deploy', '--env', env, '--yes', '--skip-dns-verification']
 
 function servingBox(): any {
   return liveRunInstances(['Name=tag:Role,Values=app'])[0]
