@@ -94,13 +94,21 @@ export function buildReleaseVolumeScript(key: string, mountPath: string): string
     'set -euo pipefail',
     `TS_CLOUD_MOUNT_UNIT="$(systemd-escape -p --suffix=mount ${shellQuote(mountPath)})"`,
     'mkdir -p /var/lib/ts-cloud',
+    // Record what stopping the mount actually takes down: the services running
+    // before it and not after (running, so a oneshot sitting in active/exited
+    // is never recorded). `list-dependencies --reverse` walked the whole
+    // reverse tree (mount -> local-fs.target -> sysinit.target -> nearly every
+    // service), and starting all of those on the way back hung (live run 9).
+    'TS_CLOUD_ACTIVE="$(mktemp)"',
+    `systemctl list-units --type=service --state=running --plain --no-legend | awk '{print $1}' | sort -u > "$TS_CLOUD_ACTIVE"`,
+    // A volume attached here whose mount never came up has no unit to stop.
+    'if systemctl cat "$TS_CLOUD_MOUNT_UNIT" >/dev/null 2>&1; then systemctl stop "$TS_CLOUD_MOUNT_UNIT"; fi',
     // Added to, not replaced: units an earlier release stopped (the volume left
     // this box, failed to come back and is leaving again) must still be started
     // when it finally returns.
-    `{ cat ${file} 2>/dev/null || true; systemctl list-dependencies --reverse --plain --no-legend "$TS_CLOUD_MOUNT_UNIT" 2>/dev/null | sed 's/^[^a-zA-Z0-9@_.-]*//' | grep -E '\\.service$' || true; } | sort -u > ${file}.next`,
+    `{ cat ${file} 2>/dev/null || true; systemctl list-units --type=service --state=running --plain --no-legend | awk '{print $1}' | sort -u | comm -23 "$TS_CLOUD_ACTIVE" -; } | sort -u > ${file}.next`,
     `mv ${file}.next ${file}`,
-    // A volume attached here whose mount never came up has no unit to stop.
-    'if systemctl cat "$TS_CLOUD_MOUNT_UNIT" >/dev/null 2>&1; then systemctl stop "$TS_CLOUD_MOUNT_UNIT"; fi',
+    'rm -f "$TS_CLOUD_ACTIVE"',
     `if mountpoint -q ${shellQuote(mountPath)}; then umount ${shellQuote(mountPath)}; fi`,
     'sync',
   ]
