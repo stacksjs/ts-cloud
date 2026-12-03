@@ -83,12 +83,25 @@ function scan(): void {
 }
 const scanner = setInterval(scan, 30_000)
 
+/**
+ * Probe until it returns a value or the deadline passes. A probe that throws is
+ * retried like one that found nothing (run 7 lost its whole jobs phase to one
+ * transient AWS error in a 35-minute wait); each error goes to the evidence,
+ * and the last one is in the timeout message.
+ */
 async function until<T>(what: string, timeoutMs: number, everyMs: number, probe: () => Promise<T | undefined> | T | undefined): Promise<T> {
   const deadline = Date.now() + timeoutMs
+  let lastError: string | undefined
   for (;;) {
-    const value = await probe()
-    if (value !== undefined && value !== false) return value as T
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    try {
+      const value = await probe()
+      if (value !== undefined && value !== false) return value as T
+    }
+    catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+      evidence(`  (waiting for ${what}: ${lastError}; retrying)`)
+    }
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}${lastError ? ` (last error: ${lastError})` : ''}`)
     await sleep(everyMs)
   }
 }
