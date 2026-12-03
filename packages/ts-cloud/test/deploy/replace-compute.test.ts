@@ -41,9 +41,9 @@ function fakeDriver(previous?: ReplaceDeployState) {
 
 describe('replace deploy orchestration', () => {
   it('needs a driver that can replace, and is off for in-place configs', () => {
-    const plain = { name: 'hetzner' } as unknown as CloudDriver
+    const plain = { name: 'ssh' } as unknown as CloudDriver
     expect(replaceDriverFor(plain, config('in-place'))).toBeNull()
-    expect(() => replaceDriverFor(plain, config())).toThrow("'replace' is not available on hetzner yet")
+    expect(() => replaceDriverFor(plain, config())).toThrow("'replace' is not available on ssh yet")
     expect(replaceDriverFor(fakeDriver().driver, config())).not.toBeNull()
   })
 

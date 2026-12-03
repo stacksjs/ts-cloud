@@ -83,6 +83,7 @@ function fakeHetznerClient(initialServers: any[] = []): {
       if (idx >= 0) firewalls.splice(idx, 1)
     }),
     listNetworks: mock(async () => networks),
+    listFloatingIps: mock(async () => []),
     createNetwork: mock(async (opts: any) => {
       const net = { id: nextNetId++, name: opts.name, ip_range: '10.0.0.0/16' }
       networks.push(net)

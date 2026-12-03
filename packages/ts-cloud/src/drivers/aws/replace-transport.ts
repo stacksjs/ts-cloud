@@ -21,19 +21,20 @@
  *   storage agent mounts it there.
  */
 import type { CloudConfig, ComputeTarget } from '@ts-cloud/core'
-import { resolveMailProxy } from '@ts-cloud/core'
 import type { EC2Client, Instance, Volume } from '../../aws/ec2'
 import type { MountedComputeVolume } from '../shared/compute-storage'
 import type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ResolvedReplaceStrategy } from '../shared/replace-deploy'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { ensureElasticIp } from './elastic-ip'
-import { usesRpxProxy } from '../shared/rpx-gateway'
+import { buildReleaseVolumeScript, buildRestartVolumeUnitsScript, replaceHealthCheckCommand, replaceHealthCheckTarget } from '../shared/replace-box'
 import { awsEbsSettings, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { AWS_SNAPSHOT_OF_TAG } from './volume-snapshots'
 import { AWS_VOLUME_KEY_TAG, awsVolumeDevicePath, freeDeviceName, waitForVolume } from './volumes'
 
 export const REPLACEMENT_ROLE = 'app-replacement'
 export const STANDBY_ROLE = 'app-standby'
+// Kept importable from here; they are shared with the Hetzner transport.
+export { buildReleaseVolumeScript, buildRestartVolumeUnitsScript, replaceHealthCheckTarget }
 export const AWS_REPLACE_OF_TAG = 'ts-cloud:replace-of'
 
 export type AwsReplaceEc2Api = Pick<EC2Client,
@@ -57,72 +58,8 @@ export interface AwsReplaceDeps {
   sleep: (ms: number) => Promise<void>
 }
 
-/**
- * Where the warm-up health check knocks on the new box. Behind rpx every
- * site answers on the gateway (:80) by Host header. Without it a server app
- * listens on its own port (the one the security group opens) and nothing
- * listens on :80, so the check goes to that site's port. An explicit
- * `port` or `host` always wins.
- */
-export function replaceHealthCheckTarget(config: CloudConfig, check: { port?: number, host?: string }, environment?: string): { port: number, host?: string } {
-  const sites = Object.values(config.sites ?? {}).filter(site => !!site)
-  const host = check.host ?? sites.find(site => site.domain)?.domain
-  if (check.port !== undefined) return { port: check.port, ...(host ? { host } : {}) }
-  const compute = config.infrastructure?.compute
-  const gateway = usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })
-  const site = sites.find(item => item.domain === host) ?? sites[0]
-  const port = !gateway && typeof site?.port === 'number' ? site.port : 80
-  return { port, ...(host ? { host } : {}) }
-}
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'"'"'`)}'`
-}
 
-/** Where a box records the units stopping a volume's mount took down. */
-function stoppedUnitsFile(key: string): string {
-  return `/var/lib/ts-cloud/replace-stopped-${key}`
-}
-
-/**
- * Stop a volume's mount unit, and with it every unit that requires it, after
- * recording those units. Run on the box giving the volume up.
- */
-export function buildReleaseVolumeScript(key: string, mountPath: string): string[] {
-  const file = stoppedUnitsFile(key)
-  return [
-    'set -euo pipefail',
-    `TS_CLOUD_MOUNT_UNIT="$(systemd-escape -p --suffix=mount ${shellQuote(mountPath)})"`,
-    'mkdir -p /var/lib/ts-cloud',
-    // Record what stopping the mount actually takes down: the services running
-    // before it and not after (running, so a oneshot sitting in active/exited
-    // is never recorded). `list-dependencies --reverse` walked the whole
-    // reverse tree (mount -> local-fs.target -> sysinit.target -> nearly every
-    // service), and starting all of those on the way back hung (live run 9).
-    'TS_CLOUD_ACTIVE="$(mktemp)"',
-    `systemctl list-units --type=service --state=running --plain --no-legend | awk '{print $1}' | sort -u > "$TS_CLOUD_ACTIVE"`,
-    // A volume attached here whose mount never came up has no unit to stop.
-    'if systemctl cat "$TS_CLOUD_MOUNT_UNIT" >/dev/null 2>&1; then systemctl stop "$TS_CLOUD_MOUNT_UNIT"; fi',
-    // Added to, not replaced: units an earlier release stopped (the volume left
-    // this box, failed to come back and is leaving again) must still be started
-    // when it finally returns.
-    `{ cat ${file} 2>/dev/null || true; systemctl list-units --type=service --state=running --plain --no-legend | awk '{print $1}' | sort -u | comm -23 "$TS_CLOUD_ACTIVE" -; } | sort -u > ${file}.next`,
-    `mv ${file}.next ${file}`,
-    'rm -f "$TS_CLOUD_ACTIVE"',
-    `if mountpoint -q ${shellQuote(mountPath)}; then umount ${shellQuote(mountPath)}; fi`,
-    'sync',
-  ]
-}
-
-/** Start the units a previous release stopped, once the volume is mounted again. */
-export function buildRestartVolumeUnitsScript(key: string): string[] {
-  const file = stoppedUnitsFile(key)
-  return [
-    'set -euo pipefail',
-    `if [ -s ${file} ]; then xargs -r systemctl start < ${file}; fi`,
-    `rm -f ${file}`,
-  ]
-}
 
 function tagOf(tags: Array<{ Key?: string, Value?: string }> | undefined, key: string): string | undefined {
   return tags?.find(tag => tag.Key === key)?.Value
@@ -209,8 +146,7 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
   const healthCheck = async (target: ReplaceInstance, deadline: number): Promise<void> => {
     const check = deps.strategy.warmUp.healthCheck
     if (!check) return
-    const { port, host } = replaceHealthCheckTarget(config, check, environment)
-    const curl = `curl -fsS -o /dev/null --max-time 10 ${host ? `-H ${shellQuote(`Host: ${host}`)} ` : ''}${shellQuote(`http://127.0.0.1:${port}${check.path}`)}`
+    const curl = replaceHealthCheckCommand(config, check, environment)
     let last = ''
     for (;;) {
       try {

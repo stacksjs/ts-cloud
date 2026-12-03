@@ -153,6 +153,25 @@ export interface HetznerPrimaryIp {
   datacenter?: { name: string; location?: { name: string } }
 }
 
+/**
+ * A Floating IP: an address that can be reassigned between running servers in
+ * its home location in one API call, which a primary IP cannot (it moves only
+ * while the server is off). The server must also hold it on an interface;
+ * Hetzner routes it but does not configure it.
+ */
+export interface HetznerFloatingIp {
+  id: number
+  name?: string
+  description?: string | null
+  /** The address; for IPv6, the routed /64 (`2001:db8:1::/64`). */
+  ip: string
+  type: 'ipv4' | 'ipv6'
+  server: number | null
+  home_location: { name: string }
+  labels?: Record<string, string>
+  protection?: { delete: boolean }
+}
+
 export interface HetznerAction {
   id: number
   status: 'running' | 'success' | 'error'
@@ -357,6 +376,28 @@ export class HetznerClient {
 
   async attachVolume(id: number, server: number): Promise<HetznerAction> {
     return (await this.request<{ action: HetznerAction }>('POST', `/volumes/${id}/actions/attach`, { server, automount: false })).action
+  }
+
+  async detachVolume(id: number): Promise<HetznerAction> {
+    return (await this.request<{ action: HetznerAction }>('POST', `/volumes/${id}/actions/detach`, {})).action
+  }
+
+  async listFloatingIps(): Promise<HetznerFloatingIp[]> {
+    return this.requestAll<'floating_ips', HetznerFloatingIp>('/floating_ips', 'floating_ips')
+  }
+
+  /** Create a Floating IP assigned to `server` (its home location is the server's). */
+  async createFloatingIp(options: { type: 'ipv4' | 'ipv6', server: number, name: string, description?: string, labels?: Record<string, string> }): Promise<{ floating_ip: HetznerFloatingIp, action?: HetznerAction | null }> {
+    return this.request('POST', '/floating_ips', options)
+  }
+
+  /** Point a Floating IP at a running server; the previous holder loses it in the same step. */
+  async assignFloatingIp(id: number, server: number): Promise<HetznerAction> {
+    return (await this.request<{ action: HetznerAction }>('POST', `/floating_ips/${id}/actions/assign`, { server })).action
+  }
+
+  async deleteFloatingIp(id: number): Promise<void> {
+    await this.request('DELETE', `/floating_ips/${id}`)
   }
 
   async resizeVolume(id: number, size: number): Promise<HetznerAction> {
@@ -623,6 +664,12 @@ export class HetznerClient {
     const action = await this.powerOffServer(serverId)
     await this.waitForAction(action.id)
     await this.waitForServerStatus(serverId, 'off')
+  }
+
+  /** Replace a server's labels (the API replaces the whole set). */
+  async setServerLabels(serverId: number, labels: Record<string, string>): Promise<HetznerServer> {
+    const data = await this.request<{ server: HetznerServer }>('PUT', `/servers/${serverId}`, { labels })
+    return data.server
   }
 
   async renameServer(serverId: number, name: string): Promise<HetznerServer> {

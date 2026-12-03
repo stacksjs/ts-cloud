@@ -1,4 +1,5 @@
-import type { ApplyComputeChangesOptions, CloudDriver, ComputeChangePlan, ComputeProxyConfig, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, ReachableResource, RemoteDeployResult, RunRemoteDeployOptions, SiteConfig, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
+import type { ApplyComputeChangesOptions, CloudConfig, CloudDriver, ComputeChangePlan, ComputeProxyConfig, ComputeStackOutputs, ComputeTarget, FindComputeTargetsOptions, ProvisionComputeOptions, ReachableResource, RemoteDeployResult, RunRemoteDeployOptions, SiteConfig, UploadReleaseOptions, UploadReleaseResult } from '@ts-cloud/core'
+import type { EnvironmentType } from '@ts-cloud/core'
 import type { RpxLbAppBox } from '../shared/rpx-gateway'
 import type { HetznerFirewall, HetznerFirewallRule, HetznerServer } from './client'
 import type { HetznerDriverState } from './state'
@@ -32,6 +33,9 @@ import { matchesTsCloudLabels, matchesTsCloudProject, resolveHetznerServerType, 
 import { executeHetznerServerResize, planHetznerServerResize } from './resize'
 import { prepareHetznerResize, verifyHetznerResize } from './resize-remote'
 import { readDriverState, writeDriverState } from './state'
+import type { ReplaceDeployState, ReplaceDeployTransport, ResolvedReplaceStrategy } from '../shared/replace-deploy'
+import { resolveReplaceStrategy } from '../shared/replace-deploy'
+import { buildFloatingIpHostScript, ensureProjectFloatingIps, floatingIpAddress, HETZNER_ADDRESS_ROLE, HETZNER_REPLACEMENT_ROLE, HETZNER_STANDBY_ROLE, hetznerReplaceTransport, hetznerReplaceUnavailableReason } from './replace-transport'
 import { applyHetznerVolumes, planHetznerVolumes } from './volumes'
 
 /** Output cap for SCP/SSH children — large enough for verbose tar extraction. */
@@ -72,6 +76,8 @@ export interface HetznerDriverOptions {
    * @default true
    */
   waitForBoot?: boolean
+  /** Clock for a replace deploy's retain window (tests pass a fake). @default Date.now */
+  now?: () => number
   /**
    * Tunables for the SSH-readiness / cloud-init wait loops. Overridable so
    * tests can use tiny intervals.
@@ -100,6 +106,7 @@ export class HetznerDriver implements CloudDriver {
   private stateOnly: boolean
   private residency?: HetznerDriverOptions['residency']
   private waitForBoot: boolean
+  private now: () => number
   private bootWait: Required<NonNullable<HetznerDriverOptions['bootWait']>>
 
   async applyComputeChanges(options: ApplyComputeChangesOptions): Promise<ComputeChangePlan> {
@@ -185,6 +192,7 @@ export class HetznerDriver implements CloudDriver {
     this.sshUser = settings.sshUser
     this.location = settings.location
     this.waitForBoot = options.waitForBoot ?? true
+    this.now = options.now ?? Date.now
     this.bootWait = {
       sshIntervalMs: options.bootWait?.sshIntervalMs ?? 5000,
       sshTimeoutMs: options.bootWait?.sshTimeoutMs ?? 300000,
@@ -285,7 +293,7 @@ export class HetznerDriver implements CloudDriver {
         await this.reconcileReverseDns(options, server)
         if (compute.resize || compute.volumes || compute.deploymentStorage) await this.applyComputeChanges(options)
         this.reconcileOwnedServices(options, server)
-        return this.outputsFromState(existing, server)
+        return this.outputsFromState({ ...existing, ...await this.ensureReplaceAddress(options, server) }, server)
       }
     }
 
@@ -309,43 +317,10 @@ export class HetznerDriver implements CloudDriver {
       if (compute.resize || compute.volumes || compute.deploymentStorage) await this.applyComputeChanges(options)
       this.reconcileOwnedServices(options, alreadyRunning)
       await this.reconcileReverseDns(options, alreadyRunning)
-      return this.outputsFromState(rehydrated, alreadyRunning)
+      return this.outputsFromState({ ...rehydrated, ...await this.ensureReplaceAddress(options, alreadyRunning) }, alreadyRunning)
     }
 
-    // Opt-in rpx gateway: generate the route config from the sites model and
-    // install + start it on :80/:443 at first boot. Off by default.
-    const mailProxy = resolveMailProxy(config, { environment })
-    const rpxProvision =
-      mailProxy?.engine === 'rpx'
-        ? buildRpxProvisionScript({
-            proxy: mailProxy,
-            config: buildRpxConfig(sites, { proxy: mailProxy, slug: config.project.slug, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) }),
-            slug: config.project.slug,
-            bunBin: compute.runtime === 'node' || compute.runtime === 'deno' ? undefined : '/usr/local/bin/bun',
-          })
-        : undefined
-
-    // Machine provisioning (PHP/nginx + services + db + firewall + updates +
-    // monitoring + ssh keys + notifier + backups). Composed by the shared
-    // builder so a cold boot and a golden-image bake install the same stack.
-    const provision = buildComputeProvisionScripts(config, { environment })
-
-    // When booting a pre-baked golden image, the stack is already installed —
-    // skip the install-heavy steps for a near-instant boot.
-    const baked = compute.bakedImage === true
-
-    const bootstrap = generateUbuntuAppCloudInit({
-      runtime: provision.runtime,
-      runtimeVersion: provision.runtimeVersion,
-      systemPackages: compute.systemPackages,
-      database: config.infrastructure?.database,
-      phpProvision: provision.phpProvision,
-      servicesProvision: provision.servicesProvision,
-      rpxProvision,
-      baked,
-      swapGb: compute.swapGb,
-    })
-    const userData = wrapCloudInitUserData(bootstrap)
+    const userData = this.buildAppUserData(options)
 
     const serverType = resolveHetznerServerType(compute.size)
     const image = resolveHetznerImage(config)
@@ -393,7 +368,53 @@ export class HetznerDriver implements CloudDriver {
     // A managed service whose data lives on a volume (a Typesense dataDir)
     // deferred itself at first boot, before the volume was attached.
     if (compute.volumes && ip && this.waitForBoot) this.reconcileOwnedServices(options, running)
-    return this.outputsFromState(state, running)
+    return this.outputsFromState({ ...state, ...await this.ensureReplaceAddress(options, running) }, running)
+  }
+
+  /**
+   * The cloud-init user data an app server boots with: the machine provisioning
+   * and, when rpx fronts the box, the gateway. A replace deploy's replacement
+   * boots from the same, so it comes up as the box it replaces did.
+   */
+  private buildAppUserData(options: ProvisionComputeOptions): string {
+    const { config, environment } = options
+    const compute = config.infrastructure!.compute!
+    const sites = config.sites || {}
+    // Opt-in rpx gateway: generate the route config from the sites model and
+    // install + start it on :80/:443 at first boot. Off by default.
+    const mailProxy = resolveMailProxy(config, { environment })
+    const rpxProvision =
+      mailProxy?.engine === 'rpx'
+        ? buildRpxProvisionScript({
+            proxy: mailProxy,
+            config: buildRpxConfig(sites, { proxy: mailProxy, slug: config.project.slug, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) }),
+            slug: config.project.slug,
+            bunBin: compute.runtime === 'node' || compute.runtime === 'deno' ? undefined : '/usr/local/bin/bun',
+          })
+        : undefined
+
+    // Machine provisioning (PHP/nginx + services + db + firewall + updates +
+    // monitoring + ssh keys + notifier + backups). Composed by the shared
+    // builder so a cold boot and a golden-image bake install the same stack.
+    const provision = buildComputeProvisionScripts(config, { environment })
+
+    // When booting a pre-baked golden image, the stack is already installed —
+    // skip the install-heavy steps for a near-instant boot.
+    const baked = compute.bakedImage === true
+
+    const bootstrap = generateUbuntuAppCloudInit({
+      runtime: provision.runtime,
+      runtimeVersion: provision.runtimeVersion,
+      systemPackages: compute.systemPackages,
+      database: config.infrastructure?.database,
+      phpProvision: provision.phpProvision,
+      servicesProvision: provision.servicesProvision,
+      rpxProvision,
+      baked,
+      swapGb: compute.swapGb,
+    })
+    const userData = wrapCloudInitUserData(bootstrap)
+    return userData
   }
 
   /**
@@ -977,6 +998,8 @@ export class HetznerDriver implements CloudDriver {
     for (const s of allServers) {
       if (
         matchesTsCloudLabels(s.labels, slug, environment, 'app') ||
+        matchesTsCloudLabels(s.labels, slug, environment, HETZNER_REPLACEMENT_ROLE) ||
+        matchesTsCloudLabels(s.labels, slug, environment, HETZNER_STANDBY_ROLE) ||
         matchesTsCloudLabels(s.labels, slug, environment, 'services') ||
         matchesTsCloudLabels(s.labels, slug, environment, 'lb')
       )
@@ -990,6 +1013,16 @@ export class HetznerDriver implements CloudDriver {
       try {
         await this.client.deleteServer(id)
         destroyed.push(`server ${id}`)
+      } catch {
+        /* leftover surfaces on the next teardown */
+      }
+    }
+
+    // Floating IPs a replace deploy strategy gave the project (they are billed while they exist).
+    for (const ip of (await this.client.listFloatingIps().catch(() => [])).filter(ip => matchesTsCloudLabels(ip.labels, slug, environment, HETZNER_ADDRESS_ROLE))) {
+      try {
+        await this.client.deleteFloatingIp(ip.id)
+        destroyed.push(`floating ip ${ip.ip}`)
       } catch {
         /* leftover surfaces on the next teardown */
       }
@@ -1052,6 +1085,107 @@ export class HetznerDriver implements CloudDriver {
 
     await writeDriverState(stackName, { provider: 'hetzner', stackName }).catch(() => {})
     return { destroyed }
+  }
+
+  /**
+   * With `compute.deployStrategy: { type: 'replace' }`, the project serves on a
+   * pair of Floating IPs that a replace deploy moves to the new box. Create
+   * them on `server` when missing, hold them on its interface, and record them;
+   * the outputs then name them, so DNS moves to them on this deploy.
+   */
+  private async ensureReplaceAddress(options: ProvisionComputeOptions, server: HetznerServer): Promise<Partial<HetznerDriverState>> {
+    const { config, environment } = options
+    if (!resolveReplaceStrategy(config)) return {}
+    const ips = await ensureProjectFloatingIps(this.client, config.project.slug, environment, server)
+    await this.runOnServer(server, buildFloatingIpHostScript(ips), 'ts-cloud hold the Floating IPs', 300)
+    const recorded = { floatingIpv4: floatingIpAddress(ips.ipv4), floatingIpv6: floatingIpAddress(ips.ipv6) }
+    const stackName = resolveProjectStackName(config, environment)
+    const state = await readDriverState(stackName)
+    if (state) await writeDriverState(stackName, { ...state, ...recorded })
+    return recorded
+  }
+
+  /** Run commands on one server over SSH at its own address, throwing with the remote output. */
+  private async runOnServer(server: HetznerServer, commands: string[], comment: string, timeoutSeconds: number): Promise<void> {
+    const result = await this.runRemoteDeploy({ targets: [{ id: String(server.id), name: server.name, publicIp: server.public_net.ipv4?.ip }], commands, comment, timeoutSeconds })
+    if (!result.success) throw new Error(`${comment} failed on ${server.id}: ${result.error || result.perInstance.map(instance => instance.error || instance.output).join('\n')}`)
+  }
+
+  /**
+   * The transport a replace deploy (`compute.deployStrategy: { type: 'replace' }`)
+   * runs on: a second server from the same config, the `move` volumes, and the
+   * project's Floating IPs as the address. See `./replace-transport`.
+   */
+  replaceDeployTransport(options: { config: CloudConfig, environment: EnvironmentType, strategy: ResolvedReplaceStrategy, deploy: (target: ComputeTarget) => Promise<void> }): ReplaceDeployTransport {
+    const { config, environment } = options
+    if (config.cloud?.attachTo) throw new Error('Only the compute owner may replace the server')
+    const compute = config.infrastructure?.compute ?? {}
+    const topology = resolveFleetTopology(compute)
+    if (topology.appServers > 1 || topology.dedicatedServices) throw new Error("compute.deployStrategy 'replace' needs a single app server")
+    if (compute.reverseDns) throw new Error("compute.reverseDns cannot be combined with compute.deployStrategy 'replace' on Hetzner yet: the PTR record is set on the box's own address, not on the Floating IP that serves")
+    const stackName = resolveProjectStackName(config, environment)
+    const provisionOptions: ProvisionComputeOptions = { config, environment }
+    return hetznerReplaceTransport({
+      client: this.client,
+      config,
+      environment,
+      strategy: options.strategy,
+      launch: (name, location) => this.launchReplacementServer(provisionOptions, name, location),
+      run: (server, commands, comment, timeoutSeconds) => this.runOnServer(server, commands, comment, timeoutSeconds),
+      deploy: async (target) => {
+        this.reconcileOwnedServices(provisionOptions, await this.client.getServer(Number(target.id)))
+        await options.deploy(target)
+      },
+      save: async (state, serving) => {
+        const existing = await readDriverState(stackName)
+        await writeDriverState(stackName, {
+          ...(existing ?? { provider: 'hetzner', stackName, deployStoragePath: '/var/ts-cloud/staging', sshUser: this.sshUser }),
+          replace: state,
+          ...(serving ? { serverId: serving.id, serverName: serving.name, publicIp: serving.public_net.ipv4?.ip, publicIpv6: normalizePublicIpv6(serving.public_net.ipv6?.ip) } : {}),
+        } as HetznerDriverState)
+      },
+      now: this.now,
+      sleep: ms => this.sleep(ms),
+    })
+  }
+
+  async readReplaceState(config: CloudConfig, environment: EnvironmentType): Promise<ReplaceDeployState | undefined> {
+    const state = await readDriverState(resolveProjectStackName(config, environment))
+    return state?.provider === 'hetzner' ? state.replace : undefined
+  }
+
+  /** Why this deploy cannot be a replace deploy yet (no Floating IPs for DNS to point at), or null. */
+  async replaceUnavailableReason(config: CloudConfig, environment: EnvironmentType): Promise<string | null> {
+    return hetznerReplaceUnavailableReason(this.client, config.project.slug, environment)
+  }
+
+  /** Boot a replacement app server from the same config, in `location`, as `app-replacement`. */
+  private async launchReplacementServer(options: ProvisionComputeOptions, name: string, location: string): Promise<HetznerServer> {
+    const { config, environment } = options
+    const slug = config.project.slug
+    const firewallName = `${slug}-${environment}-app-fw`
+    const firewall = (await this.client.listFirewalls()).find(item => item.name === firewallName)
+    if (!firewall) throw new Error(`Firewall ${firewallName} was not found; deploy in place once to create it`)
+    const sshKeyId = await this.ensureSshKey(slug, environment, tsCloudLabels(slug, environment, 'app'))
+    const { server, action } = await this.client.createServer({
+      name,
+      serverType: resolveHetznerServerType(config.infrastructure?.compute?.size),
+      image: resolveHetznerImage(config),
+      location,
+      userData: this.buildAppUserData(options),
+      labels: tsCloudLabels(slug, environment, HETZNER_REPLACEMENT_ROLE),
+      sshKeys: sshKeyId ? [sshKeyId] : undefined,
+      firewalls: [{ firewall: firewall.id }],
+    })
+    await this.client.waitForAction(action.id)
+    const running = await this.client.waitForServerRunning(server.id)
+    const ip = running.public_net.ipv4?.ip
+    if (!ip) throw new Error(`The replacement ${running.id} has no public IPv4 address to deploy to`)
+    if (this.waitForBoot) {
+      await this.waitForSshReady(ip)
+      await this.waitForCloudInit(ip)
+    }
+    return running
   }
 
   async getComputeOutputs(options: ProvisionComputeOptions): Promise<ComputeStackOutputs> {
@@ -1617,8 +1751,9 @@ export class HetznerDriver implements CloudDriver {
     return {
       deployStoragePath: state.deployStoragePath || '/var/ts-cloud/staging',
       appInstanceId: state.serverId ? String(state.serverId) : undefined,
-      appPublicIp: server?.public_net.ipv4?.ip || state.publicIp,
-      appPublicIpv6: normalizePublicIpv6(server?.public_net.ipv6?.ip) || state.publicIpv6,
+      // With replace deploys, DNS points at the Floating IPs, which follow the serving box.
+      appPublicIp: state.floatingIpv4 || server?.public_net.ipv4?.ip || state.publicIp,
+      appPublicIpv6: state.floatingIpv6 || normalizePublicIpv6(server?.public_net.ipv6?.ip) || state.publicIpv6,
       sshUser: state.sshUser || this.sshUser,
       // Fleet: surface the services box private IP so the deploy wires the
       // app .env at it (DB/Redis/Meilisearch).

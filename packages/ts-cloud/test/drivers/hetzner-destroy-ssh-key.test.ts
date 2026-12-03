@@ -38,6 +38,7 @@ function fakeClient(sshKeys: HetznerSshKey[]): { client: HetznerClient; deletedK
     listFirewalls: mock(async () => []),
     deleteFirewall: mock(async () => {}),
     listNetworks: mock(async () => []),
+    listFloatingIps: mock(async () => []),
     deleteNetwork: mock(async () => {}),
     // The real client builds a fresh array per call.
     listSshKeys: mock(async () => [...keys]),

@@ -4185,7 +4185,7 @@ export interface ComputeReplaceStrategy {
   warmUp?: {
     /** Run on the new box after the release is deployed; a non-zero exit fails the deploy. */
     command?: string
-    /** Polled on the new box itself (over SSM, from loopback) until it answers 2xx/3xx. */
+    /** Polled on the new box itself (from loopback, over SSM on AWS and SSH on Hetzner) until it answers 2xx/3xx. */
     healthCheck?: {
       path: string
       /** @default 80 (the rpx gateway); without rpx, the checked site's own `port` */
@@ -4205,7 +4205,8 @@ export interface ComputeReplaceStrategy {
    *   old box stop for that moment.
    * - `'from-snapshot'`: a new volume is created from the volume's latest
    *   snapshot before the release is deployed, so the new box warms up on
-   *   its own copy and the old one keeps serving from the original.
+   *   its own copy and the old one keeps serving from the original. AWS
+   *   only: Hetzner has no volume snapshots.
    */
   volumes?: Record<string, 'move' | 'from-snapshot'>
 }

@@ -26,7 +26,8 @@ compute: {
 }
 ```
 
-Available on AWS. Hetzner is not supported yet: the deploy stops and says so.
+Available on AWS and Hetzner. The steps below describe AWS; Hetzner differs
+as described in [On Hetzner](#on-hetzner).
 
 ## What a deploy does
 
@@ -52,6 +53,28 @@ If anything fails before step 6, the moved volumes go back to the old box,
 the services they stopped are started again, and the replacement and its
 restored volumes are deleted. The old box keeps serving, and the deploy
 fails, saying why.
+
+## On Hetzner
+
+A Hetzner Primary IP can only move while its server is off, so Hetzner replace
+deploys serve traffic from a pair of Floating IPs (IPv4 and IPv6) instead:
+
+- The first deploy with `deployStrategy: { type: 'replace' }` runs in place.
+  It creates the Floating IPs (labelled `ts-cloud/role=address`), assigns them
+  to the app server, configures them on its network interface, and points DNS
+  at them. Replace deploys start with the next deploy.
+- The replacement server (`ts-cloud/role=app-replacement`) is launched in the
+  Floating IPs' home location, with the same firewall and SSH key, and the
+  Floating IPs are configured on it before the release ships.
+- Hetzner has no volume snapshots, so every volume must be `move`;
+  `from-snapshot` is refused.
+- At the switch both Floating IPs are assigned to the replacement. Server names
+  are unique, so the old server is renamed `<name>-standby-<id>` with the role
+  `app-standby`, and the replacement takes the name and the `app` role.
+- A replace deploy needs a single app server, and cannot be combined with
+  `reverseDns` or `attachTo`.
+- `cloud destroy` removes the Floating IPs and any standby or replacement
+  server along with the app server.
 
 ## Dry run, rollback and retirement
 
