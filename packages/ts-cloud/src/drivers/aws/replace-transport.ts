@@ -94,8 +94,13 @@ export function buildReleaseVolumeScript(key: string, mountPath: string): string
     'set -euo pipefail',
     `TS_CLOUD_MOUNT_UNIT="$(systemd-escape -p --suffix=mount ${shellQuote(mountPath)})"`,
     'mkdir -p /var/lib/ts-cloud',
-    `systemctl list-dependencies --reverse --plain --no-legend "$TS_CLOUD_MOUNT_UNIT" 2>/dev/null | sed 's/^[^a-zA-Z0-9@_.-]*//' | grep -E '\\.service$' > ${file} || true`,
-    'systemctl stop "$TS_CLOUD_MOUNT_UNIT"',
+    // Added to, not replaced: units an earlier release stopped (the volume left
+    // this box, failed to come back and is leaving again) must still be started
+    // when it finally returns.
+    `{ cat ${file} 2>/dev/null || true; systemctl list-dependencies --reverse --plain --no-legend "$TS_CLOUD_MOUNT_UNIT" 2>/dev/null | sed 's/^[^a-zA-Z0-9@_.-]*//' | grep -E '\\.service$' || true; } | sort -u > ${file}.next`,
+    `mv ${file}.next ${file}`,
+    // A volume attached here whose mount never came up has no unit to stop.
+    'if systemctl cat "$TS_CLOUD_MOUNT_UNIT" >/dev/null 2>&1; then systemctl stop "$TS_CLOUD_MOUNT_UNIT"; fi',
     `if mountpoint -q ${shellQuote(mountPath)}; then umount ${shellQuote(mountPath)}; fi`,
     'sync',
   ]
@@ -127,7 +132,12 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
     if (!found) throw new Error(`compute.volumes.${key} is not declared`)
     return found
   }
-  /** Volumes mounted on each box by this transport, for the storage agent's whole-policy run. */
+  /**
+   * Volumes on each box, for the storage agent's whole-policy run. Seeded from
+   * what is attached the first time a box is touched: a rollback or finalize
+   * runs in a new process, and a policy naming only the volume being mounted
+   * reads to the agent as removing the others, which it refuses.
+   */
   const mountedOn = new Map<string, MountedComputeVolume[]>()
 
   const describe = async (instanceId: string): Promise<Instance> => {
@@ -149,8 +159,23 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
     Filters: [{ Name: 'tag:Project', Values: [slug] }, { Name: 'tag:Environment', Values: [environment] }, { Name: 'tag:Name', Values: [name] }],
   })).Volumes ?? []).filter(volume => volume.State !== 'deleting' && volume.State !== 'deleted')
 
+  /** The declared volumes attached to a box, by their key tag or their (possibly suffixed) name. */
+  const attachedVolumes = async (instanceId: string): Promise<MountedComputeVolume[]> => {
+    const attached = (await ec2.describeVolumes({
+      Filters: [{ Name: 'tag:Project', Values: [slug] }, { Name: 'tag:Environment', Values: [environment] }, { Name: 'attachment.instance-id', Values: [instanceId] }],
+    })).Volumes ?? []
+    return attached.flatMap((item) => {
+      if (!item.VolumeId || !item.Attachments?.some(a => a.InstanceId === instanceId && a.State !== 'detached')) return []
+      const key = tagOf(item.Tags, AWS_VOLUME_KEY_TAG)
+      const name = tagOf(item.Tags, 'Name')
+      const volume = declared.find(d => d.key === key) ?? declared.find(d => [d.name, `${d.name}-retired`, `${d.name}-replacement`].includes(name ?? ''))
+      return volume ? [{ ...volume, id: item.VolumeId, device: awsVolumeDevicePath(item.VolumeId), allowFormat: false }] : []
+    })
+  }
+
   const mount = async (instanceId: string, volume: MountedComputeVolume): Promise<void> => {
-    const list = [...(mountedOn.get(instanceId) ?? []).filter(item => item.key !== volume.key), volume]
+    const known = mountedOn.get(instanceId) ?? await attachedVolumes(instanceId)
+    const list = [...known.filter(item => item.key !== volume.key), volume]
     mountedOn.set(instanceId, list)
     const complete = declared.every(item => list.some(mounted => mounted.key === item.key))
     await deps.run(instanceId, [
@@ -250,10 +275,22 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
 
     moveVolume: async (key, from, to) => {
       const volume = declaration(key)
-      const live = (await volumesNamed(volume.name)).find(item => item.Attachments?.some(a => a.InstanceId === from.id && a.State !== 'detached'))
-      if (!live?.VolumeId) throw new Error(`Volume ${volume.name} is not attached to ${from.id}`)
+      const named = await volumesNamed(volume.name)
+      const on = (id: string) => named.find(item => item.Attachments?.some(a => a.InstanceId === id && a.State !== 'detached'))
+      const live = on(from.id)
+      if (!live?.VolumeId) {
+        // Already on the target (an earlier attempt attached it, then failed to
+        // mount it or start its users): finish that move instead of refusing it.
+        const arrived = on(to.id)
+        if (!arrived?.VolumeId) throw new Error(`Volume ${volume.name} is not attached to ${from.id}`)
+        await mount(to.id, { ...volume, id: arrived.VolumeId, device: awsVolumeDevicePath(arrived.VolumeId), allowFormat: false })
+        await deps.run(to.id, buildRestartVolumeUnitsScript(key), `ts-cloud replace: restart ${key} users`, 600)
+        return
+      }
       await deps.run(from.id, buildReleaseVolumeScript(key, volume.mountPath), `ts-cloud replace: release ${key}`, 600)
       await ec2.detachVolume({ VolumeId: live.VolumeId, InstanceId: from.id })
+      const left = mountedOn.get(from.id)
+      if (left) mountedOn.set(from.id, left.filter(item => item.key !== key))
       await waitForVolume(ec2 as any, live.VolumeId, item => item.State === 'available', 'detached', deps.sleep)
       await attach(live.VolumeId, to.id)
       await mount(to.id, { ...volume, id: live.VolumeId, device: awsVolumeDevicePath(live.VolumeId), allowFormat: false })

@@ -208,9 +208,26 @@ export async function rollbackReplaceDeploy(transport: ReplaceDeployTransport, s
   if (state.phase !== 'retaining' || !state.replacement)
     throw new Error(`Nothing to roll back: the replace deploy is ${state.phase}${state.phase === 'done' ? ' and the old box is already terminated' : ''}`)
   const next: ReplaceDeployState = { ...state, moved: [...state.moved] }
+  const returned: string[] = []
   // Volumes first, so the old box has its data before traffic reaches it.
   for (const volume of [...next.moved].reverse()) {
-    await transport.moveVolume(volume, next.replacement!, next.old)
+    try {
+      await transport.moveVolume(volume, next.replacement!, next.old)
+    }
+    catch (error) {
+      // The replacement still has the address: give it back every volume this
+      // rollback took (the failed one may be half moved) before reporting, so
+      // a failed rollback leaves the deploy as it was, still retaining.
+      const problems = [`Rollback failed moving volume ${volume} to ${next.old.id}: ${message(error)}`]
+      for (const key of [volume, ...[...returned].reverse()]) {
+        try { await transport.moveVolume(key, next.old, next.replacement!) }
+        catch (backError) { problems.push(`moving volume ${key} back to ${next.replacement!.id}, which still serves, failed: ${message(backError)}`) }
+      }
+      await transport.save({ ...state, moved: [...state.moved] })
+      if (problems.length === 1) problems.push(`${next.replacement!.id} keeps serving with its volumes`)
+      throw new Error(problems.join('; '))
+    }
+    returned.push(volume)
     next.moved = next.moved.filter(key => key !== volume)
     await transport.save({ ...next, moved: [...next.moved] })
   }
