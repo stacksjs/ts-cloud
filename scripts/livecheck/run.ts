@@ -493,7 +493,8 @@ async function snapshots(): Promise<void> {
 
 const phases: Record<string, () => Promise<void> | void> = { setup, box, jobs, replace, snapshots }
 try {
-  const order = phase === 'all' ? ['setup', 'box', 'jobs', 'replace', 'snapshots'] : [phase]
+  // `all`, one phase, or a comma-separated list such as `setup,box,replace`
+  const order = phase === 'all' ? ['setup', 'box', 'jobs', 'replace', 'snapshots'] : phase.split(',')
   for (const name of order) {
     const run = phases[name]
     if (!run) throw new Error(`unknown phase ${name}`)
@@ -501,7 +502,7 @@ try {
     catch (error) {
       failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
       evidence(`ERROR in ${name}: ${error instanceof Error ? error.message : String(error)}`)
-      if (phase !== 'all' || name === 'setup' || name === 'box') break
+      if (order.length === 1 || name === 'setup' || name === 'box') break
     }
   }
 }
