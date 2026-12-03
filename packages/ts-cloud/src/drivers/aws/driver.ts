@@ -79,6 +79,22 @@ export interface AwsDriverOptions {
  * "Invalid IAM Instance Profile name" although it exists.
  */
 const PROFILE_PROPAGATION_ATTEMPTS = 12
+
+/**
+ * Wait for cloud-init, then fail with its status and log tail if the first boot
+ * failed. Exit 2 is "done with recoverable errors" (deprecated keys and the
+ * like) and the box is usable; a box without cloud-init has nothing to wait for.
+ */
+export const AWS_FIRST_BOOT_WAIT_SCRIPT: string[] = [
+  'command -v cloud-init >/dev/null 2>&1 || exit 0',
+  'status=0',
+  'cloud-init status --wait >/dev/null 2>&1 || status=$?',
+  'if [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; then exit 0; fi',
+  'echo "First boot failed (cloud-init status exited $status):" >&2',
+  'cloud-init status --long >&2 || true',
+  'tail -n 40 /var/log/cloud-init-output.log >&2 || true',
+  'exit 1',
+]
 const PROFILE_PROPAGATION_DELAY_MS = 5000
 
 /**
@@ -472,13 +488,16 @@ export class AwsDriver implements CloudDriver {
 
   /**
    * Wait until a new instance answers SSM and its first boot has finished.
+   * A first boot that failed is an error here, with cloud-init's own account
+   * of it: carrying on surfaced it later as a step's missing prerequisite
+   * ("Configured compute storage requires Bun on the host").
    * The SSM agent registers a minute or so after launch, and until then
    * SendCommand refuses the instance id.
    */
   private async waitForBoot(region: string, instanceId: string): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.runOnBox(region, instanceId, ['cloud-init status --wait >/dev/null 2>&1 || true'], 'ts-cloud wait for first boot', 3600)
+        await this.runOnBox(region, instanceId, AWS_FIRST_BOOT_WAIT_SCRIPT, 'ts-cloud wait for first boot', 3600)
         return
       }
       catch (error) {
