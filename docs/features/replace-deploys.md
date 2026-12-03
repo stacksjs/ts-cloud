@@ -71,7 +71,7 @@ deploys serve traffic from a pair of Floating IPs (IPv4 and IPv6) instead:
 - At the switch both Floating IPs are assigned to the replacement. Server names
   are unique, so the old server is renamed `<name>-standby-<id>` with the role
   `app-standby`, and the replacement takes the name and the `app` role.
-  Hetzner reroutes a reassigned Floating IP within a second or two, so a
+  Hetzner takes a moment to reroute a reassigned Floating IP, so a
   request that arrives in that moment can fail: in live checks, 1 of 310
   requests (one a second across two switches) timed out.
 - A replace deploy needs a single app server, and cannot be combined with
