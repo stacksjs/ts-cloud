@@ -1021,6 +1021,9 @@ export class HetznerDriver implements CloudDriver {
     // Floating IPs a replace deploy strategy gave the project (they are billed while they exist).
     for (const ip of (await this.client.listFloatingIps().catch(() => [])).filter(ip => matchesTsCloudLabels(ip.labels, slug, environment, HETZNER_ADDRESS_ROLE))) {
       try {
+        // Hetzner refuses to delete an assigned Floating IP, and deleting its
+        // server above does not unassign it before this runs.
+        if (ip.server !== null) await this.client.waitForAction((await this.client.unassignFloatingIp(ip.id)).id)
         await this.client.deleteFloatingIp(ip.id)
         destroyed.push(`floating ip ${ip.ip}`)
       } catch {

@@ -58,15 +58,19 @@ describe('the Hetzner driver and replace deploys', () => {
     expect(await driver([floatingIp(7, 'acme', 'ipv4'), floatingIp(8, 'acme', 'ipv6')]).replaceUnavailableReason(config, 'production')).toBeNull()
   })
 
-  it('tears down the Floating IPs and the standby and replacement servers, and nothing of another project', async () => {
+  it('unassigns and tears down the Floating IPs and the standby and replacement servers, and nothing of another project', async () => {
     const deletedServers: number[] = []
     const deletedIps: number[] = []
+    const unassigned = new Set<number>()
     const client = {
       listLoadBalancers: mock(async () => []),
       listServers: mock(async () => [box(1, 'app'), box(2, 'app-standby'), box(3, 'app-replacement'), { ...box(4, 'app'), labels: tsCloudLabels('other', 'production', 'app') }]),
       deleteServer: mock(async (id: number) => { deletedServers.push(id); return { id: 1, status: 'success' } }),
       listFloatingIps: mock(async () => [floatingIp(7, 'acme', 'ipv4'), floatingIp(8, 'acme', 'ipv6'), floatingIp(9, 'other', 'ipv4')]),
-      deleteFloatingIp: mock(async (id: number) => { deletedIps.push(id) }),
+      unassignFloatingIp: mock(async (id: number) => { unassigned.add(id); return { id: 100 + id, status: 'success' } }),
+      waitForAction: mock(async () => ({ status: 'success' })),
+      // Hetzner refuses to delete an assigned Floating IP.
+      deleteFloatingIp: mock(async (id: number) => { if (!unassigned.has(id)) throw new Error('IP must be unassigned'); deletedIps.push(id) }),
       listFirewalls: mock(async () => []),
       listNetworks: mock(async () => []),
       listSshKeys: mock(async () => []),

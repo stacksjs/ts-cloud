@@ -396,6 +396,11 @@ export class HetznerClient {
     return (await this.request<{ action: HetznerAction }>('POST', `/floating_ips/${id}/actions/assign`, { server })).action
   }
 
+  /** Take a Floating IP off its server; Hetzner refuses to delete an assigned one. */
+  async unassignFloatingIp(id: number): Promise<HetznerAction> {
+    return (await this.request<{ action: HetznerAction }>('POST', `/floating_ips/${id}/actions/unassign`, {})).action
+  }
+
   async deleteFloatingIp(id: number): Promise<void> {
     await this.request('DELETE', `/floating_ips/${id}`)
   }
