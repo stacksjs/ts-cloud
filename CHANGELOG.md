@@ -1,3 +1,40 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.160...v0.16.161)
+
+## ✨ Features
+
+- **hetzner**: replace deploys through Floating IPs ([e55865f](https://github.com/stacksjs/ts-cloud/commit/e55865f)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **aws**: project.tags on everything ts-cloud creates ([794cb84](https://github.com/stacksjs/ts-cloud/commit/794cb84)) _(by Chris Breuer)_
+
+## 🐛 Bug Fixes
+
+- **dns**: clear registrar parking records from zones a deploy serves ([fd5732d](https://github.com/stacksjs/ts-cloud/commit/fd5732d)) _(by Chris Breuer)_
+- **aws,ssl,deploy**: fix ACME ES256 signing, SigV4 headers/paths/queries, S3 XML escaping and replace-deploy safety ([bcd1341](https://github.com/stacksjs/ts-cloud/commit/bcd1341)) _(by Chris Breuer)_
+- **hetzner**: unassign Floating IPs before deleting them on destroy ([2070e33](https://github.com/stacksjs/ts-cloud/commit/2070e33)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **replace**: restart only the services a volume move stopped ([0bcac75](https://github.com/stacksjs/ts-cloud/commit/0bcac75)) _(by Chris Breuer)_
+- **aws**: report a failed first boot, and retry the Bun install ([c6cf647](https://github.com/stacksjs/ts-cloud/commit/c6cf647)) _(by Chris Breuer)_
+- **replace**: roll back from a new process, and leave a failed rollback serving ([35141ee](https://github.com/stacksjs/ts-cloud/commit/35141ee)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **livecheck**: probe the app's own port, and read job user data before the job ends ([cd817af](https://github.com/stacksjs/ts-cloud/commit/cd817af)) _(by Chris Breuer)_
+- **aws**: read converted XML booleans, and warm up a replace on the site's own port ([4387ab2](https://github.com/stacksjs/ts-cloud/commit/4387ab2)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **jobs,livecheck**: accept dashed instance types; teardown removes run-tagged leftovers ([9cf64a3](https://github.com/stacksjs/ts-cloud/commit/9cf64a3)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **aws**: send Content-MD5 on S3 writes and never strand a new staging bucket ([17ad00b](https://github.com/stacksjs/ts-cloud/commit/17ad00b)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **livecheck**: run the security scan on live-check deploys ([98f4d19](https://github.com/stacksjs/ts-cloud/commit/98f4d19)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+
+## 📝 Documentation
+
+- **replace**: do not state an unmeasured reroute time ([d3d6c8a](https://github.com/stacksjs/ts-cloud/commit/d3d6c8a)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **replace**: note the Floating IP reroute on Hetzner ([616cb47](https://github.com/stacksjs/ts-cloud/commit/616cb47)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+
+## 🔧 Chores
+
+- **livecheck**: run the replace-deploy checks on Hetzner ([2fec6f1](https://github.com/stacksjs/ts-cloud/commit/2fec6f1)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **livecheck**: retry a wait whose probe throws, instead of ending the phase ([c27dc8b](https://github.com/stacksjs/ts-cloud/commit/c27dc8b)) _(by Chris Breuer)_
+- **livecheck**: run a comma-separated list of phases ([2c71755](https://github.com/stacksjs/ts-cloud/commit/2c71755)) _(by Chris Breuer)_
+- **livecheck**: sweep, teardown and runner for the AWS live checks ([8a7cf9d](https://github.com/stacksjs/ts-cloud/commit/8a7cf9d)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.159...v0.16.160)
 
 ## ✨ Features
