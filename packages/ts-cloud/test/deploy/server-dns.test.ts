@@ -3,9 +3,11 @@ import { describe, expect, it } from 'bun:test'
 import {
   collectServerDnsDomains,
   hostAcceptsIpv6,
+  isParkingRecord,
   normalizePublicIpv6,
   reconcileAddressRecords,
   removeAddressRecords,
+  removeParkingRecords,
   removeStaleServerAddressRecords,
 } from '../../src/deploy/server-dns'
 
@@ -270,5 +272,66 @@ describe('removeAddressRecords', () => {
       removed: [],
       warnings: ['could not remove A pr-1.example.com 1.2.3.4: locked'],
     })
+  })
+})
+
+describe('registrar parking records', () => {
+  const zone = (): DnsRecordResult[] => [
+    { id: '1', name: 'example.com', type: 'ALIAS', content: 'pixie.porkbun.com' },
+    { id: '2', name: '*.example.com', type: 'CNAME', content: 'pixie.porkbun.com.' },
+    { id: '3', name: 'docs.example.com', type: 'CNAME', content: 'cname.vercel-dns.com' },
+    { id: '4', name: 'example.com', type: 'NS', content: 'maceio.porkbun.com' },
+    { id: '5', name: 'old.example.com', type: 'CNAME', content: 'uixie.porkbun.com' },
+  ]
+
+  function provider(records: DnsRecordResult[], deleted: string[], failIds: string[] = []) {
+    return {
+      name: 'test',
+      listRecords: async () => ({ success: true, records }),
+      upsertRecord: async (_zone: string, record: DnsRecord) => {
+        records.push({ id: `n${records.length}`, name: record.name, type: record.type, content: record.content })
+        return { success: true }
+      },
+      deleteRecord: async (_zone: string, record: DnsRecordResult) => {
+        if (failIds.includes(record.id!)) return { success: false, message: 'locked' }
+        deleted.push(record.id!)
+        const at = records.findIndex(r => r.id === record.id)
+        if (at >= 0) records.splice(at, 1)
+        return { success: true }
+      },
+    } as unknown as DnsProvider
+  }
+
+  it('recognises only ALIAS/CNAME records aimed at a parking host', () => {
+    expect(zone().map(isParkingRecord)).toEqual([true, true, false, false, true])
+  })
+
+  it('removes the parking apex ALIAS and wildcard, and leaves the owner\'s records', async () => {
+    const deleted: string[] = []
+    const result = await removeParkingRecords(provider(zone(), deleted), 'example.com')
+    expect(deleted).toEqual(['1', '2', '5'])
+    expect(result.warnings).toEqual([])
+  })
+
+  it('reports a parking record it could not delete', async () => {
+    const deleted: string[] = []
+    const result = await removeParkingRecords(provider(zone(), deleted, ['2']), 'example.com')
+    expect(deleted).toEqual(['1', '5'])
+    expect(result.warnings).toEqual(['could not remove parking CNAME *.example.com → pixie.porkbun.com.: locked'])
+  })
+
+  it('clears parking before publishing the box address', async () => {
+    const records = zone()
+    const deleted: string[] = []
+    const report = await reconcileAddressRecords({
+      provider: provider(records, deleted),
+      zone: 'example.com',
+      fqdn: 'example.com',
+      ipv4: '178.105.248.188',
+    })
+    expect(deleted).toEqual(['1', '2', '5'])
+    expect(report.removedParking?.map(r => r.id)).toEqual(['1', '2', '5'])
+    expect(report.published).toEqual([{ fqdn: 'example.com', type: 'A', content: '178.105.248.188' }])
+    expect(records.map(r => r.id)).toEqual(['3', '4', 'n2'])
   })
 })

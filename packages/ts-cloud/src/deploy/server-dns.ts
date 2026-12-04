@@ -124,6 +124,49 @@ export async function removeAddressRecords(
 }
 
 /**
+ * Targets registrars point a freshly bought domain at until it is used.
+ * Porkbun ships every new zone with an apex `ALIAS` and a wildcard `CNAME` to
+ * `pixie.porkbun.com` (older zones: `uixie.porkbun.com`), which serve its
+ * parking page.
+ */
+export const REGISTRAR_PARKING_TARGETS: ReadonlySet<string> = new Set(['pixie.porkbun.com', 'uixie.porkbun.com'])
+
+/** Whether a record is a registrar's parking placeholder rather than something the owner set up. */
+export function isParkingRecord(record: DnsRecordResult): boolean {
+  if (record.type !== 'CNAME' && record.type !== 'ALIAS') return false
+  return REGISTRAR_PARKING_TARGETS.has(normalizeName(String(record.content ?? '')))
+}
+
+/**
+ * Delete the registrar's parking records from a zone a deploy now serves.
+ *
+ * Left in place they do real harm: the apex `ALIAS` blocks the A record the
+ * box needs, and the wildcard `CNAME` answers for every hostname the deploy
+ * did not declare, so a typo or a not-yet-routed subdomain shows the
+ * registrar's parking page (on a certificate that does not match) instead of
+ * failing to resolve. Only records whose target is a known parking host are
+ * touched; a CNAME the owner pointed anywhere else stays.
+ */
+export async function removeParkingRecords(
+  provider: DnsProvider,
+  zone: string,
+): Promise<{ removed: DnsRecordResult[], warnings: string[] }> {
+  if (typeof provider?.listRecords !== 'function') return { removed: [], warnings: [] }
+  const listed = await provider.listRecords(zone)
+  if (!listed?.success || !Array.isArray(listed.records))
+    return { removed: [], warnings: [`could not list records for ${zone}: ${listed?.message || 'unknown provider error'}`] }
+
+  const removed: DnsRecordResult[] = []
+  const warnings: string[] = []
+  for (const record of listed.records.filter(isParkingRecord)) {
+    const result = await provider.deleteRecord(zone, record)
+    if (result.success) removed.push(record)
+    else warnings.push(`could not remove parking ${record.type} ${record.name} → ${record.content}: ${result.message || 'unknown provider error'}`)
+  }
+  return { removed, warnings }
+}
+
+/**
  * Turn whatever a provider reports as a box's IPv6 into an address an AAAA
  * record can point at.
  *
@@ -170,6 +213,8 @@ export interface AddressRecordReport {
   published: Array<{ fqdn: string; type: 'A' | 'AAAA'; content: string }>
   /** Anything the caller should surface: failed writes, unverified writes, stale-record cleanup problems. */
   warnings: string[]
+  /** Registrar parking records (ALIAS/CNAME to a parking host) deleted from the zone first. */
+  removedParking?: DnsRecordResult[]
 }
 
 interface ReconcileAddressRecordsOptions {
@@ -199,6 +244,13 @@ export async function reconcileAddressRecords(
 
   const families: Array<{ type: 'A' | 'AAAA'; content: string }> = [{ type: 'A', content: ipv4 }]
   if (ipv6 && hostAcceptsIpv6(fqdn)) families.push({ type: 'AAAA', content: ipv6 })
+
+  // Before any write: an apex parking ALIAS would otherwise make the A record
+  // a conflict, and the parking wildcard would keep answering for undeclared
+  // hosts. Idempotent, so running it once per hostname costs one listing.
+  const parking = await removeParkingRecords(provider, zone)
+  report.removedParking = parking.removed
+  report.warnings.push(...parking.warnings.map(warning => `${zone} parking cleanup: ${warning}`))
 
   for (const { type, content } of families) {
     const result = await provider.upsertRecord(zone, { name: fqdn, type, content, ttl })

@@ -2546,13 +2546,14 @@ async function reconcileServerDns(
     // The zone is the registrable apex (config `dns.domain` wins; otherwise the
     // last two labels — good enough for `sub.example.com`).
     const zone =
-      configuredZone && domain.endsWith(configuredZone) ? configuredZone : domain.split('.').slice(-2).join('.')
+      configuredZone && (domain === configuredZone || domain.endsWith(`.${configuredZone}`)) ? configuredZone : domain.split('.').slice(-2).join('.')
     try {
       // Shared with the framework's deploy path so the upsert / stale-cleanup /
       // verify rules — and the IPv4-vs-IPv6 split — live in exactly one place.
       // Writing only A records here left a dual-stack box with stale AAAA
       // records that dual-stack clients prefer, sending them to a dead address.
       const report = await reconcileAddressRecords({ provider: dnsProvider, zone, fqdn: domain, ipv4: appPublicIp, ipv6 })
+      for (const record of report.removedParking ?? []) cli.info(`  − removed parking ${record.type} ${record.name} → ${record.content}`)
       for (const record of report.published) cli.success(`  ✓ ${record.fqdn} ${record.type} → ${record.content}`)
       for (const warning of report.warnings) cli.warn(`  ⚠ ${domain}: ${warning}`)
     } catch (error) {
