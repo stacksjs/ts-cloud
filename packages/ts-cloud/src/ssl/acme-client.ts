@@ -4,7 +4,7 @@
  *
  * This is a pure TypeScript/Bun implementation without external dependencies.
  */
-import { createHash, createSign, generateKeyPairSync } from 'node:crypto'
+import { createHash, createPublicKey, createSign, generateKeyPairSync } from 'node:crypto'
 
 // ACME Directory URLs
 export const ACME_DIRECTORIES = {
@@ -128,27 +128,15 @@ export class AcmeClient {
    * Create JWK from account key
    */
   private getJwk(): Record<string, string> {
-    // Parse the EC private key to extract public key components
-    const keyLines = this.accountKey
-      .split('\n')
-      .filter((line) => !line.startsWith('-----'))
-      .join('')
-
-    // For EC P-256, we need to extract x and y coordinates
-    // This is a simplified version - in production you'd use a proper ASN.1 parser
-    const keyBuffer = Buffer.from(keyLines, 'base64')
-
-    // EC public key is the last 65 bytes (04 || x || y for uncompressed point)
-    // For P-256: 32 bytes for x, 32 bytes for y
-    const publicKeyStart = keyBuffer.length - 65
-    const x = keyBuffer.subarray(publicKeyStart + 1, publicKeyStart + 33)
-    const y = keyBuffer.subarray(publicKeyStart + 33, publicKeyStart + 65)
-
+    const jwk = createPublicKey(this.accountKey).export({ format: 'jwk' })
+    if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.x || !jwk.y) {
+      throw new Error('ACME account key must be an EC P-256 key')
+    }
     return {
       kty: 'EC',
       crv: 'P-256',
-      x: this.base64UrlEncode(x),
-      y: this.base64UrlEncode(y),
+      x: jwk.x,
+      y: jwk.y,
     }
   }
 
@@ -204,20 +192,7 @@ export class AcmeClient {
 
     const sign = createSign('SHA256')
     sign.update(signatureInput)
-    const signature = sign.sign(this.accountKey)
-
-    // Convert DER signature to raw r||s format for ES256
-    const r = signature.subarray(4, 4 + signature[3])
-    const sStart = 4 + signature[3] + 2
-    const s = signature.subarray(sStart, sStart + signature[sStart - 1])
-
-    // Pad r and s to 32 bytes
-    const rPadded = Buffer.alloc(32)
-    const sPadded = Buffer.alloc(32)
-    r.copy(rPadded, 32 - r.length)
-    s.copy(sPadded, 32 - s.length)
-
-    const rawSignature = Buffer.concat([rPadded, sPadded])
+    const rawSignature = sign.sign({ key: this.accountKey, dsaEncoding: 'ieee-p1363' })
 
     return JSON.stringify({
       protected: protectedB64,

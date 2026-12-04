@@ -1644,16 +1644,14 @@ export class BedrockClient {
    * Get guardrail details
    */
   async getGuardrail(params: GetGuardrailCommandInput): Promise<GetGuardrailCommandOutput> {
-    let path = `/guardrails/${encodeURIComponent(params.guardrailIdentifier)}`
-    if (params.guardrailVersion) {
-      path += `?guardrailVersion=${encodeURIComponent(params.guardrailVersion)}`
-    }
+    const queryParams = params.guardrailVersion ? { guardrailVersion: params.guardrailVersion } : undefined
 
     return this.client.request({
       service: 'bedrock',
       region: this.region,
       method: 'GET',
-      path,
+      path: `/guardrails/${encodeURIComponent(params.guardrailIdentifier)}`,
+      queryParams,
     })
   }
 
@@ -1679,16 +1677,14 @@ export class BedrockClient {
    * Delete a guardrail
    */
   async deleteGuardrail(params: DeleteGuardrailCommandInput): Promise<DeleteGuardrailCommandOutput> {
-    let path = `/guardrails/${encodeURIComponent(params.guardrailIdentifier)}`
-    if (params.guardrailVersion) {
-      path += `?guardrailVersion=${encodeURIComponent(params.guardrailVersion)}`
-    }
+    const queryParams = params.guardrailVersion ? { guardrailVersion: params.guardrailVersion } : undefined
 
     return this.client.request({
       service: 'bedrock',
       region: this.region,
       method: 'DELETE',
-      path,
+      path: `/guardrails/${encodeURIComponent(params.guardrailIdentifier)}`,
+      queryParams,
     })
   }
 

@@ -189,7 +189,15 @@ export async function runReplaceDeploy(transport: ReplaceDeployTransport, strate
     // is safe either way, and the old box still has everything but the moved
     // volumes, which abort returns.
     try { await transport.switchAddress(old) }
-    catch (backError) { return abort(`${message(error)}; switching the address back to ${old.id} failed: ${message(backError)}`) }
+    catch (backError) {
+      // Do NOT terminate the replacement or move volumes blindly when the
+      // fallback address switch also fails: the replacement may actively be
+      // serving public traffic. Persist the uncertain state for operator review.
+      state.phase = 'aborted'
+      state.error = `${message(error)}; switching the address back to ${old.id} failed: ${message(backError)}; leaving ${state.replacement!.id} intact for operator inspection`
+      await save()
+      return { ...state }
+    }
     return abort(error)
   }
   state.serving = 'replacement'
@@ -231,7 +239,21 @@ export async function rollbackReplaceDeploy(transport: ReplaceDeployTransport, s
     next.moved = next.moved.filter(key => key !== volume)
     await transport.save({ ...next, moved: [...next.moved] })
   }
-  await transport.switchAddress(next.old)
+  try {
+    await transport.switchAddress(next.old)
+  }
+  catch (error) {
+    // The replacement still has the address: give back every volume we moved
+    // so the serving box keeps its data.
+    const problems = [`Rollback failed switching address back to ${next.old.id}: ${message(error)}`]
+    for (const key of [...returned].reverse()) {
+      try { await transport.moveVolume(key, next.old, next.replacement!) }
+      catch (backError) { problems.push(`moving volume ${key} back to ${next.replacement!.id}, which still serves, failed: ${message(backError)}`) }
+    }
+    await transport.save({ ...state, moved: [...state.moved] })
+    if (problems.length === 1) problems.push(`${next.replacement!.id} keeps serving with its volumes`)
+    throw new Error(problems.join('; '))
+  }
   next.serving = 'old'
   next.phase = 'rolled-back'
   await transport.save({ ...next, moved: [...next.moved] })

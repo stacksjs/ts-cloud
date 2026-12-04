@@ -203,7 +203,7 @@ export function signRequest(options: SignatureOptions): SignedRequest {
   } = options
 
   const urlObj = new URL(url)
-  const host = urlObj.hostname
+  const host = urlObj.host
 
   // Auto-detect service and region if not provided
   const detected = detectServiceRegion(urlObj)
@@ -272,7 +272,7 @@ export function signRequest(options: SignatureOptions): SignedRequest {
   const signedHeaders = getSignedHeaders(headers)
   const payloadHash = headers['x-amz-content-sha256'] || hash(body)
 
-  const canonicalRequest = [method, encodePath(path), query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
+  const canonicalRequest = [method, encodePath(path, service), query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
 
   // Step 2: Create string to sign
   const canonicalRequestHash = hash(canonicalRequest)
@@ -318,7 +318,7 @@ export async function signRequestAsync(options: SignatureOptions): Promise<Signe
   } = options
 
   const urlObj = new URL(url)
-  const host = urlObj.hostname
+  const host = urlObj.host
 
   // Auto-detect service and region if not provided
   const detected = detectServiceRegion(urlObj)
@@ -388,7 +388,7 @@ export async function signRequestAsync(options: SignatureOptions): Promise<Signe
   const signedHeaders = getSignedHeaders(headers)
   const payloadHash = headers['x-amz-content-sha256'] || bodyHash
 
-  const canonicalRequest = [method, encodePath(path), query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
+  const canonicalRequest = [method, encodePath(path, service), query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
 
   // Step 2: Create string to sign
   const canonicalRequestHash = await hashAsync(canonicalRequest)
@@ -476,8 +476,8 @@ function signWithQueryString(params: {
   }
 
   // Build canonical request
-  const path = encodePath(signedUrl.pathname || '/')
-  const canonicalHeaders = `host:${signedUrl.hostname}\n`
+  const path = encodePath(signedUrl.pathname || '/', service)
+  const canonicalHeaders = `host:${signedUrl.host}\n`
   const query = canonicalQueryString(signedUrl.searchParams)
 
   const canonicalRequest = [method, path, query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
@@ -560,8 +560,8 @@ async function signWithQueryStringAsync(params: {
   }
 
   // Build canonical request
-  const path = encodePath(signedUrl.pathname || '/')
-  const canonicalHeaders = `host:${signedUrl.hostname}\n`
+  const path = encodePath(signedUrl.pathname || '/', service)
+  const canonicalHeaders = `host:${signedUrl.host}\n`
   const query = canonicalQueryString(signedUrl.searchParams)
 
   const canonicalRequest = [method, path, query, canonicalHeaders, signedHeaders, payloadHash].join('\n')
@@ -624,14 +624,27 @@ export async function createPresignedUrlAsync(options: PresignedUrlOptions): Pro
   return signed.url
 }
 
+function normalizeHeaders(headers: Record<string, string>): Array<[string, string]> {
+  const map = new Map<string, string[]>()
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    const normalized = value.trim().replace(/\s+/g, ' ')
+    const existing = map.get(lower)
+    if (existing) existing.push(normalized)
+    else map.set(lower, [normalized])
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([key, values]) => [key, values.join(',')])
+}
+
 /**
  * Create canonical headers string
  */
 function getCanonicalHeaders(headers: Record<string, string>): string {
   return (
-    Object.keys(headers)
-      .sort()
-      .map((key) => `${key.toLowerCase()}:${headers[key].trim().replace(/\s+/g, ' ')}`)
+    normalizeHeaders(headers)
+      .map(([key, value]) => `${key}:${value}`)
       .join('\n') + '\n'
   )
 }
@@ -640,9 +653,8 @@ function getCanonicalHeaders(headers: Record<string, string>): string {
  * Get signed headers string
  */
 function getSignedHeaders(headers: Record<string, string>): string {
-  return Object.keys(headers)
-    .sort()
-    .map((key) => key.toLowerCase())
+  return normalizeHeaders(headers)
+    .map(([key]) => key)
     .join(';')
 }
 
@@ -668,9 +680,24 @@ function canonicalQueryString(params: URLSearchParams): string {
 }
 
 /**
- * Encode path for canonical request
+ * Encode path for canonical request.
+ * URL.pathname is already percent-encoded; S3 signs the single-encoded URI
+ * while other AWS services double-encode path segments per SigV4.
  */
-function encodePath(path: string): string {
+function encodePath(path: string, service?: string): string {
+  if (service === 's3') {
+    return path
+      .split('/')
+      .map((segment) => {
+        try {
+          return encodeRfc3986(decodeURIComponent(segment))
+        }
+        catch {
+          return encodeRfc3986(segment)
+        }
+      })
+      .join('/')
+  }
   return path
     .split('/')
     .map((segment) => encodeRfc3986(segment))
@@ -719,18 +746,18 @@ async function hashAsync(data: string): Promise<string> {
  */
 async function hmacAsync(key: Uint8Array | string, data: string): Promise<Uint8Array> {
   const encoder = new TextEncoder()
-  const keyBuffer = typeof key === 'string' ? encoder.encode(key) : key
-  const dataBuffer = encoder.encode(data)
+  const keyBytes = typeof key === 'string' ? encoder.encode(key) : new Uint8Array(key)
+  const dataBytes = encoder.encode(data)
 
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    keyBuffer.buffer as ArrayBuffer,
+    keyBytes,
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
   )
 
-  const signature = await crypto.subtle.sign('HMAC', cryptoKey, dataBuffer.buffer)
+  const signature = await crypto.subtle.sign('HMAC', cryptoKey, dataBytes)
   return new Uint8Array(signature)
 }
 
