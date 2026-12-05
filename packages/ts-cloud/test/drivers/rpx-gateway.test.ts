@@ -1,6 +1,6 @@
 import type { ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -23,7 +23,11 @@ import {
   RPX_LAUNCHER_PATH,
   RPX_SERVICE_NAME,
   RPX_SITES_DIR,
+  resolveWildcardDnsCredentials,
   usesRpxProxy,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardCertLines,
+  wildcardDnsCredentialsPath,
 } from '../../src/drivers/shared/rpx-gateway'
 
 const rpxProxy: ComputeProxyConfig = { engine: 'rpx' }
@@ -1327,6 +1331,116 @@ describe('site aliases', () => {
     expect(script).toContain('"$CERTS/_wildcard.$apex.crt"')
     // Never `. "$envfile"`: only the two keys are read from it.
     expect(script).not.toMatch(/^\s*\.\s+"?\$envfile/m)
+  })
+
+  it('reads the DNS keys from a root-only file outside the site, before the site env', () => {
+    expect(wildcardDnsCredentialsPath('training')).toBe('/etc/ts-cloud/dns-credentials/training.env')
+    const script = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training' }).join('\n')
+    expect(script).toContain(`DNS_CREDENTIALS='/etc/ts-cloud/dns-credentials/training.env'`)
+    const own = script.indexOf('dns_env "$DNS_CREDENTIALS" PORKBUN_API_KEY')
+    const fallback = script.indexOf('dns_env "$envfile" PORKBUN_API_KEY')
+    expect(own).toBeGreaterThan(-1)
+    expect(fallback).toBeGreaterThan(own)
+  })
+
+  it('writes the DNS keys the deploy holds to that file, owner-only, and nowhere else', () => {
+    const dnsCredentials = { porkbunApiKey: 'pk1_test-key', porkbunSecretKey: 'sk1_test-secret' }
+    const commands = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training', dnsCredentials })
+    const script = commands.join('\n')
+    const file = '/etc/ts-cloud/dns-credentials/training.env'
+    expect(script).toContain(`install -d -m 0700 ${WILDCARD_DNS_CREDENTIALS_DIR}`)
+    expect(script).toContain('PORKBUN_API_KEY=pk1_test-key\nPORKBUN_SECRET_KEY=sk1_test-secret')
+    expect(script).toContain(`chmod 0600 ${file}`)
+    // Each value appears once: in the credentials file, never in the renewal
+    // script (0755 under /etc/rpx) or a unit file.
+    expect(script.split('pk1_test-key').length).toBe(2)
+    expect(script.split('sk1_test-secret').length).toBe(2)
+    // In place before the first renewal run needs it.
+    expect(script.indexOf(`chmod 0600 ${file}`)).toBeLessThan(script.lastIndexOf('/etc/rpx/renew-certs-training.sh || true'))
+    expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+  })
+
+  it('leaves the file on the box alone when the deploy holds no DNS keys', () => {
+    const script = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training' }).join('\n')
+    expect(script).not.toContain('TS_CLOUD_DNS_CREDENTIALS_EOF')
+    expect(script).not.toContain('rm -f /etc/ts-cloud/dns-credentials/training.env')
+  })
+
+  it('removes the file once the project has no wildcard left', () => {
+    const plain = buildRpxConfig({ main: { domain: 'hq.training', root: '.', start: 'bun serve.js', port: 3032 } }, { proxy: tlsProxy, slug: 'training' })
+    const dnsCredentials = { porkbunApiKey: 'pk1_test-key', porkbunSecretKey: 'sk1_test-secret' }
+    const script = buildCertManagementCommands({ config: plain, proxy: tlsProxy, slug: 'training', dnsCredentials }).join('\n')
+    expect(script).toContain('rm -f /etc/ts-cloud/dns-credentials/training.env')
+    expect(script).not.toContain('pk1_test-key')
+  })
+
+  it('resolves the deploy\'s DNS keys from its environment, refusing values a file line cannot hold', () => {
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: ' pk1 ', PORKBUN_SECRET_KEY: 'sk1' })).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_API_KEY: 'sk1' })).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1' })).toBeUndefined()
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1\nINJECTED=1', PORKBUN_SECRET_KEY: 'sk1' })).toBeUndefined()
+    expect(resolveWildcardDnsCredentials({})).toBeUndefined()
+  })
+
+  describe('the renewal script, run', () => {
+    // The wildcard lines under sh with a stand-in tlsx that prints the keys it
+    // was handed: which file wins is behaviour, not a string in the script.
+    function renew(files: { credentials?: string, siteEnv?: string }): string {
+      const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-wildcard-'))
+      try {
+        const credentialsFile = join(dir, 'dns-credentials.env')
+        const siteEnvFile = join(dir, 'site.env')
+        if (files.credentials !== undefined) writeFileSync(credentialsFile, files.credentials)
+        if (files.siteEnv !== undefined) writeFileSync(siteEnvFile, files.siteEnv)
+        const stub = join(dir, 'tlsx.sh')
+        writeFileSync(stub, 'echo "tlsx key=$PORKBUN_API_KEY secret=$PORKBUN_SECRET_KEY"\n')
+        const script = [
+          'set -u',
+          `CERTS='${dir}'`,
+          `EMAIL='hello@hq.training'`,
+          `TLSX='sh ${stub}'`,
+          ...wildcardCertLines([{ domain: '*.hq.training', dnsEnvFile: siteEnvFile }], credentialsFile),
+        ].join('\n')
+        const result = Bun.spawnSync(['sh'], { stdin: Buffer.from(script) })
+        expect(result.exitCode).toBe(0)
+        return result.stdout.toString().trim()
+      }
+      finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    it('renews with the root-only file when the site env holds no keys', () => {
+      expect(renew({ credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n', siteEnv: 'APP_NAME=Training\n' }))
+        .toBe('tlsx key=pk-root secret=sk-root')
+      expect(renew({ credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n' }))
+        .toBe('tlsx key=pk-root secret=sk-root')
+    })
+
+    it('prefers the root-only file over keys an older deploy left in the site env', () => {
+      expect(renew({
+        credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n',
+        siteEnv: 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n',
+      })).toBe('tlsx key=pk-root secret=sk-root')
+    })
+
+    it('falls back to the site env on a box an older client deployed', () => {
+      expect(renew({ siteEnv: 'PORKBUN_API_KEY="pk-site"\nPORKBUN_SECRET_KEY=\'sk-site\'\n' }))
+        .toBe('tlsx key=pk-site secret=sk-site')
+    })
+
+    it('never mixes a key from one file with a secret from the other', () => {
+      expect(renew({
+        credentials: 'PORKBUN_API_KEY=pk-root\n',
+        siteEnv: 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n',
+      })).toBe('tlsx key=pk-site secret=sk-site')
+    })
+
+    it('skips, without failing the unit, when neither file holds the keys', () => {
+      const output = renew({ siteEnv: 'APP_NAME=Training\n' })
+      expect(output).toContain('wildcard *.hq.training skipped')
+      expect(output).not.toContain('tlsx key=')
+    })
   })
 
   it('names dns-01 in the renewal unit when it renews a wildcard', () => {

@@ -1655,11 +1655,16 @@ export interface SiteConfig {
    * Each alias gets a gateway route, an address record and a certificate.
    * A literal alias (`app.example.com`) joins the site's normal http-01
    * certificates. A wildcard (`*.example.com`) is one Let's Encrypt
-   * wildcard certificate, which only the dns-01 challenge can issue: the
-   * renewal unit reads `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY` (and only
-   * those) from the site's shared `.env` on the box, so the site must keep
-   * that file (`sharedPaths: ['.env']`, the default for a server app) and
-   * the domain must be at Porkbun. Wildcards are never issued on demand.
+   * wildcard certificate, which only the dns-01 challenge can issue, so the
+   * domain must be at Porkbun. The deploy takes `PORKBUN_API_KEY` /
+   * `PORKBUN_SECRET_KEY` from its own environment (the keys it already
+   * reconciles DNS with) and writes them to a root-only file on the box,
+   * `/etc/ts-cloud/dns-credentials/<slug>.env`, which the renewal unit
+   * reads. They do not belong in the site's `env`: the running app has no
+   * use for keys that can rewrite its DNS zone. A box last deployed by an
+   * older client has no such file, and there the unit still reads the two
+   * keys (and only those) from the site's shared `.env`. Wildcards are never
+   * issued on demand.
    *
    * Under nginx they are extra `server_name`s on the same vhost.
    *

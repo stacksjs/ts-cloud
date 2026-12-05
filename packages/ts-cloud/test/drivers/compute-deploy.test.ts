@@ -739,6 +739,79 @@ describe('renewRpxCertificates', () => {
     expect(call.tags.Role).toBe('app')
   })
 
+  describe('with a wildcard alias', () => {
+    const wildcardConfig: CloudConfig = {
+      ...tlsConfig,
+      sites: {
+        web: { domain: 'my-app.example.com', aliases: ['*.my-app.example.com'], port: 3000, root: '.output', start: 'bun run server.ts' },
+      },
+    }
+    const file = '/etc/ts-cloud/dns-credentials/my-app.env'
+    const held = { PORKBUN_API_KEY: process.env.PORKBUN_API_KEY, PORKBUN_SECRET_KEY: process.env.PORKBUN_SECRET_KEY, PORKBUN_SECRET_API_KEY: process.env.PORKBUN_SECRET_API_KEY }
+    const setEnv = (values: Record<string, string | undefined>) => {
+      for (const [key, value] of Object.entries(values)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    afterEach(() => setEnv(held))
+
+    it('hands the renewal unit the DNS keys in a root-only file, whether or not the unit exists yet', async () => {
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      const ok = await renewRpxCertificates({
+        config: wildcardConfig,
+        environment: 'production',
+        driver,
+        dnsCredentials: { porkbunApiKey: 'pk1_passed', porkbunSecretKey: 'sk1_passed' },
+      })
+
+      expect(ok).toBe(true)
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands[0] as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_passed\nPORKBUN_SECRET_KEY=sk1_passed')
+      expect(script).toContain(`chmod 0600 ${file}`)
+      // Before the branch on the unit: an existing unit is only started, and it
+      // must find the file too.
+      expect(script.indexOf(`chmod 0600 ${file}`)).toBeLessThan(script.indexOf('if [ -f /etc/systemd/system/rpx-cert-renew-my-app.service ]; then'))
+      expect(script.split('pk1_passed').length).toBe(2)
+      expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+    })
+
+    it('falls back to the deploying process\'s own environment', async () => {
+      setEnv({ PORKBUN_API_KEY: 'pk1_env', PORKBUN_SECRET_KEY: 'sk1_env' })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      await renewRpxCertificates({ config: wildcardConfig, environment: 'production', driver })
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands[0] as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_env\nPORKBUN_SECRET_KEY=sk1_env')
+    })
+
+    it('writes no keys for a project without a wildcard, even when the deploy holds them', async () => {
+      setEnv({ PORKBUN_API_KEY: 'pk1_env', PORKBUN_SECRET_KEY: 'sk1_env' })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      await renewRpxCertificates({ config: tlsConfig, environment: 'production', driver })
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands.join('\n') as string
+      expect(script).not.toContain('pk1_env')
+      expect(script).not.toContain('sk1_env')
+    })
+
+    it('writes them on a gateway reload as well, the step every deploy runs', async () => {
+      setEnv({ PORKBUN_API_KEY: undefined, PORKBUN_SECRET_KEY: undefined, PORKBUN_SECRET_API_KEY: undefined })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      const ok = await reloadRpxGateway({
+        config: wildcardConfig,
+        environment: 'production',
+        driver,
+        sha: 'abc',
+        runtime: 'bun',
+        tarballForSite: () => '',
+        dnsCredentials: { porkbunApiKey: 'pk1_passed', porkbunSecretKey: 'sk1_passed' },
+      })
+      expect(ok).toBe(true)
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands.join('\n') as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_passed\nPORKBUN_SECRET_KEY=sk1_passed')
+      expect(script).toContain(`chmod 0600 ${file}`)
+    })
+  })
+
   it('makes no remote calls when public TLS is held', async () => {
     const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
     expect(await renewRpxCertificates({ config: tlsConfig, environment: 'production', driver, holdPublicTls: true })).toBe(true)

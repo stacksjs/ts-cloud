@@ -447,6 +447,12 @@ export {
   // move those are still the source.
   buildRpxConfig,
   buildRpxFragmentRefreshScript,
+  // The DNS keys a wildcard certificate renews with, and the root-only file
+  // on the box that holds them. A framework that filters what reaches a
+  // site's `.env` resolves and passes them itself (`dnsCredentials`).
+  resolveWildcardDnsCredentials,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardDnsCredentialsPath,
   // Host-key policy for interactive sessions: checked by default, unlike a deploy.
   buildSshArgsFor,
   INTERACTIVE_SSH_HOST_KEY_POLICY,
@@ -469,6 +475,7 @@ export type {
   SshPreflightFacts,
   SshTransport,
   SshTransportOptions,
+  WildcardDnsCredentials,
 } from './drivers'
 export {
   dashboardActions,

@@ -444,12 +444,97 @@ export interface RpxGatewayConfig {
   holdPublicTls?: true
 }
 
-/** A wildcard certificate the renewal unit keeps, and where its DNS credentials live. */
+/** A wildcard certificate the renewal unit keeps, and where older deploys left its DNS credentials. */
 export interface WildcardCert {
   /** `*.example.com`. */
   domain: string
-  /** The env file on the box holding `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`. */
+  /**
+   * The site's own env file on the box. The renewal unit reads
+   * `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY` from it only when the project's
+   * root-only file ({@link wildcardDnsCredentialsPath}) does not hold them:
+   * the fallback that keeps a box deployed by an older client renewing.
+   */
   dnsEnvFile: string
+}
+
+/**
+ * Where a box keeps the DNS provider keys its wildcard renewals use: one
+ * root-only file per project, outside every site's directory.
+ *
+ * They used to be read from the site's shared `.env`, which meant the running
+ * app held credentials that can rewrite its whole DNS zone, for the sake of a
+ * job that runs as root once a day. On a shared box that is one tenant's
+ * process holding the keys to a zone other tenants are served from.
+ */
+export const WILDCARD_DNS_CREDENTIALS_DIR = '/etc/ts-cloud/dns-credentials'
+
+/** The DNS provider keys a deploy hands to the box's wildcard renewal unit. */
+export interface WildcardDnsCredentials {
+  porkbunApiKey: string
+  porkbunSecretKey: string
+}
+
+function renewalSlug(slug: string | undefined): string {
+  return (slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
+}
+
+/** `/etc/ts-cloud/dns-credentials/<slug>.env`: per project, like the renewal unit that reads it. */
+export function wildcardDnsCredentialsPath(slug?: string): string {
+  return `${WILDCARD_DNS_CREDENTIALS_DIR}/${renewalSlug(slug)}.env`
+}
+
+/**
+ * The DNS keys the deploying process holds, for {@link wildcardDnsCredentialsCommands}.
+ *
+ * The same variables the deploy already reconciles DNS records with. A value
+ * is written as one `KEY=value` line, so one that could not survive that
+ * (a line break, a quote) is no credential at all rather than a broken file.
+ */
+export function resolveWildcardDnsCredentials(env: Record<string, string | undefined> = process.env): WildcardDnsCredentials | undefined {
+  const porkbunApiKey = env.PORKBUN_API_KEY?.trim()
+  const porkbunSecretKey = (env.PORKBUN_SECRET_KEY ?? env.PORKBUN_SECRET_API_KEY)?.trim()
+  if (!porkbunApiKey || !porkbunSecretKey) return undefined
+  if (!isEnvLineValue(porkbunApiKey) || !isEnvLineValue(porkbunSecretKey)) return undefined
+  return { porkbunApiKey, porkbunSecretKey }
+}
+
+function isEnvLineValue(value: string): boolean {
+  return /^[^\s'"\\]+$/.test(value)
+}
+
+/**
+ * Commands that put a project's wildcard DNS keys where its renewal unit
+ * reads them, and take them away again when it has no wildcard left.
+ *
+ * - Wildcards and keys: `<dir>/<slug>.env`, mode 0600 in a 0700 directory,
+ *   written through a same-directory temp file so it is never world-readable
+ *   and never half-written.
+ * - Wildcards, no keys: nothing. A deploy from a machine without the keys
+ *   must not strand a renewal a previous deploy set up.
+ * - No wildcards: the file is removed. Nothing reads it any more.
+ *
+ * Deploy-time only. Never pass credentials to a script that becomes cloud-init
+ * user data: any process on the box can read that back from the metadata
+ * service. The first deploy after boot writes the file.
+ */
+export function wildcardDnsCredentialsCommands(
+  slug: string | undefined,
+  certs: WildcardCert[],
+  credentials?: WildcardDnsCredentials,
+): string[] {
+  const path = wildcardDnsCredentialsPath(slug)
+  if (certs.length === 0) return [`rm -f ${path}`]
+  if (!credentials || !isEnvLineValue(credentials.porkbunApiKey) || !isEnvLineValue(credentials.porkbunSecretKey)) return []
+  return [
+    'install -d -m 0755 /etc/ts-cloud',
+    `install -d -m 0700 ${WILDCARD_DNS_CREDENTIALS_DIR}`,
+    ...writeFileHeredoc(
+      path,
+      `PORKBUN_API_KEY=${credentials.porkbunApiKey}\nPORKBUN_SECRET_KEY=${credentials.porkbunSecretKey}`,
+      'TS_CLOUD_DNS_CREDENTIALS_EOF',
+      '0600',
+    ),
+  ]
 }
 
 /** True for `*.example.com`: one leading wildcard label over a real domain. */
@@ -1394,6 +1479,14 @@ export interface BuildRpxProvisionOptions {
    * config, which reads like a local setting.
    */
   tenant?: boolean
+  /**
+   * DNS provider keys for the project's wildcard certificates, written to its
+   * root-only file on the box ({@link wildcardDnsCredentialsCommands}).
+   *
+   * Set this only for a script that runs over the deploy channel. A script
+   * that becomes cloud-init user data must leave it out.
+   */
+  dnsCredentials?: WildcardDnsCredentials
 }
 
 /**
@@ -1436,18 +1529,23 @@ export function certDomainsForConfig(config: RpxGatewayConfig): string[] {
  * within 30 days of expiry, like the http-01 ones above it.
  *
  * http-01 cannot prove control of a wildcard, so these need the DNS
- * provider's API. Its two keys are read from the site's own env file for the
- * tlsx command alone - nothing else in that file is loaded, and nothing is
- * written anywhere new. A site without them is skipped with a message, never
- * a failed unit. The certificate lands as `_wildcard.<apex>.crt`, the name
- * rpx serves as `*.<apex>`.
+ * provider's API. Its two keys come from `credentialsFile`, the project's
+ * root-only file the deploy writes ({@link wildcardDnsCredentialsPath}), and
+ * are set for the tlsx command alone. A box an older client deployed has no
+ * such file and keeps the keys in the site's own env file, so that is read
+ * when the first does not hold both - as a pair, never one key from each -
+ * and nothing else in either file is loaded. A wildcard with keys in neither
+ * is skipped with a message, never a failed unit. The certificate lands as
+ * `_wildcard.<apex>.crt`, the name rpx serves as `*.<apex>`.
  *
  * Every name is quoted: a bare `*.example.com` in sh is a glob.
  */
-export function wildcardCertLines(certs: WildcardCert[]): string[] {
+export function wildcardCertLines(certs: WildcardCert[], credentialsFile: string = wildcardDnsCredentialsPath()): string[] {
   if (certs.length === 0) return []
   const lines = [
-    '# Wildcards: dns-01 (Porkbun), keys read from the site\'s env file for tlsx alone.',
+    '# Wildcards: dns-01 (Porkbun). Keys come from the project\'s root-only file, else',
+    '# (boxes deployed by older clients) the site\'s env file, for tlsx alone.',
+    `DNS_CREDENTIALS='${credentialsFile.replace(/'/g, '')}'`,
     'dns_env() {',
     '  [ -r "$1" ] || return 0',
     '  sed -n "s/^$2=//p" "$1" | tail -n 1 | sed -e \'s/^"\\(.*\\)"$/\\1/\' -e "s/^\'\\(.*\\)\'$/\\1/"',
@@ -1456,10 +1554,14 @@ export function wildcardCertLines(certs: WildcardCert[]): string[] {
     '  apex="$1"',
     '  envfile="$2"',
     '  name="*.$apex"',
-    '  key=$(dns_env "$envfile" PORKBUN_API_KEY)',
-    '  secret=$(dns_env "$envfile" PORKBUN_SECRET_KEY)',
+    '  key=$(dns_env "$DNS_CREDENTIALS" PORKBUN_API_KEY)',
+    '  secret=$(dns_env "$DNS_CREDENTIALS" PORKBUN_SECRET_KEY)',
     '  if [ -z "$key" ] || [ -z "$secret" ]; then',
-    '    echo "wildcard $name skipped: no PORKBUN_API_KEY / PORKBUN_SECRET_KEY in $envfile (non-fatal)"',
+    '    key=$(dns_env "$envfile" PORKBUN_API_KEY)',
+    '    secret=$(dns_env "$envfile" PORKBUN_SECRET_KEY)',
+    '  fi',
+    '  if [ -z "$key" ] || [ -z "$secret" ]; then',
+    '    echo "wildcard $name skipped: no PORKBUN_API_KEY / PORKBUN_SECRET_KEY in $DNS_CREDENTIALS or $envfile (non-fatal)"',
     '    return 0',
     '  fi',
     '  if [ ! -s "$CERTS/_wildcard.$apex.crt" ]; then',
@@ -1507,7 +1609,7 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
   const spaced = domains.join(' ')
   // Per-app renewal units so each app's deploy manages only its own certs — one
   // app's deploy never touches another app's renewal (Forge-style independence).
-  const slug = (options.slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
+  const slug = renewalSlug(options.slug)
   const renewScriptPath = `${RPX_DIR}/renew-certs-${slug}.sh`
   // Per slug, like the script that runs it: two projects on different ts-cloud
   // releases must not overwrite each other's copy.
@@ -1523,7 +1625,7 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
   const renewScript = [
     '#!/bin/sh',
     `# Generated by ts-cloud — issue/renew rpx gateway TLS certs via ${methods}.`,
-    '# The running gateway serves the challenge from $WEBROOT on :80, so this needs',
+    '# The running gateway serves the challenge from $WEBROOT on :80, so http-01 needs',
     '# no downtime and no DNS credentials. Reloads the gateway only if a cert changed.',
     'set -u',
     `CERTS='${certsDir}'`,
@@ -1585,7 +1687,7 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     '  fi',
     'done',
     '$TLSX acme:renew --domains "$DOMAINS" --method http-01 --webroot "$WEBROOT" --dir "$CERTS" --days 30 --prod --email "$EMAIL" || echo "renew: some domains failed (non-fatal)"',
-    ...wildcardCertLines(wildcardCerts),
+    ...wildcardCertLines(wildcardCerts, wildcardDnsCredentialsPath(slug)),
     'rm -f "$CERTS"/*.chain.crt',
     'after=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     `[ "$before" = "$after" ] || systemctl restart ${RPX_SERVICE_NAME}`,
@@ -1624,6 +1726,8 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     // The shared install is the owner's; a tenant renews its own certs with
     // the client already on the box.
     ...(options.tenant ? [] : [`(cd ${RPX_INSTALL_DIR} && ${bunBin} add @stacksjs/tlsx@${tlsxVersion}) || true`]),
+    // Before the first run below, which is what reads it.
+    ...wildcardDnsCredentialsCommands(slug, wildcardCerts, options.dnsCredentials),
     ...writeFileHeredoc(coverageCheckPath, renderCertCoverageCheck(), 'TS_CLOUD_CERT_COVERAGE_EOF'),
     ...writeFileHeredoc(renewScriptPath, renewScript, 'TS_CLOUD_RENEW_EOF'),
     `chmod +x ${renewScriptPath}`,

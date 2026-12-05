@@ -247,6 +247,9 @@ export {
   RPX_LAUNCHER_PATH,
   RPX_PUBLIC_TLS_HOLD_VERSION,
   RPX_SERVICE_NAME,
+  resolveWildcardDnsCredentials,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardDnsCredentialsPath,
 } from './shared/rpx-gateway'
 export {
   CERT_COVERAGE_SOURCE,
@@ -267,6 +270,7 @@ export type {
   RpxGatewayConfig,
   RpxLbAppBox,
   RpxRoute,
+  WildcardDnsCredentials,
 } from './shared/rpx-gateway'
 export {
   buildCloudFrontOriginConfig,

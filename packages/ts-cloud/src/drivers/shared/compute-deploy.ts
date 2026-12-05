@@ -21,7 +21,8 @@ import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
 import { resolveNotifications, sendNotifications } from './notifications'
 import { buildPhpFpmPoolScript, phpFpmPoolListen } from './php-fpm-pool'
 import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
-import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, rpxCertRenewServiceName, usesRpxProxy } from './rpx-gateway'
+import type { WildcardDnsCredentials } from './rpx-gateway'
+import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
 import { buildTypesenseEnv } from './typesense-provision'
 
@@ -498,6 +499,23 @@ export interface DeployAllSitesOptions {
    * drop the other sites' routes. Defaults to `config` when omitted.
    */
   rpxConfig?: CloudConfig
+  /**
+   * DNS provider keys for the box's wildcard certificate renewals. Written to
+   * a root-only file per project, outside every site's `.env`, and only when
+   * a site declares a wildcard alias. Defaults to the deploying process's own
+   * `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`, so a site's `env` never has to
+   * carry them.
+   */
+  dnsCredentials?: WildcardDnsCredentials
+}
+
+/** The keys to hand the box, or none: a project without a wildcard is never sent any. */
+function wildcardDnsCredentialsFor(
+  rpxConfig: { wildcardCerts?: unknown[] },
+  explicit: WildcardDnsCredentials | undefined,
+): WildcardDnsCredentials | undefined {
+  if (!rpxConfig.wildcardCerts?.length) return undefined
+  return explicit ?? resolveWildcardDnsCredentials()
 }
 
 function shellSingleQuote(value: string): string {
@@ -1115,6 +1133,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
     config: rpxConfig,
     slug,
     tenant,
+    dnsCredentials: wildcardDnsCredentialsFor(rpxConfig, options.dnsCredentials),
     // Same reason as `lan` above: this rewrites the gateway's systemd unit, so
     // a profile-tuned memory ceiling has to be re-derived or the next deploy
     // resets a Pi to the cloud-box defaults.
@@ -1148,7 +1167,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
  * DNS and targets the same gateway box selected by reloadRpxGateway.
  */
 export async function renewRpxCertificates(
-  options: Pick<DeployAllSitesOptions, 'config' | 'environment' | 'driver' | 'logger' | 'rpxConfig' | 'holdPublicTls'>,
+  options: Pick<DeployAllSitesOptions, 'config' | 'environment' | 'driver' | 'logger' | 'rpxConfig' | 'holdPublicTls' | 'dnsCredentials'>,
 ): Promise<boolean> {
   if (options.holdPublicTls) return true
   const { config, environment, driver, logger = noopLogger } = options
@@ -1186,6 +1205,9 @@ export async function renewRpxCertificates(
     targets,
     commands: [
       [
+        // Outside the branch: a unit that already exists is only started, and
+        // it reads the same root-only file a fresh install would.
+        ...wildcardDnsCredentialsCommands(slug, rpxConfig.wildcardCerts ?? [], wildcardDnsCredentialsFor(rpxConfig, options.dnsCredentials)),
         `if [ -f /etc/systemd/system/${service} ]; then`,
         `systemctl start ${service}`,
         'else',
