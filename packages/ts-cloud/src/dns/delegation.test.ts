@@ -156,6 +156,34 @@ describe('delegateZone', () => {
     expect(host.zone.filter(r => r.type === 'TXT')).toHaveLength(2)
   })
 
+  it('leaves the registrar\'s parking placeholders behind and still delegates', async () => {
+    const registrar = fakeRegistrar([
+      rec('ALIAS', 'example.com', 'pixie.porkbun.com'),
+      rec('CNAME', '*.example.com', 'pixie.porkbun.com'),
+      rec('MX', 'example.com', 'mx.example.net', { priority: 10 }),
+    ])
+    // Like Cloudflare, this host has no ALIAS type: a copy of one never lands.
+    const host = fakeHost({ swallow: r => r.type === 'ALIAS' })
+
+    const report = await delegateZone({ domain: 'example.com', registrar, host })
+
+    expect(report.status).toBe('delegated')
+    expect(report.missing).toEqual([])
+    expect(report.records.filter(r => r.status === 'skipped').map(r => r.record.type).sort()).toEqual(['ALIAS', 'CNAME'])
+    expect(host.zone.map(r => r.type)).toEqual(['MX'])
+    expect(registrar.nameservers).toEqual(CF_NS)
+  })
+
+  it('still refuses when an alias the owner set up cannot be copied', async () => {
+    const registrar = fakeRegistrar([rec('ALIAS', 'example.com', 'app.example.net')])
+    const host = fakeHost({ swallow: r => r.type === 'ALIAS' })
+
+    const report = await delegateZone({ domain: 'example.com', registrar, host })
+
+    expect(report.status).toBe('blocked')
+    expect(registrar.nameservers).toEqual(REGISTRAR_NS)
+  })
+
   it('copies every value when several records share a name and type', async () => {
     // chrisbreuer.me, 2026-09-23: two TXT _acme-challenge values, only the
     // second survived, and delegation was blocked on the one that vanished.
