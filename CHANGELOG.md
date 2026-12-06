@@ -1,3 +1,18 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.161...v0.16.162)
+
+## 🐛 Bug Fixes
+
+- **dns**: do not copy registrar parking records when delegating a zone ([6f66f0c](https://github.com/stacksjs/ts-cloud/commit/6f66f0c)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **rpx**: keep wildcard DNS keys in a root-only file, not the site's .env ([f6fcdca](https://github.com/stacksjs/ts-cloud/commit/f6fcdca)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.162 ([eba0c93](https://github.com/stacksjs/ts-cloud/commit/eba0c93)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.160...v0.16.161)
 
 ## ✨ Features
