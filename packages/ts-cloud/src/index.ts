@@ -137,6 +137,8 @@ export {
   s3OriginBucket,
   EC2Client,
   S3Client,
+  // TLS-only policy on a bucket a deployer creates itself (stacksjs/stacks#3624)
+  ensureBucketRequiresTls,
   Route53Client,
   Route53DomainsClient,
   ACMClient,
@@ -224,6 +226,7 @@ export type {
   S3CopyOptions,
   S3ListOptions,
   S3Object,
+  BucketPolicyApi,
   CertificateDetail,
   Certificate as ELBv2Certificate,
   RekognitionS3Object,
