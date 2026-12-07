@@ -240,9 +240,10 @@ export function buildCommitmentReport(): string[] {
     // Leaf `.service` cgroups only. A glob that also matched slice directories
     // would count a slice AND every service inside it, and a warning that
     // overstates is worse than none - the first person to check it stops
-    // believing the next one. This total does include infrastructure services
-    // (clamav, postgres) alongside app units, which is correct: they are
-    // claiming the same RAM.
+    // believing the next one. This total counts infrastructure services
+    // (such as ts-cloud-zavd.service and postgres, as well as legacy clamd
+    // units on boxes not yet migrated) alongside app units, which is correct:
+    // they are claiming the same RAM.
     `TS_CLOUD_COMMIT=$(for f in /sys/fs/cgroup/system.slice/*.service/memory.high /sys/fs/cgroup/system.slice/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; echo "$v"; done | awk '{s+=$1} END {print int(s/1048576)}')`,
     `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)`,
     `if [ -n "$TS_CLOUD_COMMIT" ] && [ "$TS_CLOUD_COMMIT" -gt 0 ] && [ "$TS_CLOUD_RAM" -gt 0 ]; then`

@@ -19,6 +19,7 @@ import {
   parseMissingManagedServices,
 } from './managed-services-probe'
 import { buildServicesProvisionScript } from './db-provision'
+import { buildCommitmentReport } from './deploy-script'
 
 describe('guardian-provision (P12.01)', () => {
   test('returns null/empty when guardian is omitted or false', () => {
@@ -132,5 +133,13 @@ describe('guardian-provision (P12.01)', () => {
 
     expect(parseMissingManagedServices('ts-cloud-service:guardian:present\nts-cloud-service:postgres:present\n', declared)).toEqual([])
     expect(parseMissingManagedServices('ts-cloud-service:guardian:missing\nts-cloud-service:postgres:present\n', declared)).toEqual(['guardian'])
+  })
+
+  test('commitment report counts ts-cloud-zavd.service MemoryHigh alongside app and legacy units (P12.02)', () => {
+    const unit = buildGuardianUnit(resolveGuardianService(true)!)
+    expect(unit).toContain('MemoryHigh=96M')
+    const report = buildCommitmentReport().join('\n')
+    expect(report).toContain('/sys/fs/cgroup/system.slice/*.service/memory.high')
+    expect(report).not.toContain('clamav-daemon')
   })
 })

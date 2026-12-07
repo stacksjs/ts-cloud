@@ -1291,7 +1291,8 @@ export interface SiteConfig {
    *
    * This is for a service that is provisioned by something else and must stay
    * that way. The motivating case is a package registry whose systemd unit
-   * carries `Requires=clamav-daemon.service` and hard memory/task caps that
+   * carries `Requires=ts-cloud-zavd.service` (or `clamav-daemon.service` on
+   * boxes not yet migrated to Guardian) and hard memory/task caps that
    * ts-cloud's generated unit template cannot express: before this existed the
    * only way to route it was `start` + `port`, which forces ts-cloud to own the
    * unit and would have silently dropped that hardening.

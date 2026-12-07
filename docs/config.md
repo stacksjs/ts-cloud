@@ -355,7 +355,8 @@ sites: {
 
 Reach for it when the service needs something ts-cloud's generated unit cannot
 express. The case it was built for is a package registry whose unit carries
-`Requires=clamav-daemon.service` and hard memory and task caps: routing it with
+`Requires=ts-cloud-zavd.service` (or `clamav-daemon.service` on boxes not yet
+migrated to Guardian) and hard memory and task caps: routing it with
 `start` + `port` would have handed ts-cloud the unit and silently dropped that
 hardening, while leaving it out of `sites` entirely meant the host never made it
 into the gateway's certificate set.
