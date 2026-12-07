@@ -34,7 +34,7 @@ export interface BucketOptions {
  * a key by its id or an alias, and the roles that use the bucket are granted
  * the key by the same value.
  */
-const KMS_KEY_ARN = /^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key\/[\w-]+$/
+export const KMS_KEY_ARN: RegExp = /^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key\/[\w-]+$/
 
 export interface CorsRule {
   allowedOrigins: string[]

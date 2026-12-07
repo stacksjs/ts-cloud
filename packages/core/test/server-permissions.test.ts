@@ -1,0 +1,137 @@
+/**
+ * What an app's server may do (stacksjs/stacks#3624): its own buckets, mail
+ * identities and parameters, and nothing on `*`.
+ */
+import { describe, expect, it } from 'bun:test'
+import { serverPermissionStatements } from '../src/modules/server-permissions'
+
+const keyArn = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+const sub = (value: string) => ({ 'Fn::Sub': value })
+
+describe('serverPermissionStatements', () => {
+  it('grants nothing when nothing is named', () => {
+    expect(serverPermissionStatements()).toEqual([])
+    expect(serverPermissionStatements({})).toEqual([])
+    expect(serverPermissionStatements({ buckets: [], bucketKeyArns: [], emailIdentities: [], emailConfigurationSets: [], parameterPaths: [], statements: [] })).toEqual([])
+  })
+
+  it('lets the server list, read and write the buckets it is given, and no other', () => {
+    expect(serverPermissionStatements({ buckets: ['my-app-production-uploads', 'my-app-production-backups'] })).toEqual([
+      { Sid: 'AppBuckets', Effect: 'Allow', Action: ['s3:ListBucket'], Resource: ['arn:aws:s3:::my-app-production-uploads', 'arn:aws:s3:::my-app-production-backups'] },
+      { Sid: 'AppObjects', Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject'], Resource: ['arn:aws:s3:::my-app-production-uploads/*', 'arn:aws:s3:::my-app-production-backups/*'] },
+    ])
+  })
+
+  it('names a bucket once however often it is listed', () => {
+    const [buckets, objects] = serverPermissionStatements({ buckets: ['uploads', 'uploads'] })
+    expect(buckets.Resource).toEqual(['arn:aws:s3:::uploads'])
+    expect(objects.Resource).toEqual(['arn:aws:s3:::uploads/*'])
+  })
+
+  it('lets it use a bucket\'s KMS key through S3 in the key\'s region, and not otherwise', () => {
+    const other = 'arn:aws:kms:eu-west-1:111122223333:key/mrk-1234abcd12ab34cd56ef1234567890ab'
+    expect(serverPermissionStatements({ bucketKeyArns: [keyArn, other, keyArn] })).toEqual([{
+      Sid: 'AppBucketKeys',
+      Effect: 'Allow',
+      Action: ['kms:Decrypt', 'kms:GenerateDataKey'],
+      Resource: [keyArn, other],
+      Condition: { StringEquals: { 'kms:ViaService': ['s3.us-east-1.amazonaws.com', 's3.eu-west-1.amazonaws.com'] } },
+    }])
+  })
+
+  it('lets it send as a domain, any address at it, and one address named alone', () => {
+    expect(serverPermissionStatements({ emailIdentities: ['example.com', 'billing@other.example'] })).toEqual([{
+      Sid: 'AppMail',
+      Effect: 'Allow',
+      Action: ['ses:SendEmail', 'ses:SendRawEmail'],
+      Resource: [
+        sub('arn:aws:ses:*:${AWS::AccountId}:identity/example.com'),
+        sub('arn:aws:ses:*:${AWS::AccountId}:identity/*@example.com'),
+        sub('arn:aws:ses:*:${AWS::AccountId}:identity/billing@other.example'),
+      ],
+    }])
+  })
+
+  it('lets it send with the configuration sets it is given', () => {
+    const [mail] = serverPermissionStatements({ emailIdentities: ['example.com'], emailConfigurationSets: ['my-app-production-ses-config'] })
+    expect(mail.Resource).toEqual([
+      sub('arn:aws:ses:*:${AWS::AccountId}:identity/example.com'),
+      sub('arn:aws:ses:*:${AWS::AccountId}:identity/*@example.com'),
+      sub('arn:aws:ses:*:${AWS::AccountId}:configuration-set/my-app-production-ses-config'),
+    ])
+  })
+
+  it('grants no sending for a configuration set with no identity to send from', () => {
+    expect(serverPermissionStatements({ emailConfigurationSets: ['my-app-production-ses-config'] })).toEqual([])
+  })
+
+  it('lets it read a parameter path, by name and by path', () => {
+    // A read by path is checked against the path, a read by name against the parameter.
+    expect(serverPermissionStatements({ parameterPaths: ['/my-app/production'] })).toEqual([{
+      Sid: 'AppParameters',
+      Effect: 'Allow',
+      Action: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath'],
+      Resource: [
+        sub('arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/my-app/production'),
+        sub('arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/my-app/production/*'),
+      ],
+    }])
+  })
+
+  it('reads a path the same with or without the slashes around it', () => {
+    const resources = (path: string) => serverPermissionStatements({ parameterPaths: [path] })[0].Resource
+    expect(resources('my-app/production')).toEqual(resources('/my-app/production'))
+    expect(resources('/my-app/production/')).toEqual(resources('/my-app/production'))
+    expect(serverPermissionStatements({ parameterPaths: ['/shared', 'shared/'] })[0].Resource).toHaveLength(2)
+  })
+
+  it('adds the project\'s own statements last, as they are written', () => {
+    const queue = { Sid: 'Jobs', Effect: 'Allow' as const, Action: ['sqs:SendMessage'], Resource: 'arn:aws:sqs:us-east-1:111122223333:jobs' }
+    const denied = { Effect: 'Deny' as const, NotAction: 's3:GetObject', NotResource: 'arn:aws:s3:::uploads/*', Condition: { Bool: { 'aws:SecureTransport': 'false' } } }
+    expect(serverPermissionStatements({ statements: [queue, denied] })).toEqual([queue, denied])
+    expect(serverPermissionStatements({ buckets: ['uploads'], statements: [queue] }).map(statement => statement.Sid)).toEqual(['AppBuckets', 'AppObjects', 'Jobs'])
+  })
+
+  it('writes every grant in one order', () => {
+    const sids = serverPermissionStatements({
+      statements: [{ Sid: 'Extra', Effect: 'Allow', Action: 'sqs:SendMessage', Resource: 'arn:aws:sqs:us-east-1:111122223333:jobs' }],
+      parameterPaths: ['/my-app/production'],
+      emailIdentities: ['example.com'],
+      bucketKeyArns: [keyArn],
+      buckets: ['uploads'],
+    }).map(statement => statement.Sid)
+    expect(sids).toEqual(['AppBuckets', 'AppObjects', 'AppBucketKeys', 'AppMail', 'AppParameters', 'Extra'])
+  })
+
+  // An ARN where a name belongs would build an ARN that matches nothing, and
+  // the app would find out when a request was refused.
+  it.each([
+    ['arn:aws:s3:::uploads', 'a bucket name', 'Give the name alone, not an ARN or an s3:// address.'],
+    ['s3://uploads', 'a bucket name', 'Give the name alone, not an ARN or an s3:// address.'],
+    ['uploads/reports', 'a bucket name', 'Give the name alone, not an ARN or an s3:// address.'],
+    ['', 'a bucket name', 'Give the name alone, not an ARN or an s3:// address.'],
+  ])('refuses the bucket %p', (value, kind, hint) => {
+    expect(() => serverPermissionStatements({ buckets: [value] })).toThrow(`Server permissions: ${JSON.stringify(value)} is not ${kind}. ${hint}`)
+  })
+
+  it('refuses an ARN where an identity or a configuration set is named', () => {
+    expect(() => serverPermissionStatements({ emailIdentities: ['arn:aws:ses:us-east-1:111122223333:identity/example.com'] })).toThrow(
+      'Server permissions: "arn:aws:ses:us-east-1:111122223333:identity/example.com" is not an SES identity. Give a domain or an address, not an ARN.',
+    )
+    expect(() => serverPermissionStatements({ emailIdentities: ['example.com'], emailConfigurationSets: ['arn:aws:ses:us-east-1:111122223333:configuration-set/main'] })).toThrow(
+      'Server permissions: "arn:aws:ses:us-east-1:111122223333:configuration-set/main" is not an SES configuration set name. Give the name alone, not an ARN.',
+    )
+  })
+
+  it.each(['arn:aws:ssm:us-east-1:111122223333:parameter/my-app', '/my-app/*', '/my app', '/', ''])('refuses the parameter path %p', (value) => {
+    expect(() => serverPermissionStatements({ parameterPaths: [value] })).toThrow(
+      `Server permissions: ${JSON.stringify(value)} is not a Parameter Store path. Give a path such as /my-app/production: letters, digits, and . - _ between slashes.`,
+    )
+  })
+
+  it.each(['1234abcd-12ab-34cd-56ef-1234567890ab', 'alias/my-app', 'arn:aws:kms:us-east-1:111122223333:alias/my-app'])('refuses %p as a bucket key', (value) => {
+    expect(() => serverPermissionStatements({ bucketKeyArns: [value] })).toThrow(
+      `Server permissions: ${JSON.stringify(value)} is not a KMS key's ARN (arn:aws:kms:<region>:<account>:key/<id>).`,
+    )
+  })
+})
