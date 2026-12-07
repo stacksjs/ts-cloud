@@ -1,3 +1,22 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.164...v0.16.165)
+
+## ✨ Features
+
+- **workers**: bind KV namespaces and Analytics Engine datasets, with a KV client ([6bf65b7](https://github.com/stacksjs/ts-cloud/commit/6bf65b7)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **guardian**: use zav v0.5.1, correct zav update --db flag, and disk spill dir ([f64a6b6](https://github.com/stacksjs/ts-cloud/commit/f64a6b6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.165 ([6cfea5e](https://github.com/stacksjs/ts-cloud/commit/6cfea5e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.163...v0.16.164)
 
 ## Upgrade notes
