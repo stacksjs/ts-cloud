@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'bun:test'
 import { Compute } from '../src/modules/compute'
-import { serverPermissionStatements, SSM_AGENT_POLICY_ARN } from '../src/modules/server-permissions'
+import { backupStatements, serverPermissionStatements, SSM_AGENT_POLICY_ARN } from '../src/modules/server-permissions'
 
 const keyArn = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
 const sub = (value: string) => ({ 'Fn::Sub': value })
@@ -134,6 +134,41 @@ describe('serverPermissionStatements', () => {
     expect(() => serverPermissionStatements({ bucketKeyArns: [value] })).toThrow(
       `Server permissions: ${JSON.stringify(value)} is not a KMS key's ARN (arn:aws:kms:<region>:<account>:key/<id>).`,
     )
+  })
+})
+
+describe('backupStatements', () => {
+  it('lets a server list one prefix of the backup bucket, and read, write and expire what is under it', () => {
+    expect(backupStatements({ enabled: true, bucket: 'acme-backups', prefix: 'db' })).toEqual([
+      {
+        Sid: 'BackupList',
+        Effect: 'Allow',
+        Action: 's3:ListBucket',
+        Resource: 'arn:aws:s3:::acme-backups',
+        Condition: { StringLike: { 's3:prefix': ['db', 'db/*'] } },
+      },
+      {
+        Sid: 'BackupObjects',
+        Effect: 'Allow',
+        Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+        Resource: 'arn:aws:s3:::acme-backups/db/*',
+      },
+    ])
+  })
+
+  it('uses the prefix backups are written under when none is named, without the slashes around one that is', () => {
+    expect(backupStatements({ enabled: true, bucket: 'acme-backups' })[1].Resource).toBe('arn:aws:s3:::acme-backups/db-backups/*')
+    expect(backupStatements({ enabled: true, bucket: 'acme-backups', prefix: '/nightly/pg/' })[1].Resource).toBe('arn:aws:s3:::acme-backups/nightly/pg/*')
+  })
+
+  it('grants nothing for backups that do not use the server\'s role', () => {
+    expect(backupStatements(undefined)).toEqual([])
+    expect(backupStatements({ bucket: 'acme-backups' })).toEqual([])
+    expect(backupStatements({ enabled: false, bucket: 'acme-backups' })).toEqual([])
+    expect(backupStatements({ enabled: true })).toEqual([])
+    // Another provider's object storage, or keys of the destination's own.
+    expect(backupStatements({ enabled: true, bucket: 'acme-backups', endpoint: 'https://fsn1.your-objectstorage.com' })).toEqual([])
+    expect(backupStatements({ enabled: true, bucket: 'acme-backups', credentials: { accessKeyId: 'test-key-id', secretAccessKey: 'test-secret' } })).toEqual([])
   })
 })
 

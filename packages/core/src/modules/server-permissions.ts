@@ -16,8 +16,11 @@
  * without those two actions as AmazonSSMManagedEC2InstanceDefaultPolicy.
  */
 import type { IAMPolicyStatement } from '@ts-cloud/aws-types'
+import type { ComputeBackupConfig } from '../types'
 import { Fn } from '../intrinsic-functions'
 import { KMS_KEY_ARN } from './storage'
+
+export type { IAMPolicyStatement } from '@ts-cloud/aws-types'
 
 /**
  * The managed policy an instance's role carries for the Systems Manager
@@ -141,4 +144,31 @@ export function serverPermissionStatements(permissions: ServerPermissions = {}):
   }
 
   return [...statements, ...(permissions.statements ?? [])]
+}
+
+/**
+ * The statements that let a server keep its scheduled backups in a bucket
+ * with its own credentials: list one prefix of the bucket, and read, write
+ * and expire what is under it. Empty when backups are off, or when they go
+ * to a destination with its own endpoint or its own keys, which does not
+ * use the server's role.
+ */
+export function backupStatements(backups: Pick<ComputeBackupConfig, 'enabled' | 'bucket' | 'prefix' | 'endpoint' | 'credentials'> | undefined): IAMPolicyStatement[] {
+  if (!backups?.enabled || !backups.bucket || backups.endpoint || backups.credentials) return []
+  const prefix = (backups.prefix || 'db-backups').replace(/^\/+|\/+$/g, '')
+  return [
+    {
+      Sid: 'BackupList',
+      Effect: 'Allow',
+      Action: 's3:ListBucket',
+      Resource: `arn:aws:s3:::${backups.bucket}`,
+      Condition: { StringLike: { 's3:prefix': [prefix, `${prefix}/*`] } },
+    },
+    {
+      Sid: 'BackupObjects',
+      Effect: 'Allow',
+      Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+      Resource: `arn:aws:s3:::${backups.bucket}/${prefix}/*`,
+    },
+  ]
 }

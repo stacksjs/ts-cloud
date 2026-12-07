@@ -13,8 +13,9 @@
  * ts-cloud created. A configured `compute.server.iamInstanceProfile` is used
  * unchanged and nothing is created.
  */
-import type { CloudConfig } from '@ts-cloud/core'
+import type { CloudConfig, IAMPolicyStatement } from '@ts-cloud/core'
 import type { IAMClient } from '../../aws/iam'
+import { backupStatements } from '@ts-cloud/core'
 import { awsErrorIs, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { awsStagingBucketName } from './staging-bucket'
 
@@ -32,52 +33,28 @@ export function awsBoxRoleName(slug: string, environment: string): string {
   return `${slug}-${environment}-box`.slice(0, 64)
 }
 
-interface PolicyStatement {
-  Sid: string
-  Effect: 'Allow'
-  Action: string | string[]
-  Resource: string | string[]
-  Condition?: Record<string, Record<string, string[]>>
-}
-
 /**
  * The inline policy for the box: nothing outside this project's own bucket
  * prefixes. Release staging is read-only (the box only ever downloads), and a
  * backup destination on AWS S3 gets read/write/list on its prefix alone.
  */
-export function buildBoxInlinePolicy(config: CloudConfig, environment: string): { Version: '2012-10-17', Statement: PolicyStatement[] } {
+export function buildBoxInlinePolicy(config: CloudConfig, environment: string): { Version: '2012-10-17', Statement: IAMPolicyStatement[] } {
   const staging = awsStagingBucketName(config.project.slug, environment)
-  const statements: PolicyStatement[] = [
-    {
-      Sid: 'ReleaseStagingRead',
-      Effect: 'Allow',
-      Action: 's3:GetObject',
-      // Releases, and a first-boot script too large for user data.
-      Resource: [`arn:aws:s3:::${staging}/releases/*`, `arn:aws:s3:::${staging}/bootstrap/*`],
-    },
-  ]
-  const backups = config.infrastructure?.compute?.backups
-  // A backup destination with its own endpoint (Hetzner, R2) or its own keys
-  // does not use the instance's credentials.
-  if (backups?.enabled && backups.bucket && !backups.endpoint && !backups.credentials) {
-    const prefix = (backups.prefix || 'db-backups').replace(/^\/+|\/+$/g, '')
-    statements.push(
+  return {
+    Version: '2012-10-17',
+    Statement: [
       {
-        Sid: 'BackupList',
+        Sid: 'ReleaseStagingRead',
         Effect: 'Allow',
-        Action: 's3:ListBucket',
-        Resource: `arn:aws:s3:::${backups.bucket}`,
-        Condition: { StringLike: { 's3:prefix': [prefix, `${prefix}/*`] } },
+        Action: 's3:GetObject',
+        // Releases, and a first-boot script too large for user data.
+        Resource: [`arn:aws:s3:::${staging}/releases/*`, `arn:aws:s3:::${staging}/bootstrap/*`],
       },
-      {
-        Sid: 'BackupObjects',
-        Effect: 'Allow',
-        Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-        Resource: `arn:aws:s3:::${backups.bucket}/${prefix}/*`,
-      },
-    )
+      // A backup destination with its own endpoint (Hetzner, R2) or its own
+      // keys does not use the instance's credentials, and adds nothing here.
+      ...backupStatements(config.infrastructure?.compute?.backups),
+    ],
   }
-  return { Version: '2012-10-17', Statement: statements }
 }
 
 export interface EnsureBoxProfileResult {
