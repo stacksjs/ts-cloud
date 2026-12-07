@@ -2,9 +2,9 @@
  * Infrastructure Generator
  * Generates CloudFormation templates from cloud.config.ts using all Phase 2 modules
  */
-import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
+import type { CloudConfig, CloudFrontOriginGroups, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -321,6 +321,54 @@ export class InfrastructureGenerator {
    */
   private storageBucketPolicyLogicalId(bucketLogicalId: string): string {
     return `${bucketLogicalId}CloudFrontPolicy`
+  }
+
+  /**
+   * What the app's role in this stack may reach (stacksjs/stacks#3624): the
+   * buckets the stack declares under `storage` and the keys they are
+   * encrypted under, the mail domain it sends from with the stack's
+   * configuration set, and the parameters under `/<slug>/<environment>`.
+   * A list the project gives in `permissions` replaces the one derived
+   * here; `buckets`, `bucketKeyArns` and `statements` have nothing derived
+   * and are added.
+   *
+   * @param where the config path of `configured`, for the error a wrong
+   *   `storage` name gets.
+   */
+  private appPermissions(slug: string, env: typeof this.environment, configured: ServerPermissionsConfig | undefined, where: string): ServerPermissions {
+    const storage = this.mergedConfig.infrastructure?.storage ?? {}
+    const declared = Object.keys(storage)
+    const entries = configured?.storage ?? declared
+    for (const name of entries) {
+      if (declared.includes(name)) continue
+      throw new Error(
+        `${where}.storage names ${JSON.stringify(name)}, which is not an entry of infrastructure.storage (${declared.length > 0 ? `it has ${declared.join(', ')}` : 'it has none'}). A bucket this stack does not declare goes in ${where}.buckets, by its bucket name.`,
+      )
+    }
+
+    // The identity and the configuration set this stack creates for
+    // `infrastructure.email`, under the names it creates them with.
+    const email = this.mergedConfig.infrastructure?.email
+    const mailDomain = email ? email.domain || this.mergedConfig.infrastructure?.dns?.domain : undefined
+    const ownConfigurationSets = mailDomain && email?.configurationSet !== false
+      ? [generateResourceName({ slug, environment: env, resourceType: 'ses-config' })]
+      : []
+
+    return {
+      buckets: [...entries.map(name => this.storageBucketName(slug, env, name)), ...(configured?.buckets ?? [])],
+      bucketKeyArns: [
+        // The AWS managed key needs no grant: it admits S3 for the account.
+        ...entries.flatMap((name) => {
+          const entry = storage[name]!
+          return entry.encryption === 'kms' && entry.kmsKeyArn ? [entry.kmsKeyArn] : []
+        }),
+        ...(configured?.bucketKeyArns ?? []),
+      ],
+      emailIdentities: configured?.emailIdentities ?? (mailDomain ? [mailDomain] : []),
+      emailConfigurationSets: configured?.emailConfigurationSets ?? ownConfigurationSets,
+      parameterPaths: configured?.parameterPaths ?? [`/${slug}/${env}`],
+      statements: configured?.statements ?? [],
+    }
   }
 
   private pathMountRewriteFunctionCode(mountPath: string, rewriteStyle: 'directory' | 'flat' = 'directory'): string {
@@ -708,6 +756,21 @@ export class InfrastructureGenerator {
       // ========================================
       // ECS Task Role
       // ========================================
+      // What the app in the container may reach: its own log group, and the
+      // buckets, mail domain and parameters that are the app's own. The role
+      // used to allow S3 reads and writes, and log writes, on every resource
+      // in the account (stacksjs/stacks#3624).
+      const logGroupId = `${slug}${env}${name}LogGroup`.replace(/[^a-zA-Z0-9]/g, '')
+      const taskStatements: IAMPolicyStatement[] = [
+        {
+          Sid: 'AppLogs',
+          Effect: 'Allow',
+          Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+          // A log group's Arn attribute ends in `:*`, which is its streams.
+          Resource: { 'Fn::GetAtt': [logGroupId, 'Arn'] },
+        },
+        ...serverPermissionStatements(this.appPermissions(slug, env, containerConfig.permissions, `infrastructure.containers.${name}.permissions`)),
+      ]
       const taskRoleId = `${slug}${env}TaskRole`.replace(/[^a-zA-Z0-9]/g, '')
       this.builder.addResource(taskRoleId, {
         Type: 'AWS::IAM::Role',
@@ -726,21 +789,7 @@ export class InfrastructureGenerator {
           Policies: [
             {
               PolicyName: 'TaskPolicy',
-              PolicyDocument: {
-                Version: '2012-10-17',
-                Statement: [
-                  {
-                    Effect: 'Allow',
-                    Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-                    Resource: '*',
-                  },
-                  {
-                    Effect: 'Allow',
-                    Action: ['s3:GetObject', 's3:PutObject', 's3:ListBucket'],
-                    Resource: '*',
-                  },
-                ],
-              },
+              PolicyDocument: { Version: '2012-10-17', Statement: taskStatements },
             },
           ],
         },
@@ -749,7 +798,6 @@ export class InfrastructureGenerator {
       // ========================================
       // CloudWatch Log Group
       // ========================================
-      const logGroupId = `${slug}${env}${name}LogGroup`.replace(/[^a-zA-Z0-9]/g, '')
       const logGroupName = `/ecs/${slug}-${env}-${name}`
       this.builder.addResource(logGroupId, {
         Type: 'AWS::Logs::LogGroup',
@@ -1218,6 +1266,7 @@ export class InfrastructureGenerator {
         volumeSize: serverConfig.diskSize || 20,
         imageId: serverConfig.image,
         allowedPorts: ports,
+        permissions: this.appPermissions(slug, env, serverConfig.permissions, `infrastructure.servers.${name}.permissions`),
       })
 
       // Add all resources from the stack to the template
@@ -1343,6 +1392,8 @@ export class InfrastructureGenerator {
       },
     } as any)
 
+    const permissions = this.appPermissions(slug, env, compute.permissions, 'infrastructure.compute.permissions')
+
     // Create EC2 + IAM + SG + EIP via the existing helper
     const stack = Compute.createServerModeStack({
       slug: `${slug}-app`,
@@ -1361,6 +1412,13 @@ export class InfrastructureGenerator {
       // SSH (port 22) is closed by default — deploys go through SSM Run Command
       // and shell access is via SSM Session Manager. Opt in with `compute.allowSsh: true`.
       allowedPorts: [...(compute.allowSsh ? [22] : []), 80, 443, apiOriginPort, ...sitePorts],
+      permissions: {
+        ...permissions,
+        // Scheduled backups that use the server's own credentials write
+        // under one prefix of their bucket, which need not be a bucket of
+        // this stack.
+        statements: [...backupStatements(compute.backups), ...(permissions.statements ?? [])],
+      },
     })
 
     // Add the canonical Project / Environment / Role / ManagedBy tags to the EC2
@@ -3689,6 +3747,7 @@ catch (error) {
     const taskDefId = `${slug}${env}RealtimeTaskDef`.replace(/[^a-zA-Z0-9]/g, '')
     const taskRoleId = `${slug}${env}RealtimeTaskRole`.replace(/[^a-zA-Z0-9]/g, '')
     const execRoleId = `${slug}${env}RealtimeExecRole`.replace(/[^a-zA-Z0-9]/g, '')
+    const logGroupId = `${slug}${env}RealtimeLogs`.replace(/[^a-zA-Z0-9]/g, '')
 
     // Task execution role
     this.builder.addResource(execRoleId, {
@@ -3733,7 +3792,9 @@ catch (error) {
                 {
                   Effect: 'Allow',
                   Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-                  Resource: '*',
+                  // Its own log group, whose Arn attribute ends in `:*`:
+                  // the group's streams. It was every log group's.
+                  Resource: { 'Fn::GetAtt': [logGroupId, 'Arn'] },
                 },
                 // Add ElastiCache access if Redis is enabled
                 ...(serverConfig.redis?.enabled
@@ -3824,7 +3885,6 @@ catch (error) {
     } as any)
 
     // CloudWatch Log Group
-    const logGroupId = `${slug}${env}RealtimeLogs`.replace(/[^a-zA-Z0-9]/g, '')
     this.builder.addResource(logGroupId, {
       Type: 'AWS::Logs::LogGroup',
       Properties: {

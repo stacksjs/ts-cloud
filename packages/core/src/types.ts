@@ -1,3 +1,5 @@
+import type { IAMPolicyStatement } from '@ts-cloud/aws-types'
+
 /**
  * Top-level cloud provider selection
  */
@@ -3343,6 +3345,12 @@ export interface ServerItemConfig {
   userData?: string
 
   /**
+   * What this server's role may reach in AWS: by default the app's own
+   * buckets, mail domain and parameters, and nothing on `*`.
+   */
+  permissions?: ServerPermissionsConfig
+
+  /**
    * Direct AWS instance type override
    * @example 't3.micro', 'm6i.large'
    */
@@ -3417,6 +3425,11 @@ export interface ContainerItemConfig {
   port?: number
   healthCheck?: string
   desiredCount?: number
+  /**
+   * What the app in this container may reach in AWS: by default the app's
+   * own buckets, mail domain and parameters, and nothing on `*`.
+   */
+  permissions?: ServerPermissionsConfig
   autoScaling?: {
     min?: number
     max?: number
@@ -3989,6 +4002,15 @@ export interface ComputeConfig {
   allowSsh?: boolean
 
   /**
+   * What the server's role may reach in AWS: by default the app's own
+   * buckets, mail domain and parameters, and nothing on `*`. Applies to the
+   * server of a generated CloudFormation stack. A box launched by the
+   * lightweight EC2 path runs as the role described at
+   * `server.iamInstanceProfile`, which this does not change.
+   */
+  permissions?: ServerPermissionsConfig
+
+  /**
    * Source ranges for inbound ports on the AWS security group (lightweight
    * EC2 path). Each entry replaces the default sources of its port, or opens
    * a port that is otherwise closed. Removing an entry revokes its rules on
@@ -4146,6 +4168,73 @@ export interface ComputeConfig {
    * Omit for the defaults.
    */
   hostCleanup?: boolean | ComputeHostCleanupConfig
+}
+
+/**
+ * What the role of a server in a generated stack may reach in AWS, beyond
+ * running the Systems Manager and CloudWatch agents and pulling its
+ * releases. Every statement names its resources; none is on `*`.
+ *
+ * Left alone, the role reaches what the stack itself declares for the app:
+ * the buckets under `infrastructure.storage` (with the KMS key of each that
+ * names one), the mail domain of `infrastructure.email` with the stack's
+ * configuration set, the parameters under `/<slug>/<environment>`, and the
+ * backup prefix of `compute.backups` when backups use the server's own
+ * credentials. A list given here replaces the default it has.
+ *
+ * @example
+ * ```ts
+ * compute: {
+ *   permissions: {
+ *     storage: ['uploads'],
+ *     emailIdentities: ['example.com', 'billing@other.example'],
+ *     parameterPaths: ['/my-app/production', '/shared'],
+ *     statements: [{
+ *       Sid: 'Jobs',
+ *       Effect: 'Allow',
+ *       Action: ['sqs:SendMessage', 'sqs:ReceiveMessage', 'sqs:DeleteMessage'],
+ *       Resource: 'arn:aws:sqs:us-east-1:111122223333:my-app-production-jobs',
+ *     }],
+ *   },
+ * }
+ * ```
+ */
+export interface ServerPermissionsConfig {
+  /**
+   * Entries of `infrastructure.storage` whose buckets the server lists,
+   * reads and writes (`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`).
+   * An empty list grants none of them.
+   * @default every entry
+   */
+  storage?: string[]
+  /** Buckets this stack does not declare that it lists, reads and writes, by bucket name. */
+  buckets?: string[]
+  /**
+   * ARNs of the customer managed KMS keys the buckets named in `buckets` are
+   * encrypted under. The key of a `storage` entry is granted with the entry.
+   */
+  bucketKeyArns?: string[]
+  /**
+   * SES identities it sends mail from: a domain, which covers every address
+   * at it, or one address.
+   * @default the domain of `infrastructure.email`
+   */
+  emailIdentities?: string[]
+  /**
+   * Names of the SES configuration sets it may send with.
+   * @default the stack's own, when `infrastructure.email` creates one
+   */
+  emailConfigurationSets?: string[]
+  /**
+   * Parameter Store paths it reads: each path, and every parameter under it.
+   * @default `/<slug>/<environment>`
+   */
+  parameterPaths?: string[]
+  /**
+   * Statements added as they are written, for anything the lists above do
+   * not cover: deleting objects, a queue, a table, a DNS zone.
+   */
+  statements?: IAMPolicyStatement[]
 }
 
 /** Inbound access to one port. See {@link ComputeConfig.ingress}. */
