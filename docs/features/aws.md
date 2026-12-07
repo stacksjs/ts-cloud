@@ -56,6 +56,8 @@ infrastructure: {
 }
 ```
 
+A server's role reaches the app's own buckets, mail domain and parameters, and `compute.permissions` widens it. See [AWS hardening](/features/aws-hardening).
+
 #### Graviton (arm64) and managed services
 
 A Graviton instance type (`m7g.xlarge`, `t4g.small`, ...) boots the arm64
@@ -136,6 +138,8 @@ infrastructure: {
   },
 }
 ```
+
+Every bucket refuses requests made without TLS. `encryption: 'kms'`, `retain` and `policy` are described in [AWS hardening](/features/aws-hardening).
 
 ### Databases (RDS / DynamoDB)
 
