@@ -2734,6 +2734,30 @@ export interface StorageItemConfig {
   versioning?: boolean
   encryption?: boolean
   encrypted?: boolean // Alias for encryption (for EFS compatibility)
+  /**
+   * Statements added to this bucket's policy, beside the ones the stack
+   * writes. The stack owns the policy of every bucket it creates: S3 keeps
+   * one policy per bucket, it always carries the deny on requests made
+   * without TLS, and CloudFormation will not create a policy for a bucket
+   * that already has one. So a grant you would otherwise put on the bucket
+   * by hand goes here.
+   *
+   * @example
+   * ```ts
+   * storage: {
+   *   exports: {
+   *     policy: [{
+   *       Sid: 'VendorRead',
+   *       Effect: 'Allow',
+   *       Principal: { AWS: 'arn:aws:iam::111122223333:root' },
+   *       Action: 's3:GetObject',
+   *       Resource: 'arn:aws:s3:::my-app-production-exports/*',
+   *     }],
+   *   },
+   * }
+   * ```
+   */
+  policy?: Array<Record<string, unknown>>
   website?:
     | boolean
     | {

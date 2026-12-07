@@ -46,6 +46,22 @@ const policiesFor = (template: any, logicalId: string): any[] =>
 
 const denies = (policy: any): any[] => policy.Properties.PolicyDocument.Statement.filter((statement: any) => statement.Sid === 'DenyInsecureTransport')
 
+/** The logical id of the bucket with this name. */
+const bucketId = (template: any, name: string): string =>
+  resourcesOf(template, 'AWS::S3::Bucket').find(([, bucket]) => bucket.Properties.BucketName === name)![0]
+
+/** The logical ids of the policy resources for the bucket with this logical id. */
+const policyIdsFor = (template: any, logicalId: string): string[] =>
+  resourcesOf(template, 'AWS::S3::BucketPolicy')
+    .filter(([, policy]) => policy.Properties.Bucket?.Ref === logicalId)
+    .map(([id]) => id)
+
+const sids = (template: any, policyId: string): string[] =>
+  template.Resources[policyId].Properties.PolicyDocument.Statement.map((statement: any) => statement.Sid)
+
+const withStorage = (storage: Record<string, unknown>): CloudConfig =>
+  ({ ...app, infrastructure: { ...app.infrastructure, storage } }) as CloudConfig
+
 describe('every instance requires IMDSv2', () => {
   it('the app server and the jump box both do', () => {
     const { template } = generate(app)
@@ -112,5 +128,62 @@ describe('every bucket is TLS-only', () => {
     expect(generator.getTlsOnlyBuckets()).toEqual({ secured: [uploads], websiteEndpoint: [site] })
     expect(policiesFor(template, site)).toEqual([])
     expect(denies(policiesFor(template, uploads)[0])).toHaveLength(1)
+  })
+})
+
+// S3 keeps one policy per bucket, CloudFormation refuses to create a policy
+// resource for a bucket that already has a policy, and deleting a policy
+// resource removes the bucket's policy. A policy that moved to another
+// logical id when the config changed would fail the deploy that moved it.
+describe('a bucket\'s policy is one resource for the life of the stack', () => {
+  it('a storage bucket\'s policy keeps its logical id when CloudFront starts or stops serving it', () => {
+    const served = generate(withStorage({ public: { website: true }, docs: { website: true } })).template
+    const plain = generate(withStorage({ public: { website: true }, docs: {} })).template
+    const docs = bucketId(served, 'my-app-production-docs')
+    expect(bucketId(plain, 'my-app-production-docs')).toBe(docs)
+
+    // Served: the CloudFront grant and the deny. Not served: the deny alone.
+    expect(policyIdsFor(served, docs)).toEqual([`${docs}CloudFrontPolicy`])
+    expect(policyIdsFor(plain, docs)).toEqual([`${docs}CloudFrontPolicy`])
+    expect(sids(served, `${docs}CloudFrontPolicy`)).toEqual(['AllowCloudFrontServicePrincipal', 'DenyInsecureTransport'])
+    expect(sids(plain, `${docs}CloudFrontPolicy`)).toEqual(['DenyInsecureTransport'])
+  })
+
+  it('the deploy bucket\'s policy is named for the bucket', () => {
+    const { template } = generate(app)
+    const deploy = bucketId(template, 'my-app-production-deploy')
+    expect(policyIdsFor(template, deploy)).toEqual([`${deploy}Policy`])
+  })
+})
+
+describe('storage.<name>.policy', () => {
+  const vendor = {
+    Sid: 'VendorRead',
+    Effect: 'Allow',
+    Principal: { AWS: 'arn:aws:iam::111122223333:root' },
+    Action: 's3:GetObject',
+    Resource: 'arn:aws:s3:::my-app-production-uploads/*',
+  }
+
+  it('adds the project\'s statements to the bucket\'s one policy, beside the deny', () => {
+    const { template } = generate(withStorage({ public: { website: true }, uploads: { policy: [vendor] } }))
+    const uploads = bucketId(template, 'my-app-production-uploads')
+    const [policyId] = policyIdsFor(template, uploads)
+    expect(policyIdsFor(template, uploads)).toHaveLength(1)
+    expect(template.Resources[policyId].Properties.PolicyDocument.Statement.slice(0, 1)).toEqual([vendor])
+    expect(sids(template, policyId)).toEqual(['VendorRead', 'DenyInsecureTransport'])
+  })
+
+  it('adds them beside the CloudFront grant on a bucket CloudFront serves', () => {
+    const { template } = generate(withStorage({ public: { website: true, policy: [vendor] } }))
+    const site = bucketId(template, 'my-app-production-public')
+    expect(policyIdsFor(template, site)).toHaveLength(1)
+    expect(sids(template, policyIdsFor(template, site)[0])).toEqual(['AllowCloudFrontServicePrincipal', 'VendorRead', 'DenyInsecureTransport'])
+  })
+
+  it('adds no policy statements when the project names none', () => {
+    const { template } = generate(withStorage({ public: { website: true }, uploads: { policy: [] } }))
+    const uploads = bucketId(template, 'my-app-production-uploads')
+    expect(sids(template, policyIdsFor(template, uploads)[0])).toEqual(['DenyInsecureTransport'])
   })
 })

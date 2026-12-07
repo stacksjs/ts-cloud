@@ -14,6 +14,15 @@
  * answers anonymous requests, so a bucket with a website configuration that
  * the public cannot read (the ones behind CloudFront, read through origin
  * access control over HTTPS) is not served from it and does get the deny.
+ *
+ * A bucket has one policy, and CloudFormation holds a template to that: it
+ * refuses to create a policy resource for a bucket that already has a policy
+ * ("The bucket policy already exists on bucket ..."), and deleting a policy
+ * resource removes the bucket's policy. So the logical id that owns a
+ * bucket's policy must stay the same for the life of the stack. The pass
+ * adds to the policy resource a bucket already has, and a generator that
+ * writes a policy for a bucket only some of the time names the id the pass
+ * uses the rest of the time (`policyLogicalId`), so both are one resource.
  */
 import type { CloudFormationResource } from '@ts-cloud/aws-types'
 
@@ -70,7 +79,9 @@ const statementsOf = (policy: PolicyDocument | null | undefined): Array<Record<s
  * returned with it replaced, so a changed bucket name cannot leave a stale
  * copy behind. `null` (no policy yet) gives a policy of that one statement.
  */
-export function withTlsOnly(policy: PolicyDocument | null | undefined, bucketName: string): PolicyDocument & { Version: string, Statement: Array<Record<string, unknown>> } {
+export function withTlsOnly(given: object | null | undefined, bucketName: string): PolicyDocument & { Version: string, Statement: Array<Record<string, unknown>> } {
+  // The S3 client hands a policy back as a plain object.
+  const policy = given as PolicyDocument | null | undefined
   return {
     ...policy,
     Version: policy?.Version ?? '2012-10-17',
@@ -117,42 +128,100 @@ function policyIsFor(policy: CloudFormationResource, logicalId: string, bucketNa
   return typeof target === 'string' && target === bucketName
 }
 
+/** The policy resource a template already has for the bucket with this logical id. */
+function policyOf(resources: Record<string, CloudFormationResource>, bucketLogicalId: string): CloudFormationResource | undefined {
+  const bucketName = (resources[bucketLogicalId]?.Properties as { BucketName?: unknown } | undefined)?.BucketName
+  return Object.values(resources).find(resource => resource.Type === 'AWS::S3::BucketPolicy' && policyIsFor(resource, bucketLogicalId, bucketName))
+}
+
+/** A policy resource's document, given one when it has none. */
+function documentOf(policy: CloudFormationResource): PolicyDocument {
+  const properties = (policy.Properties ??= {}) as { PolicyDocument?: PolicyDocument }
+  return (properties.PolicyDocument ??= { Version: '2012-10-17' })
+}
+
+/** The logical id a bucket's policy resource gets when nothing names another. */
+export const bucketPolicyLogicalId = (bucketLogicalId: string): string => `${bucketLogicalId}Policy`
+
+/**
+ * The policy resource of a bucket in a template's resources: the one it
+ * already has, whatever its logical id, or a new one under `policyLogicalId`.
+ *
+ * @throws when `policyLogicalId` is taken by a resource that is not this
+ *   bucket's policy, rather than write over it.
+ */
+export function bucketPolicyIn(
+  resources: Record<string, CloudFormationResource>,
+  bucketLogicalId: string,
+  policyLogicalId: string = bucketPolicyLogicalId(bucketLogicalId),
+): CloudFormationResource {
+  const existing = policyOf(resources, bucketLogicalId)
+  if (existing) return existing
+  if (resources[policyLogicalId])
+    throw new Error(`Cannot add a bucket policy for ${bucketLogicalId} as ${policyLogicalId}: the template already has a resource with that logical id (${resources[policyLogicalId].Type}).`)
+  const policy = {
+    Type: 'AWS::S3::BucketPolicy',
+    Properties: {
+      Bucket: { Ref: bucketLogicalId },
+      PolicyDocument: { Version: '2012-10-17', Statement: [] },
+    },
+  } as CloudFormationResource
+  resources[policyLogicalId] = policy
+  return policy
+}
+
+/**
+ * Add statements to a bucket's policy in a template's resources, beside the
+ * ones it has. The policy resource is found or made as `bucketPolicyIn` does.
+ */
+export function addBucketPolicyStatements(
+  resources: Record<string, CloudFormationResource>,
+  bucketLogicalId: string,
+  statements: Array<Record<string, unknown>>,
+  policyLogicalId?: string,
+): void {
+  if (statements.length === 0) return
+  const document = documentOf(bucketPolicyIn(resources, bucketLogicalId, policyLogicalId))
+  document.Statement = [...statementsOf(document), ...statements]
+}
+
+export interface TlsOnlyOptions {
+  /**
+   * The logical id of the policy resource added for a bucket that has none,
+   * from the bucket's logical id. Name the id a generator uses when it writes
+   * a policy for that bucket itself, so the bucket's policy is one resource
+   * whichever of the two wrote it.
+   * @default bucketPolicyLogicalId
+   */
+  policyLogicalId?: (bucketLogicalId: string) => string
+}
+
 /**
  * Put the TLS-only statement on every `AWS::S3::Bucket` in a template's
  * resources. A bucket that already has a policy resource gets the statement
- * added to it, since S3 keeps one policy per bucket and a second resource
- * would overwrite the first; a bucket with none gets a policy of its own,
- * `<logicalId>TlsOnlyPolicy`. Running it twice changes nothing more.
+ * added to it; a bucket with none gets a policy resource of its own, named
+ * by `policyLogicalId`. Running it twice changes nothing more.
  */
-export function requireTlsOnBuckets(resources: Record<string, CloudFormationResource>): TlsOnlyBuckets {
+export function requireTlsOnBuckets(resources: Record<string, CloudFormationResource>, options: TlsOnlyOptions = {}): TlsOnlyBuckets {
   const secured: string[] = []
   const websiteEndpoint: string[] = []
-  const policies = Object.values(resources).filter(resource => resource.Type === 'AWS::S3::BucketPolicy')
+  const policyLogicalId = options.policyLogicalId ?? bucketPolicyLogicalId
 
   for (const [logicalId, resource] of Object.entries(resources)) {
     if (resource.Type !== 'AWS::S3::Bucket') continue
-    const properties = (resource.Properties ?? {}) as { BucketName?: unknown, WebsiteConfiguration?: unknown, PublicAccessBlockConfiguration?: unknown }
-    const existing = policies.find(policy => policyIsFor(policy, logicalId, properties.BucketName))
+    const properties = (resource.Properties ?? {}) as { WebsiteConfiguration?: unknown, PublicAccessBlockConfiguration?: unknown }
+    const existing = policyOf(resources, logicalId)
     if (servedFromWebsiteEndpoint(properties, (existing?.Properties as { PolicyDocument?: PolicyDocument } | undefined)?.PolicyDocument)) {
       websiteEndpoint.push(logicalId)
       continue
     }
 
     const arn = { 'Fn::GetAtt': [logicalId, 'Arn'] }
-    const statement = tlsOnlyStatement(arn, { 'Fn::Join': ['', [arn, '/*']] })
-    if (existing) {
-      const document = ((existing.Properties as { PolicyDocument?: PolicyDocument }).PolicyDocument ??= { Version: '2012-10-17' })
-      document.Statement = [...statementsOf(document).filter(entry => entry.Sid !== TLS_ONLY_SID), statement]
-    }
-    else {
-      resources[`${logicalId}TlsOnlyPolicy`] = {
-        Type: 'AWS::S3::BucketPolicy',
-        Properties: {
-          Bucket: { Ref: logicalId },
-          PolicyDocument: { Version: '2012-10-17', Statement: [statement] },
-        },
-      } as CloudFormationResource
-    }
+    const document = documentOf(existing ?? bucketPolicyIn(resources, logicalId, policyLogicalId(logicalId)))
+    document.Statement = [
+      ...statementsOf(document).filter(entry => entry.Sid !== TLS_ONLY_SID),
+      tlsOnlyStatement(arn, { 'Fn::Join': ['', [arn, '/*']] }),
+    ]
     secured.push(logicalId)
   }
 

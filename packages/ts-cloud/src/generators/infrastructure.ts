@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -312,6 +312,17 @@ export class InfrastructureGenerator {
     return generateLogicalId(this.storageBucketName(slug, env, name))
   }
 
+  /**
+   * The logical id of a storage bucket's policy. One id for the life of the
+   * bucket: S3 keeps one policy per bucket, CloudFormation refuses to create
+   * a second policy resource for it, and deleting a policy resource removes
+   * the bucket's policy. The name is the one the CloudFront grant shipped
+   * under, so stacks that already have it keep it.
+   */
+  private storageBucketPolicyLogicalId(bucketLogicalId: string): string {
+    return `${bucketLogicalId}CloudFrontPolicy`
+  }
+
   private pathMountRewriteFunctionCode(mountPath: string, rewriteStyle: 'directory' | 'flat' = 'directory'): string {
     return `function handler(event) { var request = event.request; var prefix = ${JSON.stringify(mountPath)}; var rewriteStyle = ${JSON.stringify(rewriteStyle)}; var uri = request.uri; if (uri === prefix) { uri = '/'; } else if (uri.indexOf(prefix + '/') === 0) { uri = uri.substring(prefix.length); } if (uri === '' || uri === '/') { request.uri = '/index.html'; return request; } if (uri.endsWith('/')) { request.uri = uri + 'index.html'; return request; } var lastSegment = uri.substring(uri.lastIndexOf('/') + 1); if (lastSegment.indexOf('.') === -1) { request.uri = rewriteStyle === 'flat' ? uri + '.html' : uri + '/index.html'; return request; } request.uri = uri; return request; }`
   }
@@ -387,10 +398,26 @@ export class InfrastructureGenerator {
       this.builder.addMetadata(STORAGE_FAILOVER_METADATA_KEY, this.storageFailoverReplicas)
     }
 
+    // A bucket has one policy, and CloudFormation will not create a policy
+    // resource for a bucket that already has one, so the logical id that owns
+    // a storage bucket's policy is the same whatever is in it: the id its
+    // CloudFront grant has always had. Turning `website` on or off later then
+    // updates that one resource in place.
+    const storagePolicyIds = new Map<string, string>()
+    for (const [name, storageConfig] of Object.entries(this.mergedConfig.infrastructure?.storage ?? {})) {
+      const bucketLogicalId = this.storageBucketLogicalId(slug, env, name)
+      if (this.builder.getResources()[bucketLogicalId]?.Type !== 'AWS::S3::Bucket') continue
+      storagePolicyIds.set(bucketLogicalId, this.storageBucketPolicyLogicalId(bucketLogicalId))
+      // Statements the project adds to the bucket's policy (`storage.<name>.policy`).
+      addBucketPolicyStatements(this.builder.getResources(), bucketLogicalId, storageConfig.policy ?? [], storagePolicyIds.get(bucketLogicalId))
+    }
+
     // Every bucket in the stack refuses a request made without TLS. It runs
     // last, over whatever the steps above emitted, so a bucket added by any
     // of them is covered without its author having to remember.
-    this.tlsOnlyBuckets = requireTlsOnBuckets(this.builder.getResources())
+    this.tlsOnlyBuckets = requireTlsOnBuckets(this.builder.getResources(), {
+      policyLogicalId: bucketLogicalId => storagePolicyIds.get(bucketLogicalId) ?? `${bucketLogicalId}Policy`,
+    })
 
     // Apply global tags if specified
     if (this.config.tags) {
@@ -1899,7 +1926,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           this.builder.addResource(distLogicalId, distribution)
 
           // S3 Bucket Policy - allow CloudFront OAC to read objects
-          const policyLogicalId = `${logicalId}CloudFrontPolicy`
+          const policyLogicalId = this.storageBucketPolicyLogicalId(logicalId)
           this.builder.addResource(policyLogicalId, {
             Type: 'AWS::S3::BucketPolicy',
             DependsOn: [logicalId, distLogicalId],
@@ -1931,7 +1958,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
 
           if (this.shouldRouteStorageBucketToCompute(name, storageConfig)) {
             for (const mountedBucket of pathMountedWebsiteBuckets) {
-              const mountedPolicyLogicalId = `${mountedBucket.logicalId}CloudFrontPolicy`
+              const mountedPolicyLogicalId = this.storageBucketPolicyLogicalId(mountedBucket.logicalId)
               this.builder.addResource(mountedPolicyLogicalId, {
                 Type: 'AWS::S3::BucketPolicy',
                 DependsOn: [mountedBucket.logicalId, distLogicalId],
