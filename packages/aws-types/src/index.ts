@@ -73,6 +73,7 @@ export interface S3Bucket extends CloudFormationResource {
           SSEAlgorithm: 'AES256' | 'aws:kms'
           KMSMasterKeyID?: string
         }
+        BucketKeyEnabled?: boolean
       }>
     }
     VersioningConfiguration?: {

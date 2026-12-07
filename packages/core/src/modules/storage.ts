@@ -13,11 +13,28 @@ export interface BucketOptions {
   public?: boolean
   versioning?: boolean
   website?: boolean
-  encryption?: boolean
+  /**
+   * How objects are encrypted at rest. `true` (the default) is SSE-S3, with
+   * keys S3 owns. `'kms'` is SSE-KMS: the AWS managed key `aws/s3`, or the
+   * customer managed key `kmsKeyArn` names. `false` writes no encryption
+   * rule, which leaves S3's own default (SSE-S3) in place.
+   */
+  encryption?: boolean | 'kms'
+  /** ARN of the customer managed KMS key to encrypt with. Needs `encryption: 'kms'`. */
+  kmsKeyArn?: string
+  /** Keep the bucket, and what it holds, when its stack is deleted or an update replaces it. */
+  retain?: boolean
   intelligentTiering?: boolean
   cors?: CorsRule[]
   lifecycleRules?: LifecycleRule[]
 }
+
+/**
+ * A KMS key's ARN. Only the ARN will do: an IAM policy statement cannot name
+ * a key by its id or an alias, and the roles that use the bucket are granted
+ * the key by the same value.
+ */
+const KMS_KEY_ARN = /^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key\/[\w-]+$/
 
 export interface CorsRule {
   allowedOrigins: string[]
@@ -84,6 +101,8 @@ export class Storage {
       versioning = false,
       website = false,
       encryption = true,
+      kmsKeyArn,
+      retain = false,
       intelligentTiering = false,
       cors,
       lifecycleRules,
@@ -100,6 +119,15 @@ export class Storage {
 
     const logicalId = generateLogicalId(resourceName)
 
+    if (kmsKeyArn !== undefined && encryption !== 'kms')
+      throw new Error(`Bucket ${resourceName}: kmsKeyArn names a KMS key, but the bucket is not KMS-encrypted. Set encryption: 'kms' beside it.`)
+    if (kmsKeyArn !== undefined && !KMS_KEY_ARN.test(kmsKeyArn))
+      throw new Error(`Bucket ${resourceName}: kmsKeyArn must be a KMS key's ARN (arn:aws:kms:<region>:<account>:key/<id>), not a key id or an alias. Got ${JSON.stringify(kmsKeyArn)}.`)
+    // An anonymous request carries no identity KMS could authorise, so
+    // nothing in a public bucket encrypted this way could be read.
+    if (encryption === 'kms' && isPublic)
+      throw new Error(`Bucket ${resourceName}: a public bucket cannot be KMS-encrypted, since an anonymous request cannot use a KMS key. Keep encryption: true (SSE-S3) on it.`)
+
     const bucket: S3Bucket = {
       Type: 'AWS::S3::Bucket',
       Properties: {
@@ -107,8 +135,28 @@ export class Storage {
       },
     }
 
+    // A bucket of logs or backups outlives the stack that made it.
+    if (retain) {
+      bucket.DeletionPolicy = 'Retain'
+      bucket.UpdateReplacePolicy = 'Retain'
+    }
+
     // Configure encryption
-    if (encryption) {
+    if (encryption === 'kms') {
+      bucket.Properties!.BucketEncryption = {
+        ServerSideEncryptionConfiguration: [
+          {
+            ServerSideEncryptionByDefault: {
+              SSEAlgorithm: 'aws:kms',
+              // No key named: S3 uses the account's AWS managed key, aws/s3.
+              ...(kmsKeyArn ? { KMSMasterKeyID: kmsKeyArn } : {}),
+            },
+            // One data key per bucket instead of a KMS request per object.
+            BucketKeyEnabled: true,
+          },
+        ],
+      }
+    } else if (encryption) {
       bucket.Properties!.BucketEncryption = {
         ServerSideEncryptionConfiguration: [
           {

@@ -96,6 +96,78 @@ describe('Storage Module', () => {
     })
   })
 
+  // stacksjs/stacks#3624: a bucket of logs can be encrypted under a KMS key
+  // and kept when its stack goes.
+  describe('createBucket encryption at rest', () => {
+    const logs = { name: 'logs', slug: 'my-app', environment: 'production' as const }
+    const keyArn = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+    const rules = (options: Parameters<typeof Storage.createBucket>[0]) =>
+      Storage.createBucket(options).bucket.Properties?.BucketEncryption?.ServerSideEncryptionConfiguration
+
+    it('is SSE-S3 unless asked otherwise', () => {
+      expect(rules(logs)).toEqual([{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }])
+      expect(rules({ ...logs, encryption: true })).toEqual([{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }])
+    })
+
+    it('is SSE-KMS under the AWS managed key when no key is named, with a bucket key', () => {
+      expect(rules({ ...logs, encryption: 'kms' })).toEqual([
+        { ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms' }, BucketKeyEnabled: true },
+      ])
+    })
+
+    it('is SSE-KMS under the customer managed key that is named', () => {
+      expect(rules({ ...logs, encryption: 'kms', kmsKeyArn: keyArn })).toEqual([
+        { ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: keyArn }, BucketKeyEnabled: true },
+      ])
+    })
+
+    it.each([
+      'arn:aws:kms:eu-west-1:111122223333:key/mrk-1234abcd12ab34cd56ef1234567890ab',
+      'arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab',
+    ])('takes the key ARN %s', (arn) => {
+      expect(rules({ ...logs, encryption: 'kms', kmsKeyArn: arn })?.[0].ServerSideEncryptionByDefault.KMSMasterKeyID).toBe(arn)
+    })
+
+    it.each([
+      '1234abcd-12ab-34cd-56ef-1234567890ab',
+      'alias/my-app',
+      'arn:aws:kms:us-east-1:111122223333:alias/my-app',
+      'arn:aws:s3:::my-app-production-s3-logs',
+    ])('refuses %s, which is not a key ARN', (value) => {
+      expect(() => Storage.createBucket({ ...logs, encryption: 'kms', kmsKeyArn: value })).toThrow(
+        `Bucket my-app-production-s3-logs: kmsKeyArn must be a KMS key's ARN (arn:aws:kms:<region>:<account>:key/<id>), not a key id or an alias. Got ${JSON.stringify(value)}.`,
+      )
+    })
+
+    it.each([undefined, true, false] as const)('refuses a key named for a bucket that would not use it (encryption: %p)', (encryption) => {
+      expect(() => Storage.createBucket({ ...logs, encryption, kmsKeyArn: keyArn })).toThrow(
+        'Bucket my-app-production-s3-logs: kmsKeyArn names a KMS key, but the bucket is not KMS-encrypted. Set encryption: \'kms\' beside it.',
+      )
+    })
+
+    it('refuses KMS on a public bucket, which nobody could then read', () => {
+      expect(() => Storage.createBucket({ ...logs, public: true, encryption: 'kms' })).toThrow(
+        'Bucket my-app-production-s3-logs: a public bucket cannot be KMS-encrypted, since an anonymous request cannot use a KMS key. Keep encryption: true (SSE-S3) on it.',
+      )
+    })
+  })
+
+  describe('createBucket retain', () => {
+    const logs = { name: 'logs', slug: 'my-app', environment: 'production' as const }
+
+    it('keeps the bucket when the stack is deleted and when an update replaces it', () => {
+      const { bucket } = Storage.createBucket({ ...logs, retain: true })
+      expect([bucket.DeletionPolicy, bucket.UpdateReplacePolicy]).toEqual(['Retain', 'Retain'])
+    })
+
+    it('is off unless asked for', () => {
+      for (const options of [logs, { ...logs, retain: false }]) {
+        const { bucket } = Storage.createBucket(options)
+        expect([bucket.DeletionPolicy, bucket.UpdateReplacePolicy]).toEqual([undefined, undefined])
+      }
+    })
+  })
+
   describe('enableVersioning', () => {
     it('should enable versioning on existing bucket', () => {
       const { bucket } = Storage.createBucket({
