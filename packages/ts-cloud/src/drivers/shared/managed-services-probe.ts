@@ -19,6 +19,7 @@
  */
 import type { ComputeServicesConfig } from '@ts-cloud/core'
 import { pantryEnvActivation } from './package-manager'
+import { buildGuardianPingCheck, GUARDIAN_DEFAULT_SOCKET, resolveGuardianService } from './guardian-provision'
 
 /** How to recognize each on-box service the config can declare. */
 const SERVICE_PROBES: Record<string, { port: number; binaries: string[] }> = {
@@ -33,6 +34,8 @@ const SERVICE_PROBES: Record<string, { port: number; binaries: string[] }> = {
   typesense: { port: 8108, binaries: ['typesense-server'] },
   // Apps reach Vitess through vtgate, never the tablet's mysqld.
   vitess: { port: 15306, binaries: ['vtgate'] },
+  // Guardian anti-malware daemon (`zavd`), probed by PING on its Unix socket or TCP port.
+  guardian: { port: 3310, binaries: ['zavd', 'zav'] },
 }
 
 /** Marker prefix the probe prints, one line per service. */
@@ -81,7 +84,15 @@ export function buildManagedServicesProbeScript(names: readonly string[], servic
     '}',
     ...names
       .filter(name => SERVICE_PROBES[name])
-      .map(name => `ts_cloud_probe ${name} ${name === 'typesense' && services?.typesense ? services.typesense.port ?? 8108 : SERVICE_PROBES[name].port} ${SERVICE_PROBES[name].binaries.join(' ')}`),
+      .map((name) => {
+        if (name === 'guardian') {
+          const resolved = resolveGuardianService(services?.guardian)
+          const sock = resolved?.socketPath ?? GUARDIAN_DEFAULT_SOCKET
+          const port = resolved?.tcpPort ?? SERVICE_PROBES.guardian.port
+          return `if ${buildGuardianPingCheck(sock)}; then echo "${MARKER}guardian:present"; else ts_cloud_probe guardian ${port} ${SERVICE_PROBES.guardian.binaries.join(' ')}; fi`
+        }
+        return `ts_cloud_probe ${name} ${name === 'typesense' && services?.typesense ? services.typesense.port ?? 8108 : SERVICE_PROBES[name].port} ${SERVICE_PROBES[name].binaries.join(' ')}`
+      }),
     'exit 0',
   ]
 }

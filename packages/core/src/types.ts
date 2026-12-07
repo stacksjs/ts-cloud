@@ -4813,6 +4813,34 @@ export interface TypesenseServiceConfig {
   flags?: Record<string, string | number | boolean>
 }
 
+/**
+ * On-box Guardian anti-malware daemon (`zavd`). See {@link ComputeServicesConfig.guardian}.
+ */
+export interface GuardianServiceConfig {
+  /** Pinned `zig-utils/zig-anti-virus` release version (e.g. `'0.5.0'`). @default '0.5.0' */
+  version?: string
+  /** Shared Unix socket path reachable by tenant units. @default '/run/zav/zavd.sock' */
+  socketPath?: string
+  /** Shared POSIX group owning the Unix socket. @default 'zav' */
+  socketGroup?: string
+  /** Optional loopback TCP port for clients that only speak TCP (disabled by default). */
+  tcpPort?: number
+  /** Loopback bind address when `tcpPort` is enabled (`'127.0.0.1'` or `'::1'`). @default '127.0.0.1' */
+  tcpAddr?: string
+  /** Worker threads for `zavd` (1..64). @default 8 */
+  maxThreads?: number
+  /** Hard systemd `MemoryMax` ceiling sized to `zavd`'s measured footprint. @default '128M' */
+  memoryMax?: string
+  /** Soft systemd `MemoryHigh` ceiling. @default '96M' */
+  memoryHigh?: string
+  /** systemd `OnCalendar` schedule for out-of-process signature updates. @default 'hourly' */
+  updateSchedule?: string
+  /** Allow unsigned local or development `.zavdb` databases. @default false */
+  allowUnsigned?: boolean
+  /** Tenant POSIX usernames added to `socketGroup` so their units can connect to `socketPath`. */
+  tenantUsers?: string[]
+}
+
 export interface ComputeServicesConfig {
   /**
    * Provision Vitess on this box.
@@ -4837,6 +4865,12 @@ export interface ComputeServicesConfig {
   meilisearch?: boolean | { version?: string }
   /** Persistent authenticated search, with no development/default administrator key. */
   typesense?: false | TypesenseServiceConfig
+  /**
+   * Provision the **Guardian** anti-malware daemon (`zavd`) on this box with a
+   * small `MemoryMax` ceiling, an out-of-process signature update timer, and a
+   * shared Unix socket reachable by tenant units.
+   */
+  guardian?: boolean | GuardianServiceConfig
 
   /**
    * Provision the **mail server** on this box - `mail`, the Zig SMTP/IMAP

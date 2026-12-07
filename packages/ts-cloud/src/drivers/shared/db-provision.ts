@@ -17,6 +17,7 @@ import { buildMailProvisionScript } from './mail-provision'
 import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
 import { buildVitessProvisionScript } from './vitess-provision'
 import { buildTypesenseProvisionScript } from './typesense-provision'
+import { buildGuardianProvisionScript } from './guardian-provision'
 
 /**
  * Engines whose APP DATABASE is always administered off-box.
@@ -229,7 +230,8 @@ export function buildServicesProvisionScript(
   // in production and in a preview — see `resolveMailService`.
   const mail = options.mail ? buildMailProvisionScript(options.mail) : []
   const typesense = buildTypesenseProvisionScript(services.typesense, options)
-  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense]
+  const guardian = buildGuardianProvisionScript(services.guardian)
+  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense, ...guardian]
   return [
     ...(enabled(services.postgres) ? buildPostgresMajorGuardScript(managedPostgresVersion(services)) : []),
     ...buildPantryInstallScript(plan.packages),
@@ -237,6 +239,7 @@ export function buildServicesProvisionScript(
     ...vitess,
     ...mail,
     ...typesense,
+    ...guardian,
   ]
 }
 
