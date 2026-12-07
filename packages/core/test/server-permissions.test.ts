@@ -3,7 +3,8 @@
  * identities and parameters, and nothing on `*`.
  */
 import { describe, expect, it } from 'bun:test'
-import { serverPermissionStatements } from '../src/modules/server-permissions'
+import { Compute } from '../src/modules/compute'
+import { serverPermissionStatements, SSM_AGENT_POLICY_ARN } from '../src/modules/server-permissions'
 
 const keyArn = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
 const sub = (value: string) => ({ 'Fn::Sub': value })
@@ -133,5 +134,53 @@ describe('serverPermissionStatements', () => {
     expect(() => serverPermissionStatements({ bucketKeyArns: [value] })).toThrow(
       `Server permissions: ${JSON.stringify(value)} is not a KMS key's ARN (arn:aws:kms:<region>:<account>:key/<id>).`,
     )
+  })
+})
+
+describe('the role of a server built by createServerModeStack', () => {
+  const server = (permissions?: Parameters<typeof serverPermissionStatements>[0]) => {
+    const stack = Compute.createServerModeStack({ slug: 'my-app', environment: 'production', vpcId: 'vpc-1', subnetId: 'subnet-1', permissions })
+    return stack.instanceRole.Properties
+  }
+
+  it('carries the agent policies and nothing else when no permissions are given', () => {
+    const role = server()
+    expect(role.ManagedPolicyArns).toEqual([SSM_AGENT_POLICY_ARN, 'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy'])
+    expect(role.Policies).toBeUndefined()
+  })
+
+  it('runs the Systems Manager agent without the policy that reads every parameter', () => {
+    // AmazonSSMManagedInstanceCore allows ssm:GetParameter(s) on `*`.
+    expect(SSM_AGENT_POLICY_ARN).toBe('arn:aws:iam::aws:policy/AmazonSSMManagedEC2InstanceDefaultPolicy')
+    expect(server({ buckets: ['uploads'] }).ManagedPolicyArns).not.toContain('arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
+  })
+
+  it('holds the permissions it is given in one inline policy', () => {
+    const permissions = { buckets: ['my-app-production-uploads'], emailIdentities: ['example.com'], parameterPaths: ['/my-app/production'] }
+    expect(server(permissions).Policies).toEqual([{
+      PolicyName: 'StacksServerPermissions',
+      PolicyDocument: { Version: '2012-10-17', Statement: serverPermissionStatements(permissions) },
+    }])
+  })
+
+  it('is given its permissions through the web and worker presets too', () => {
+    const permissions = { buckets: ['my-app-production-uploads'] }
+    const at = { slug: 'my-app', environment: 'production' as const, vpcId: 'vpc-1', subnetId: 'subnet-1', keyName: 'my-app' }
+    const expected = [{ PolicyName: 'StacksServerPermissions', PolicyDocument: { Version: '2012-10-17' as const, Statement: serverPermissionStatements(permissions) } }]
+    expect(Compute.ServerMode.webServer({ ...at, domain: 'example.com', permissions }).instanceRole.Properties.Policies).toEqual(expected)
+    expect(Compute.ServerMode.workerServer({ ...at, permissions }).instanceRole.Properties.Policies).toEqual(expected)
+    expect(Compute.ServerMode.webServer({ ...at, domain: 'example.com' }).instanceRole.Properties.Policies).toBeUndefined()
+    expect(Compute.ServerMode.cacheServer(at).instanceRole.Properties.Policies).toBeUndefined()
+  })
+
+  it('names a resource in every statement: none is on `*`', () => {
+    const role = server({ buckets: ['uploads'], bucketKeyArns: [keyArn], emailIdentities: ['example.com'], emailConfigurationSets: ['main'], parameterPaths: ['/my-app/production'] })
+    const statements = role.Policies!.flatMap(policy => policy.PolicyDocument.Statement)
+    expect(statements).toHaveLength(5)
+    for (const statement of statements) {
+      const resources = [statement.Resource].flat()
+      expect(resources.length).toBeGreaterThan(0)
+      expect([statement.Sid, resources.includes('*')]).toEqual([statement.Sid, false])
+    }
   })
 })

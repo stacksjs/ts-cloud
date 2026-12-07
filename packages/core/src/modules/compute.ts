@@ -1,7 +1,9 @@
 import type { ApplicationLoadBalancer, AutoScalingGroup, AutoScalingLaunchConfiguration, AutoScalingScalingPolicy, EC2Instance, EC2SecurityGroup, ECSCluster, ECSService, ECSTaskDefinition, IAMRole, LambdaFunction, Listener, TargetGroup } from '@ts-cloud/aws-types'
 import type { EnvironmentType } from '../types'
+import type { ServerPermissions } from './server-permissions'
 import { Fn } from '../intrinsic-functions'
 import { generateLogicalId, generateResourceName } from '../resource-naming'
+import { serverPermissionStatements, SSM_AGENT_POLICY_ARN } from './server-permissions'
 
 /**
  * The metadata options every instance this module builds is launched with:
@@ -3267,6 +3269,13 @@ ufw --force enable
     allowedPorts?: number[]
     volumeSize?: number
     volumeType?: 'gp2' | 'gp3' | 'io1' | 'io2'
+    /**
+     * What the server's role may do beyond running the Systems Manager and
+     * CloudWatch agents: the buckets, mail identities and parameters that
+     * are the app's own, and any statements added to them. Nothing when
+     * omitted.
+     */
+    permissions?: ServerPermissions
   }): {
     instance: EC2Instance
     securityGroup: EC2SecurityGroup
@@ -3302,6 +3311,7 @@ ufw --force enable
       allowedPorts = [22, 80, 443],
       volumeSize = 20,
       volumeType = 'gp3',
+      permissions,
     } = options
 
     const resources: Record<string, any> = {}
@@ -3342,6 +3352,12 @@ ufw --force enable
     const roleResourceName = generateResourceName({ slug, environment, resourceType: 'server-role' })
     const roleLogicalId = generateLogicalId(roleResourceName)
 
+    // What the app on the server may reach: its own buckets, mail identities
+    // and parameters, and nothing when none are named. The role used to
+    // allow S3, SES, Route 53 and Parameter Store actions on every resource
+    // in the account (stacksjs/stacks#3624).
+    const appStatements = serverPermissionStatements(permissions)
+
     const instanceRole: IAMRole = {
       Type: 'AWS::IAM::Role',
       Properties: {
@@ -3357,51 +3373,21 @@ ufw --force enable
           ],
         },
         ManagedPolicyArns: [
-          'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore',
+          // The agent's permissions without AmazonSSMManagedInstanceCore's
+          // read of every parameter in the account.
+          SSM_AGENT_POLICY_ARN,
           'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy',
         ],
-        Policies: [
-          {
-            PolicyName: 'StacksServerPermissions',
-            PolicyDocument: {
-              Version: '2012-10-17',
-              Statement: [
+        ...(appStatements.length > 0
+          ? {
+              Policies: [
                 {
-                  Effect: 'Allow',
-                  Action: [
-                    'ses:SendEmail',
-                    'ses:SendRawEmail',
-                    'ses:SendBulkEmail',
-                    'ses:VerifyDomainIdentity',
-                    'ses:VerifyDomainDkim',
-                    'ses:GetIdentityDkimAttributes',
-                    'ses:GetIdentityVerificationAttributes',
-                  ],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: ['s3:GetObject', 's3:PutObject', 's3:ListBucket'],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: [
-                    'route53:ChangeResourceRecordSets',
-                    'route53:ListResourceRecordSets',
-                    'route53:GetHostedZone',
-                  ],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                  Resource: '*',
+                  PolicyName: 'StacksServerPermissions',
+                  PolicyDocument: { Version: '2012-10-17', Statement: appStatements },
                 },
               ],
-            },
-          },
-        ],
+            }
+          : {}),
       },
     }
     resources[roleLogicalId] = instanceRole
@@ -3512,6 +3498,8 @@ ufw --force enable
       domain: string
       runtime?: 'bun' | 'node'
       webServer?: 'nginx' | 'caddy'
+      /** What the app on the server may reach. Nothing when omitted. */
+      permissions?: ServerPermissions
     }): {
       instance: EC2Instance
       securityGroup: EC2SecurityGroup
@@ -3555,6 +3543,8 @@ ufw --force enable
       keyName: string
       runtime?: 'bun' | 'node'
       installRedis?: boolean
+      /** What the app on the server may reach. Nothing when omitted. */
+      permissions?: ServerPermissions
     }): {
       instance: EC2Instance
       securityGroup: EC2SecurityGroup
