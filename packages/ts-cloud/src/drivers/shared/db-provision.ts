@@ -91,11 +91,11 @@ interface ServicePlan {
 /**
  * The PostgreSQL and Redis releases a box installs when `managedServices` names
  * none. Unpinned, Pantry would hand each box the newest release it publishes,
- * so a box provisioned later could run a newer major than the ones before it
- * (Pantry already publishes a PostgreSQL 19 build). These are the releases
- * ts-cloud is tested against, with builds for both linux architectures.
+ * so a box provisioned later could run a newer major than the ones before it.
+ * These are the releases ts-cloud is tested against, with builds for both
+ * linux architectures.
  */
-export const DEFAULT_POSTGRES_VERSION = '18.7'
+export const DEFAULT_POSTGRES_VERSION = '19.0'
 export const DEFAULT_REDIS_VERSION = '8.12.0'
 
 const EXACT_RELEASE = /^\d+\.\d+(?:\.\d+)?$/

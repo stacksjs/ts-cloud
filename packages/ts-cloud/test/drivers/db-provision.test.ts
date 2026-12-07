@@ -26,7 +26,7 @@ describe('buildServicesProvisionScript', () => {
 
   it('installs postgres + meilisearch when requested', () => {
     const script = buildServicesProvisionScript({ postgres: true, meilisearch: { version: '1.6' } }).join('\n')
-    expect(script).toContain("pantry install 'postgresql.org@18.7' 'meilisearch.com'")
+    expect(script).toContain("pantry install 'postgresql.org@19.0' 'meilisearch.com'")
     expect(script).toContain("pantry start 'postgres'")
     expect(script).toContain("pantry start 'meilisearch'")
   })
@@ -38,11 +38,11 @@ describe('buildServicesProvisionScript', () => {
 
 describe('Postgres and Redis version pins', () => {
   it('pins the tested releases by default, so a later box gets the same major', () => {
-    expect(DEFAULT_POSTGRES_VERSION).toBe('18.7')
+    expect(DEFAULT_POSTGRES_VERSION).toBe('19.0')
     expect(DEFAULT_REDIS_VERSION).toBe('8.12.0')
     const script = buildServicesProvisionScript({ postgres: true, redis: true }).join('\n')
-    expect(script).toContain("pantry install 'postgresql.org@18.7' 'redis.io@8.12.0'")
-    expect(managedServicePackages({ postgres: { settings: {} }, redis: {} })).toEqual(['postgresql.org@18.7', 'redis.io@8.12.0'])
+    expect(script).toContain("pantry install 'postgresql.org@19.0' 'redis.io@8.12.0'")
+    expect(managedServicePackages({ postgres: { settings: {} }, redis: {} })).toEqual(['postgresql.org@19.0', 'redis.io@8.12.0'])
   })
 
   it('passes a declared exact release to Pantry and the architecture preflight', () => {

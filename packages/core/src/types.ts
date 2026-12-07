@@ -4923,7 +4923,7 @@ export interface VitessServiceConfig {
  */
 export interface PostgresServiceConfig {
   /**
-   * Exact Pantry release of `postgresql.org` to install (e.g. `'18.7'`).
+   * Exact Pantry release of `postgresql.org` to install (e.g. `'19.0'`).
    * Defaults to the release ts-cloud is tested against, so a box provisioned
    * later gets the same major as the ones before it. A deploy refuses to move
    * an existing box to another major in place and explains the
