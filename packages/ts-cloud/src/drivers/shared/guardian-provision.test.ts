@@ -67,7 +67,7 @@ describe('guardian-provision (P12.01)', () => {
     const resolved = resolveGuardianService({ updateSchedule: '*-*-* 02:00:00' })!
     const { service, timer } = buildGuardianUpdateUnits(resolved)
     expect(service).toContain('Type=oneshot')
-    expect(service).toContain('ExecStart=/usr/local/lib/zav/current/zav update --out /var/lib/zav/current.zavdb --reload-socket /run/zav/zavd.sock')
+    expect(service).toContain('ExecStart=/usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb --reload-socket /run/zav/zavd.sock')
     expect(timer).toContain('OnCalendar=*-*-* 02:00:00')
     expect(timer).toContain('Persistent=true')
   })

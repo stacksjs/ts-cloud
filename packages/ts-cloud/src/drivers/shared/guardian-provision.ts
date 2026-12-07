@@ -1,7 +1,7 @@
 import type { GuardianServiceConfig } from '@ts-cloud/core'
 import { isIP } from 'node:net'
 
-export const GUARDIAN_DEFAULT_VERSION = '0.5.0'
+export const GUARDIAN_DEFAULT_VERSION = '0.5.1'
 export const GUARDIAN_DEFAULT_SOCKET = '/run/zav/zavd.sock'
 export const GUARDIAN_DEFAULT_GROUP = 'zav'
 export const GUARDIAN_DEFAULT_MEMORY_MAX = '128M'
@@ -146,10 +146,12 @@ export function buildGuardianUnit(resolved: ResolvedGuardianService): string {
     'Type=simple',
     'User=zav',
     `Group=${resolved.socketGroup}`,
+    'UMask=0007',
     `RuntimeDirectory=${runtimeDir}`,
     'RuntimeDirectoryMode=0750',
     'StateDirectory=zav',
     'StateDirectoryMode=0750',
+    'WorkingDirectory=/var/lib/zav/spill',
     `ExecStart=/usr/local/lib/zav/current/zavd --db /var/lib/zav/current.zavdb --clamd-conf /etc/zav/clamd.conf${allowUnsignedFlag}`,
     `ExecReload=/bin/sh -c 'printf "zRELOAD\\0" | python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1]); s.sendall(b\\"zRELOAD\\x00\\"); r=s.recv(64); sys.exit(0 if b\\"RELOADING\\" in r else 1)" ${resolved.socketPath}'`,
     `MemoryHigh=${resolved.memoryHigh}`,
@@ -185,7 +187,7 @@ export function buildGuardianUpdateUnits(resolved: ResolvedGuardianService): { s
     // Out-of-process compilation gets its own temporary memory budget so zavd stays under MemoryMax.
     'MemoryHigh=256M',
     'MemoryMax=512M',
-    `ExecStart=/usr/local/lib/zav/current/zav update --out /var/lib/zav/current.zavdb --reload-socket ${resolved.socketPath}`,
+    `ExecStart=/usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb --reload-socket ${resolved.socketPath}`,
     'NoNewPrivileges=yes',
     'PrivateTmp=yes',
     'ProtectSystem=strict',
@@ -261,8 +263,8 @@ export function buildGuardianProvisionScript(config: boolean | GuardianServiceCo
     'case "$TS_CLOUD_ZAV_ARCH" in x86_64|amd64) TS_CLOUD_ZAV_SLUG=linux-x64 ;; aarch64|arm64) TS_CLOUD_ZAV_SLUG=linux-arm64 ;; *) echo "ts-cloud: unsupported architecture for zav: $TS_CLOUD_ZAV_ARCH" >&2; exit 1 ;; esac',
     'TS_CLOUD_ZAV_BASE=/usr/local/lib/zav',
     'TS_CLOUD_ZAV_REL="$TS_CLOUD_ZAV_BASE/releases/$TS_CLOUD_ZAV_VERSION"',
-    'install -d -m 0755 "$TS_CLOUD_ZAV_BASE/releases" /etc/zav /var/lib/zav',
-    'chown zav:"$TS_CLOUD_ZAV_GROUP" /var/lib/zav && chmod 0750 /var/lib/zav',
+    'install -d -m 0755 "$TS_CLOUD_ZAV_BASE/releases" /etc/zav /var/lib/zav /var/lib/zav/feeds /var/lib/zav/spill',
+    'chown -R zav:"$TS_CLOUD_ZAV_GROUP" /var/lib/zav && chmod 0750 /var/lib/zav /var/lib/zav/feeds /var/lib/zav/spill',
     // Download and unpack the pinned release if not already installed.
     'if [ ! -x "$TS_CLOUD_ZAV_REL/zavd" ] || [ ! -x "$TS_CLOUD_ZAV_REL/zav" ]; then',
     '  TS_CLOUD_ZAV_TMP=$(mktemp -d /tmp/ts-cloud-zav.XXXXXX)',
