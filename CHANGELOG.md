@@ -1,3 +1,21 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.162...v0.16.163)
+
+## ✨ Features
+
+- **guardian**: add managed guardian (zavd) service with MemoryMax, socket group, timer, and rollback ([e5828c3](https://github.com/stacksjs/ts-cloud/commit/e5828c3)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#225](https://github.com/stacksjs/ts-cloud/issues/225))
+
+## 🐛 Bug Fixes
+
+- **guardian**: count zavd in commitment report and update clamav assumptions ([1591f6e](https://github.com/stacksjs/ts-cloud/commit/1591f6e)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#226](https://github.com/stacksjs/ts-cloud/issues/226))
+
+## 🔧 Chores
+
+- release v0.16.163 ([6087fce](https://github.com/stacksjs/ts-cloud/commit/6087fce)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.161...v0.16.162)
 
 ## 🐛 Bug Fixes
