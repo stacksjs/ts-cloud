@@ -2,9 +2,9 @@
  * Infrastructure Generator
  * Generates CloudFormation templates from cloud.config.ts using all Phase 2 modules
  */
-import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica } from '@ts-cloud/core'
+import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -20,6 +20,7 @@ export class InfrastructureGenerator {
   private serverEipLogicalIds: Map<string, string> = new Map()
   /** Failover replicas the generated stack depends on, recorded in the template metadata. */
   private storageFailoverReplicas: StorageFailoverReplica[] = []
+  private tlsOnlyBuckets: TlsOnlyBuckets = { secured: [], websiteEndpoint: [] }
 
   constructor(options: GenerationOptions) {
     this.config = options.config
@@ -383,12 +384,26 @@ export class InfrastructureGenerator {
       this.builder.addMetadata(STORAGE_FAILOVER_METADATA_KEY, this.storageFailoverReplicas)
     }
 
+    // Every bucket in the stack refuses a request made without TLS. It runs
+    // last, over whatever the steps above emitted, so a bucket added by any
+    // of them is covered without its author having to remember.
+    this.tlsOnlyBuckets = requireTlsOnBuckets(this.builder.getResources())
+
     // Apply global tags if specified
     if (this.config.tags) {
       this.applyGlobalTags(this.config.tags)
     }
 
     return this
+  }
+
+  /**
+   * Which buckets of the last {@link generate} deny requests made without
+   * TLS, and which were left out because they are served from the S3 website
+   * endpoint, which speaks HTTP only.
+   */
+  getTlsOnlyBuckets(): TlsOnlyBuckets {
+    return { secured: [...this.tlsOnlyBuckets.secured], websiteEndpoint: [...this.tlsOnlyBuckets.websiteEndpoint] }
   }
 
   /**
