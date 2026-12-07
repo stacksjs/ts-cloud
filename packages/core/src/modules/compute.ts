@@ -3,6 +3,21 @@ import type { EnvironmentType } from '../types'
 import { Fn } from '../intrinsic-functions'
 import { generateLogicalId, generateResourceName } from '../resource-naming'
 
+/**
+ * The metadata options every instance this module builds is launched with:
+ * the instance metadata service answers only a request that carries a session
+ * token (IMDSv2). A request forged through the app (SSRF) is a plain GET and
+ * cannot fetch one, so it cannot read the instance role's credentials. The
+ * CIS AWS Foundations benchmark asks for it of every instance.
+ *
+ * The hop limit is left as the instance has it: lowering it to 1 would cut
+ * off a container on the box that uses the instance's role.
+ */
+export const IMDSV2_REQUIRED: Readonly<{ HttpTokens: 'required', HttpEndpoint: 'enabled' }> = Object.freeze({
+  HttpTokens: 'required',
+  HttpEndpoint: 'enabled',
+})
+
 export interface ServerOptions {
   slug: string
   environment: EnvironmentType
@@ -242,6 +257,7 @@ export class Compute {
       Properties: {
         ImageId: imageId,
         InstanceType: instanceType,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         Tags: [
           { Key: 'Name', Value: resourceName },
           { Key: 'Environment', Value: environment },
@@ -989,6 +1005,7 @@ echo "Bun server setup complete!"
       Properties: {
         ImageId: imageId,
         InstanceType: instanceType,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         BlockDeviceMappings: [
           {
             DeviceName: '/dev/xvda',
@@ -1693,6 +1710,7 @@ echo "\${FileSystemId}:/ ${mountPath} efs _netdev,tls,nofail 0 0" >> /etc/fstab
         SubnetId: subnetId,
         SecurityGroupIds: [Fn.Ref(securityGroupLogicalId)] as any,
         IamInstanceProfile: Fn.Ref(instanceProfileLogicalId) as any,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         UserData: (mountEfs
           ? { 'Fn::Base64': Fn.Sub(userDataScript, { FileSystemId: mountEfs.fileSystemId }) }
           : Fn.Base64(userDataScript)) as any,
@@ -3415,6 +3433,9 @@ ufw --force enable
         SubnetId: subnetId,
         SecurityGroupIds: [Fn.Ref(securityGroupLogicalId) as unknown as string],
         IamInstanceProfile: Fn.Ref(profileLogicalId) as unknown as string,
+        // Changing MetadataOptions updates the running instance in place;
+        // CloudFormation does not replace it.
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         BlockDeviceMappings: [
           {
             DeviceName: '/dev/xvda',

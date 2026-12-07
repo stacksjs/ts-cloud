@@ -105,6 +105,12 @@ export interface AutoScalingLaunchConfiguration {
     InstanceMonitoring?: boolean
     PlacementTenancy?: 'default' | 'dedicated'
     SpotPrice?: string
+    /** How the instance metadata service answers. `HttpTokens: 'required'` is IMDSv2 only. */
+    MetadataOptions?: {
+      HttpTokens?: 'optional' | 'required'
+      HttpEndpoint?: 'enabled' | 'disabled'
+      HttpPutResponseHopLimit?: number
+    }
   }
 }
 
