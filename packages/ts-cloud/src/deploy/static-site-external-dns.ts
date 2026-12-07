@@ -3,6 +3,7 @@
  * Deploys static sites to AWS (S3 + CloudFront + ACM) with DNS managed by external providers (Porkbun, GoDaddy, etc.)
  */
 import type { DnsProvider, DnsProviderConfig } from '../dns/types'
+import { requireTlsOnBuckets } from '@ts-cloud/core'
 import { ACMClient } from '../aws/acm'
 import { CloudFormationClient } from '../aws/cloudformation'
 import { CloudFrontClient, s3OriginBucket } from '../aws/cloudfront'
@@ -414,6 +415,10 @@ export function generateExternalDnsStaticSiteTemplate(config: {
     Description: 'Site URL',
     Value: domain ? `https://${domain}` : { 'Fn::Sub': 'https://${CloudFrontDistribution.DomainName}' },
   }
+
+  // The bucket refuses plain HTTP. CloudFront reads it over HTTPS (viewers
+  // are redirected to HTTPS, and it reaches S3 in the viewer's protocol).
+  requireTlsOnBuckets(resources)
 
   return {
     AWSTemplateFormatVersion: '2010-09-09',

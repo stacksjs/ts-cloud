@@ -3,6 +3,7 @@
  * Direct API calls without AWS CLI dependency
  */
 import type { AWSRequestOptions } from './client'
+import { withTlsOnly } from '@ts-cloud/core'
 import { AWSClient } from './client'
 import { asList } from './xml-result'
 
@@ -1905,10 +1906,14 @@ export class CloudFrontClient {
   }
 
   /**
-   * Get S3 bucket policy for CloudFront OAC access
+   * Get S3 bucket policy for CloudFront OAC access: the distribution may
+   * read the bucket's objects, and nothing reaches the bucket without TLS.
+   * A bucket has one policy, so the two travel together. CloudFront reads an
+   * S3 origin in the viewer's protocol, and `createDistributionForS3`
+   * redirects every viewer to HTTPS, so the deny never applies to it.
    */
   static getS3BucketPolicyForCloudFront(bucketName: string, distributionArn: string): object {
-    return {
+    return withTlsOnly({
       Version: '2012-10-17',
       Statement: [
         {
@@ -1926,7 +1931,7 @@ export class CloudFrontClient {
           },
         },
       ],
-    }
+    }, bucketName)
   }
 
   /**
