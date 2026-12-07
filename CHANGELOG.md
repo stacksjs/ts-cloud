@@ -1,3 +1,51 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.163...v0.16.164)
+
+## Upgrade notes
+
+This release hardens what ts-cloud creates on AWS. [AWS hardening](https://github.com/stacksjs/ts-cloud/blob/main/docs/features/aws-hardening.md) has the details. For a project that is already deployed:
+
+- **The roles of a generated stack narrow on its next deploy.** A server's role allowed S3, SES, Route 53 and Parameter Store actions on every resource in the account, and a container's task role allowed S3 reads and writes on every bucket. They now reach the stack's own buckets, its mail domain, and the parameters under `/<slug>/<environment>`. Route 53, `ses:SendBulkEmail`, the SES verification actions and every resource outside the stack are no longer allowed. Add what an app still needs through `permissions`, on `infrastructure.compute`, on an `infrastructure.servers` entry or on an `infrastructure.containers` entry.
+- **The stack owns each bucket's policy.** Every bucket that is not served from the S3 website endpoint gets a statement denying requests made without TLS. A bucket whose policy was written by hand stops the deploy with `The bucket policy already exists on bucket ...`: move its statements into `storage.<name>.policy`, delete the hand-written policy, and deploy again.
+- **Instance roles carry `AmazonSSMManagedEC2InstanceDefaultPolicy` in place of `AmazonSSMManagedInstanceCore`**, which also allows `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the account. The role of a lightweight box that is already running is not touched by a deploy: it moves when the box is replaced, or by hand.
+- **Instances require IMDSv2.** Code on an instance that calls the metadata service without a session token stops getting an answer.
+
+## ✨ Features
+
+- **drivers**: a box's role moves to the agent policy that reads no parameters ([611619c](https://github.com/stacksjs/ts-cloud/commit/611619c)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: no instance's role reads every parameter, and a jump box mounts one file system ([855b1e3](https://github.com/stacksjs/ts-cloud/commit/855b1e3)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: the app's roles in a generated stack reach the app's own, by name ([1fefe07](https://github.com/stacksjs/ts-cloud/commit/1fefe07)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **permissions**: one backup grant for a box and for a stack's server ([150e27e](https://github.com/stacksjs/ts-cloud/commit/150e27e)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: a server's role names what it may reach, and nothing on `*` ([150310b](https://github.com/stacksjs/ts-cloud/commit/150310b)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **permissions**: the statements of a server's own buckets, mail and parameters ([695fcbf](https://github.com/stacksjs/ts-cloud/commit/695fcbf)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: storage.<name>.encryption 'kms', kmsKeyArn and retain ([ca3c876](https://github.com/stacksjs/ts-cloud/commit/ca3c876)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a bucket can be encrypted under a KMS key, and kept when its stack goes ([993c7b9](https://github.com/stacksjs/ts-cloud/commit/993c7b9)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **deploy**: a static site's bucket refuses plain HTTP ([ebb528f](https://github.com/stacksjs/ts-cloud/commit/ebb528f)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **serverless**: a serverless app's buckets refuse plain HTTP ([f8c1eae](https://github.com/stacksjs/ts-cloud/commit/f8c1eae)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **drivers**: the staging bucket and failover replicas refuse plain HTTP ([a6451f5](https://github.com/stacksjs/ts-cloud/commit/a6451f5)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **aws**: the mail bucket and a new SMS inbox bucket refuse plain HTTP ([3fd9aeb](https://github.com/stacksjs/ts-cloud/commit/3fd9aeb)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **aws**: ensureBucketRequiresTls, for a bucket a deployer creates itself ([a71418a](https://github.com/stacksjs/ts-cloud/commit/a71418a)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a bucket's policy is one resource for the life of the stack ([dfc34a2](https://github.com/stacksjs/ts-cloud/commit/dfc34a2)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: every bucket in a generated stack refuses plain HTTP ([2505950](https://github.com/stacksjs/ts-cloud/commit/2505950)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a TLS-only statement for bucket policies ([3bafd23](https://github.com/stacksjs/ts-cloud/commit/3bafd23)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **drivers**: a box launched by AwsBoxProvisioner requires IMDSv2 ([f455eda](https://github.com/stacksjs/ts-cloud/commit/f455eda)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: every instance the Compute module builds requires IMDSv2 ([477e1e0](https://github.com/stacksjs/ts-cloud/commit/477e1e0)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 🐛 Bug Fixes
+
+- **generator**: refer to a path-mounted bucket by the logical id it has ([bb37865](https://github.com/stacksjs/ts-cloud/commit/bb37865)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 📝 Documentation
+
+- what ts-cloud hardens on AWS, and how to widen a role ([2b0bf17](https://github.com/stacksjs/ts-cloud/commit/2b0bf17)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 🔧 Chores
+
+- release v0.16.164 _(by glennmichael123)_
+
+## Contributors
+
+- _glennmichael123_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.162...v0.16.163)
 
 ## ✨ Features
