@@ -1,0 +1,179 @@
+/**
+ * TLS-only buckets (stacksjs/stacks#3624): the statement, the policy merge
+ * the direct-to-S3 deployers use, and the pass over a template's resources.
+ */
+import { describe, expect, it } from 'bun:test'
+import { requireTlsOnBuckets, TLS_ONLY_SID, tlsOnlyStatement, tlsOnlyStatementFor, withTlsOnly } from '../src/modules/bucket-transport'
+
+const privateBlock = { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+const bucket = (properties: Record<string, unknown> = {}): any => ({ Type: 'AWS::S3::Bucket', Properties: { PublicAccessBlockConfiguration: privateBlock, ...properties } })
+const denyFor = (logicalId: string): any => ({
+  Sid: 'DenyInsecureTransport',
+  Effect: 'Deny',
+  Principal: '*',
+  Action: 's3:*',
+  Resource: [{ 'Fn::GetAtt': [logicalId, 'Arn'] }, { 'Fn::Join': ['', [{ 'Fn::GetAtt': [logicalId, 'Arn'] }, '/*']] }],
+  Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+})
+
+describe('tlsOnlyStatement', () => {
+  it('denies every S3 action on the bucket and its objects without TLS', () => {
+    expect(tlsOnlyStatement('arn:aws:s3:::b', 'arn:aws:s3:::b/*')).toEqual({
+      Sid: TLS_ONLY_SID,
+      Effect: 'Deny',
+      Principal: '*',
+      Action: 's3:*',
+      Resource: ['arn:aws:s3:::b', 'arn:aws:s3:::b/*'],
+      Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+    })
+  })
+
+  it('names a bucket and its objects by ARN', () => {
+    expect(tlsOnlyStatementFor('my-app-production-deploy').Resource).toEqual([
+      'arn:aws:s3:::my-app-production-deploy',
+      'arn:aws:s3:::my-app-production-deploy/*',
+    ])
+  })
+})
+
+describe('withTlsOnly', () => {
+  it('makes a policy of the one statement when the bucket has none', () => {
+    expect(withTlsOnly(null, 'b')).toEqual({ Version: '2012-10-17', Statement: [tlsOnlyStatementFor('b')] })
+  })
+
+  it('keeps every statement the policy has, and its other fields', () => {
+    const read = { Sid: 'AllowCloudFront', Effect: 'Allow', Principal: { Service: 'cloudfront.amazonaws.com' }, Action: 's3:GetObject', Resource: 'arn:aws:s3:::b/*' }
+    expect(withTlsOnly({ Version: '2012-10-17', Id: 'kept', Statement: [read] }, 'b')).toEqual({
+      Version: '2012-10-17',
+      Id: 'kept',
+      Statement: [read, tlsOnlyStatementFor('b')],
+    })
+  })
+
+  it('reads a policy whose Statement is a single object', () => {
+    const read = { Sid: 'Read', Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'arn:aws:s3:::b/*' }
+    expect(withTlsOnly({ Statement: read }, 'b').Statement).toEqual([read, tlsOnlyStatementFor('b')])
+  })
+
+  it('replaces a copy the policy already carries, so it is there once', () => {
+    const once = withTlsOnly(null, 'old-name')
+    const twice = withTlsOnly(once, 'new-name')
+    expect(twice.Statement).toEqual([tlsOnlyStatementFor('new-name')])
+  })
+
+  it('leaves the policy it was given untouched', () => {
+    const given = { Version: '2012-10-17', Statement: [] as unknown[] }
+    withTlsOnly(given, 'b')
+    expect(given.Statement).toEqual([])
+  })
+})
+
+describe('requireTlsOnBuckets', () => {
+  it('gives a bucket with no policy one of its own', () => {
+    const resources: Record<string, any> = { Uploads: bucket() }
+    expect(requireTlsOnBuckets(resources)).toEqual({ secured: ['Uploads'], websiteEndpoint: [] })
+    expect(resources.UploadsTlsOnlyPolicy).toEqual({
+      Type: 'AWS::S3::BucketPolicy',
+      Properties: { Bucket: { Ref: 'Uploads' }, PolicyDocument: { Version: '2012-10-17', Statement: [denyFor('Uploads')] } },
+    })
+  })
+
+  it('adds the statement to the policy a bucket already has, and makes no second one', () => {
+    const read = { Sid: 'AllowCloudFrontServicePrincipal', Effect: 'Allow', Principal: { Service: 'cloudfront.amazonaws.com' }, Action: 's3:GetObject', Resource: 'x' }
+    const resources: Record<string, any> = {
+      Site: bucket(),
+      SiteCloudFrontPolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [read] } } },
+    }
+    requireTlsOnBuckets(resources)
+    expect(Object.keys(resources)).toEqual(['Site', 'SiteCloudFrontPolicy'])
+    expect(resources.SiteCloudFrontPolicy.Properties.PolicyDocument.Statement).toEqual([read, denyFor('Site')])
+  })
+
+  it('finds a policy that names its bucket rather than referencing it', () => {
+    const resources: Record<string, any> = {
+      Mail: bucket({ BucketName: 'my-app-mail' }),
+      MailPolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: 'my-app-mail', PolicyDocument: { Version: '2012-10-17', Statement: [] } } },
+    }
+    requireTlsOnBuckets(resources)
+    expect(resources.MailTlsOnlyPolicy).toBeUndefined()
+    expect(resources.MailPolicy.Properties.PolicyDocument.Statement).toEqual([denyFor('Mail')])
+  })
+
+  it('does not mistake another bucket\'s policy for this one\'s', () => {
+    const resources: Record<string, any> = {
+      First: bucket(),
+      Second: bucket(),
+      SecondPolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Second' }, PolicyDocument: { Version: '2012-10-17', Statement: [] } } },
+    }
+    requireTlsOnBuckets(resources)
+    expect(resources.FirstTlsOnlyPolicy.Properties.Bucket).toEqual({ Ref: 'First' })
+    expect(resources.SecondPolicy.Properties.PolicyDocument.Statement).toEqual([denyFor('Second')])
+    expect(resources.SecondTlsOnlyPolicy).toBeUndefined()
+  })
+
+  it('does not take a policy that names another bucket for this one\'s', () => {
+    const resources: Record<string, any> = {
+      First: bucket({ BucketName: 'first' }),
+      Second: bucket({ BucketName: 'second' }),
+      SecondPolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: 'second', PolicyDocument: { Version: '2012-10-17', Statement: [] } } },
+    }
+    requireTlsOnBuckets(resources)
+    expect(resources.FirstTlsOnlyPolicy.Properties.PolicyDocument.Statement).toEqual([denyFor('First')])
+    expect(resources.SecondPolicy.Properties.PolicyDocument.Statement).toEqual([denyFor('Second')])
+  })
+
+  it('leaves out a website bucket the public reads through object ACLs', () => {
+    // No public access block: the S3 website endpoint serves it, over HTTP only.
+    const resources: Record<string, any> = { Site: { Type: 'AWS::S3::Bucket', Properties: { WebsiteConfiguration: { IndexDocument: 'index.html' } } } }
+    expect(requireTlsOnBuckets(resources)).toEqual({ secured: [], websiteEndpoint: ['Site'] })
+    expect(Object.keys(resources)).toEqual(['Site'])
+  })
+
+  it('leaves out a website bucket whose policy lets anyone read, and does not touch that policy', () => {
+    const anyone = { Sid: 'PublicRead', Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'x' }
+    const resources: Record<string, any> = {
+      Redirect: bucket({ WebsiteConfiguration: { RedirectAllRequestsTo: { HostName: 'example.com' } } }),
+      RedirectPolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Redirect' }, PolicyDocument: { Version: '2012-10-17', Statement: [anyone] } } },
+    }
+    expect(requireTlsOnBuckets(resources).websiteEndpoint).toEqual(['Redirect'])
+    expect(resources.RedirectPolicy.Properties.PolicyDocument.Statement).toEqual([anyone])
+  })
+
+  it('secures a website bucket only CloudFront can read', () => {
+    // Read through origin access control, over HTTPS: the website endpoint answers nobody.
+    const cloudfront = { Effect: 'Allow', Principal: { Service: 'cloudfront.amazonaws.com' }, Action: 's3:GetObject', Resource: 'x', Condition: { StringEquals: { 'AWS:SourceArn': 'arn' } } }
+    const resources: Record<string, any> = {
+      Site: bucket({ WebsiteConfiguration: { IndexDocument: 'index.html' }, PublicAccessBlockConfiguration: { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: false, RestrictPublicBuckets: false } }),
+      SitePolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [cloudfront] } } },
+    }
+    expect(requireTlsOnBuckets(resources)).toEqual({ secured: ['Site'], websiteEndpoint: [] })
+    expect(resources.SitePolicy.Properties.PolicyDocument.Statement).toEqual([cloudfront, denyFor('Site')])
+  })
+
+  it('does not count a conditional grant to `*` as public', () => {
+    const scoped = { Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'x', Condition: { StringEquals: { 'aws:SourceVpce': 'vpce-1' } } }
+    const resources: Record<string, any> = {
+      Site: bucket({ WebsiteConfiguration: { IndexDocument: 'index.html' } }),
+      SitePolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [scoped] } } },
+    }
+    expect(requireTlsOnBuckets(resources).secured).toEqual(['Site'])
+  })
+
+  it('changes nothing more when it runs again', () => {
+    const resources: Record<string, any> = {
+      Uploads: bucket(),
+      Site: bucket(),
+      SitePolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [] } } },
+    }
+    requireTlsOnBuckets(resources)
+    const once = JSON.stringify(resources)
+    expect(requireTlsOnBuckets(resources)).toEqual({ secured: ['Uploads', 'Site'], websiteEndpoint: [] })
+    expect(JSON.stringify(resources)).toBe(once)
+  })
+
+  it('ignores resources that are not buckets', () => {
+    const resources: Record<string, any> = { Queue: { Type: 'AWS::SQS::Queue', Properties: {} } }
+    expect(requireTlsOnBuckets(resources)).toEqual({ secured: [], websiteEndpoint: [] })
+    expect(Object.keys(resources)).toEqual(['Queue'])
+  })
+})

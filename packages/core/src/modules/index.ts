@@ -4,6 +4,7 @@
  */
 
 export * from './storage'
+export * from './bucket-transport'
 export * from './registry'
 export * from './cdn'
 export * from './cdn-failover'
