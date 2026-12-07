@@ -1527,9 +1527,14 @@ echo "Bun server setup complete!"
    * Create a JumpBox (Bastion Host) for access to private resources.
    *
    * Shell access is SSM Session Manager (`aws ssm start-session`): the role
-   * carries AmazonSSMManagedInstanceCore and Amazon Linux 2023 ships the
-   * agent, so no key pair and no open port are needed. `keyName` adds SSH on
-   * top, and only then - or when `allowedCidrs` is given - is port 22 opened.
+   * carries the agent's policy and Amazon Linux 2023 ships the agent, so no
+   * key pair and no open port are needed. `keyName` adds SSH on top, and only
+   * then - or when `allowedCidrs` is given - is port 22 opened.
+   *
+   * The role reaches nothing else in the account. Its agent policy is
+   * AmazonSSMManagedEC2InstanceDefaultPolicy, which is
+   * AmazonSSMManagedInstanceCore without the read of every parameter, and
+   * `mountEfs` adds an NFS client's permissions on that one file system.
    *
    * The image is the region's current Amazon Linux 2023, resolved from AWS's
    * public SSM parameter for the instance type's architecture. It used to be
@@ -1633,9 +1638,8 @@ echo "Bun server setup complete!"
             },
           ],
         },
-        ManagedPolicyArns: [
-          'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore', // For SSM Session Manager
-        ],
+        // For SSM Session Manager.
+        ManagedPolicyArns: [SSM_AGENT_POLICY_ARN],
         Policies: mountEfs
           ? [
               {
@@ -1650,7 +1654,8 @@ echo "Bun server setup complete!"
                         'elasticfilesystem:ClientWrite',
                         'elasticfilesystem:ClientRootAccess',
                       ],
-                      Resource: '*',
+                      // The file system it mounts, not every one in the account.
+                      Resource: Fn.Sub('arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${FileSystemId}', { FileSystemId: mountEfs.fileSystemId }),
                     },
                   ],
                 },

@@ -403,15 +403,36 @@ describe('what a generated stack still allows on every resource', () => {
     return found
   }
 
+  const onServers = (): any => generate(app({
+    email: { domain: 'mail.example.com' },
+    storage: { uploads: {}, vault: { encryption: 'kms', kmsKeyArn: keyArn } },
+    servers: { api: { size: 'small' } },
+    jumpBox: { mountEfs: true },
+    fileSystem: { shared: {} },
+  } as Partial<Infrastructure>, { backups: { enabled: true, bucket: 'acme-backups' } }))
+
+  /** The roles an EC2 instance runs as: the ones EC2 may assume. */
+  const instanceRoles = (template: any): any[] => Object.values<any>(template.Resources).filter(resource =>
+    resource.Type === 'AWS::IAM::Role'
+    && [resource.Properties.AssumeRolePolicyDocument.Statement].flat().some((statement: any) => [statement.Principal?.Service].flat().includes('ec2.amazonaws.com')))
+
   it('is nothing, for an app on servers', () => {
-    const template = generate(app({
-      email: { domain: 'mail.example.com' },
-      storage: { uploads: {}, vault: { encryption: 'kms', kmsKeyArn: keyArn } },
-      servers: { api: { size: 'small' } },
-      jumpBox: true,
-    } as Partial<Infrastructure>, { backups: { enabled: true, bucket: 'acme-backups' } }))
-    expect(Object.values<any>(template.Resources).filter(resource => resource.Type === 'AWS::IAM::Role').length).toBeGreaterThanOrEqual(3)
+    const template = onServers()
+    expect(instanceRoles(template).map(role => role.Properties.RoleName).sort()).toEqual([
+      'my-app-api-production-server-role',
+      'my-app-app-production-server-role',
+      'my-app-production-jumpbox-role',
+    ])
     expect(onEveryResource(template)).toEqual([])
+  })
+
+  it('includes no managed policy that reads Parameter Store, on any instance\'s role', () => {
+    // An inline policy that names the app's own path means nothing beside
+    // AmazonSSMManagedInstanceCore, which allows ssm:GetParameter(s) on `*`.
+    for (const role of instanceRoles(onServers())) {
+      expect(role.Properties.ManagedPolicyArns).toContain('arn:aws:iam::aws:policy/AmazonSSMManagedEC2InstanceDefaultPolicy')
+      expect(role.Properties.ManagedPolicyArns).not.toContain('arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
+    }
   })
 
   it('is, for an app in containers, what AWS cannot scope and what reads no app data', () => {
