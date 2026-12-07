@@ -208,6 +208,54 @@ describe('requireTlsOnBuckets', () => {
   })
 })
 
+// Deleting a policy resource takes the policy off its bucket. A bucket that
+// stays when its stack goes would stay without the deny.
+describe('a retained bucket keeps its policy', () => {
+  const retained = (properties: Record<string, unknown> = {}): any => ({ ...bucket(properties), DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain' })
+  const retention = (resource: any): unknown[] => [resource.DeletionPolicy, resource.UpdateReplacePolicy]
+
+  it('retains the policy the pass makes for it', () => {
+    const resources: Record<string, any> = { Logs: retained() }
+    requireTlsOnBuckets(resources)
+    expect(retention(resources.LogsPolicy)).toEqual(['Retain', 'Retain'])
+    expect(resources.LogsPolicy.Properties.PolicyDocument.Statement).toEqual([denyFor('Logs')])
+  })
+
+  it('retains the policy it already had', () => {
+    const resources: Record<string, any> = {
+      Logs: retained(),
+      Grants: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Logs' }, PolicyDocument: { Version: '2012-10-17', Statement: [] } } },
+    }
+    requireTlsOnBuckets(resources)
+    expect(retention(resources.Grants)).toEqual(['Retain', 'Retain'])
+  })
+
+  it('retains the policy of a website bucket it otherwise leaves alone', () => {
+    const anyone = { Sid: 'PublicRead', Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: 'x' }
+    const resources: Record<string, any> = {
+      Site: retained({ WebsiteConfiguration: { IndexDocument: 'index.html' } }),
+      SitePolicy: { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [anyone] } } },
+    }
+    expect(requireTlsOnBuckets(resources).websiteEndpoint).toEqual(['Site'])
+    expect(retention(resources.SitePolicy)).toEqual(['Retain', 'Retain'])
+    expect(resources.SitePolicy.Properties.PolicyDocument.Statement).toEqual([anyone])
+  })
+
+  it('copies only the half of the retention the bucket has', () => {
+    const resources: Record<string, any> = { Logs: { ...bucket(), DeletionPolicy: 'Retain' }, Cache: { ...bucket(), UpdateReplacePolicy: 'Retain' } }
+    requireTlsOnBuckets(resources)
+    expect(retention(resources.LogsPolicy)).toEqual(['Retain', undefined])
+    expect(retention(resources.CachePolicy)).toEqual([undefined, 'Retain'])
+  })
+
+  it('leaves the policy of a bucket that is not retained to go with it', () => {
+    const resources: Record<string, any> = { Uploads: bucket(), Snapshots: { ...bucket(), DeletionPolicy: 'Delete', UpdateReplacePolicy: 'Delete' } }
+    requireTlsOnBuckets(resources)
+    expect(retention(resources.UploadsPolicy)).toEqual([undefined, undefined])
+    expect(retention(resources.SnapshotsPolicy)).toEqual([undefined, undefined])
+  })
+})
+
 describe('bucketPolicyIn', () => {
   it('returns the policy the bucket has, whatever its logical id', () => {
     const grants = { Type: 'AWS::S3::BucketPolicy', Properties: { Bucket: { Ref: 'Site' }, PolicyDocument: { Version: '2012-10-17', Statement: [] } } }

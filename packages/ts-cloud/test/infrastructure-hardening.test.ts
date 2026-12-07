@@ -187,3 +187,52 @@ describe('storage.<name>.policy', () => {
     expect(sids(template, policyIdsFor(template, uploads)[0])).toEqual(['DenyInsecureTransport'])
   })
 })
+
+// A bucket of logs is encrypted under a KMS key and outlives its stack.
+describe('storage.<name>.encryption and retain', () => {
+  const keyArn = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+  const encryptionOf = (template: any, name: string): unknown =>
+    template.Resources[bucketId(template, name)].Properties.BucketEncryption.ServerSideEncryptionConfiguration
+  const retentionOf = (resource: any): unknown[] => [resource.DeletionPolicy, resource.UpdateReplacePolicy]
+
+  it('encrypts a bucket under the AWS managed key and keeps it, with its policy, when the stack goes', () => {
+    const { template } = generate(withStorage({ public: { website: true }, logs: { encryption: 'kms', retain: true } }))
+    const logs = bucketId(template, 'my-app-production-logs')
+    expect(encryptionOf(template, 'my-app-production-logs')).toEqual([
+      { ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms' }, BucketKeyEnabled: true },
+    ])
+    expect(retentionOf(template.Resources[logs])).toEqual(['Retain', 'Retain'])
+
+    const [policyId] = policyIdsFor(template, logs)
+    expect(retentionOf(template.Resources[policyId])).toEqual(['Retain', 'Retain'])
+    expect(sids(template, policyId)).toEqual(['DenyInsecureTransport'])
+  })
+
+  it('encrypts under the customer managed key the project names', () => {
+    const { template } = generate(withStorage({ public: { website: true }, logs: { encryption: 'kms', kmsKeyArn: keyArn } }))
+    expect(encryptionOf(template, 'my-app-production-logs')).toEqual([
+      { ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: keyArn }, BucketKeyEnabled: true },
+    ])
+  })
+
+  it('leaves a bucket that asks for neither on SSE-S3, to go with its stack', () => {
+    const { template } = generate(app)
+    const uploads = bucketId(template, 'my-app-production-uploads')
+    expect(encryptionOf(template, 'my-app-production-uploads')).toEqual([{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }])
+    expect(retentionOf(template.Resources[uploads])).toEqual([undefined, undefined])
+    expect(retentionOf(template.Resources[policyIdsFor(template, uploads)[0]])).toEqual([undefined, undefined])
+  })
+
+  it('refuses the AWS managed key on a bucket CloudFront serves, which CloudFront could not read', () => {
+    expect(() => generate(withStorage({ public: { website: true, encryption: 'kms' } }))).toThrow(
+      'infrastructure.storage.public: a bucket served through CloudFront cannot be encrypted under the AWS managed key (encryption: \'kms\' with no kmsKeyArn), since CloudFront cannot be allowed to use that key. Name a customer managed key in kmsKeyArn whose policy lets cloudfront.amazonaws.com decrypt, or keep encryption: true.',
+    )
+  })
+
+  it('takes a customer managed key on a bucket CloudFront serves', () => {
+    const { template } = generate(withStorage({ public: { website: true, encryption: 'kms', kmsKeyArn: keyArn } }))
+    expect(encryptionOf(template, 'my-app-production-public')).toEqual([
+      { ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: keyArn }, BucketKeyEnabled: true },
+    ])
+  })
+})

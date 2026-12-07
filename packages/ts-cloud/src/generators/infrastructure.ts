@@ -1587,6 +1587,13 @@ export class InfrastructureGenerator {
         // CloudFront OAC will handle access
         const serveViaCloudFront = !!(storageConfig.website && sharedOacLogicalId)
         const physicalBucketName = this.storageBucketName(slug, env, name)
+        // CloudFront reads a KMS-encrypted origin only when the key's policy
+        // admits it, and the policy of an AWS managed key cannot be changed.
+        if (serveViaCloudFront && storageConfig.encryption === 'kms' && !storageConfig.kmsKeyArn) {
+          throw new Error(
+            `infrastructure.storage.${name}: a bucket served through CloudFront cannot be encrypted under the AWS managed key (encryption: 'kms' with no kmsKeyArn), since CloudFront cannot be allowed to use that key. Name a customer managed key in kmsKeyArn whose policy lets cloudfront.amazonaws.com decrypt, or keep encryption: true.`,
+          )
+        }
         const { bucket, logicalId } = Storage.createBucket({
           slug,
           name,
@@ -1594,6 +1601,8 @@ export class InfrastructureGenerator {
           bucketName: physicalBucketName,
           versioning: storageConfig.versioning,
           encryption: storageConfig.encryption,
+          kmsKeyArn: storageConfig.kmsKeyArn,
+          retain: storageConfig.retain,
           // Don't set public if serving via CloudFront - OAC handles access
           public: serveViaCloudFront ? false : storageConfig.public,
         })

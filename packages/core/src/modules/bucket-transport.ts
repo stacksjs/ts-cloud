@@ -197,10 +197,22 @@ export interface TlsOnlyOptions {
 }
 
 /**
+ * A bucket kept when its stack is deleted, or when an update replaces it,
+ * keeps its policy: deleting the policy resource would take the policy, and
+ * the deny in it, off the bucket that stays.
+ */
+function retainWithBucket(bucket: CloudFormationResource, policy: CloudFormationResource | undefined): void {
+  if (!policy) return
+  if (bucket.DeletionPolicy === 'Retain') policy.DeletionPolicy = 'Retain'
+  if (bucket.UpdateReplacePolicy === 'Retain') policy.UpdateReplacePolicy = 'Retain'
+}
+
+/**
  * Put the TLS-only statement on every `AWS::S3::Bucket` in a template's
  * resources. A bucket that already has a policy resource gets the statement
  * added to it; a bucket with none gets a policy resource of its own, named
- * by `policyLogicalId`. Running it twice changes nothing more.
+ * by `policyLogicalId`. The policy of a retained bucket is retained with it.
+ * Running it twice changes nothing more.
  */
 export function requireTlsOnBuckets(resources: Record<string, CloudFormationResource>, options: TlsOnlyOptions = {}): TlsOnlyBuckets {
   const secured: string[] = []
@@ -212,12 +224,15 @@ export function requireTlsOnBuckets(resources: Record<string, CloudFormationReso
     const properties = (resource.Properties ?? {}) as { WebsiteConfiguration?: unknown, PublicAccessBlockConfiguration?: unknown }
     const existing = policyOf(resources, logicalId)
     if (servedFromWebsiteEndpoint(properties, (existing?.Properties as { PolicyDocument?: PolicyDocument } | undefined)?.PolicyDocument)) {
+      retainWithBucket(resource, existing)
       websiteEndpoint.push(logicalId)
       continue
     }
 
     const arn = { 'Fn::GetAtt': [logicalId, 'Arn'] }
-    const document = documentOf(existing ?? bucketPolicyIn(resources, logicalId, policyLogicalId(logicalId)))
+    const policy = existing ?? bucketPolicyIn(resources, logicalId, policyLogicalId(logicalId))
+    retainWithBucket(resource, policy)
+    const document = documentOf(policy)
     document.Statement = [
       ...statementsOf(document).filter(entry => entry.Sid !== TLS_ONLY_SID),
       tlsOnlyStatement(arn, { 'Fn::Join': ['', [arn, '/*']] }),

@@ -2732,8 +2732,37 @@ export interface StorageItemConfig {
    */
   public?: boolean
   versioning?: boolean
-  encryption?: boolean
+  /**
+   * How objects are encrypted at rest.
+   *
+   * - `true` (the default): SSE-S3, with keys S3 owns.
+   * - `'kms'`: SSE-KMS, under the account's AWS managed key `aws/s3`, or
+   *   under the customer managed key `kmsKeyArn` names.
+   *
+   * A KMS-encrypted bucket cannot be public, cannot be served through
+   * CloudFront under the AWS managed key, and cannot receive S3 server access
+   * logs or load balancer access logs: AWS delivers those to SSE-S3 buckets
+   * only.
+   */
+  encryption?: boolean | 'kms'
   encrypted?: boolean // Alias for encryption (for EFS compatibility)
+  /**
+   * ARN of the customer managed KMS key that encrypts this bucket, with
+   * `encryption: 'kms'`. An ARN, not a key id or an alias: the roles that
+   * use the bucket are granted the key by it. The key's policy has to let
+   * IAM policies in the account grant its use, as the default key policy
+   * does; for a bucket served through CloudFront it also has to let
+   * `cloudfront.amazonaws.com` decrypt.
+   *
+   * @example 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+   */
+  kmsKeyArn?: string
+  /**
+   * Keep the bucket, what it holds and its policy when the stack is deleted
+   * or an update would replace the bucket. For buckets of logs and backups,
+   * which have to outlive the app that wrote them.
+   */
+  retain?: boolean
   /**
    * Statements added to this bucket's policy, beside the ones the stack
    * writes. The stack owns the policy of every bucket it creates: S3 keeps
