@@ -414,6 +414,8 @@ export default {
         bindings: {
           r2Buckets: { TILES: 'my-app-tiles' }, // env.TILES is the bucket
           vars: { CACHE_SECONDS: '86400' },     // env.CACHE_SECONDS, plain text
+          kvNamespaces: { KEYS: 'my-app-keys' }, // env.KEYS, by namespace title
+          analyticsEngineDatasets: { USAGE: 'my_app_usage' }, // env.USAGE
         },
         customDomains: ['tiles.example.com'],
       },
@@ -427,6 +429,8 @@ export default {
 interface Env {
   TILES: R2Bucket
   CACHE_SECONDS: string
+  KEYS: KVNamespace
+  USAGE: AnalyticsEngineDataset
 }
 
 export default {
@@ -447,17 +451,23 @@ reading **Zone → DNS** and **Workers R2 Storage** lets the deploy explain a
 conflicting hostname precisely (see below). `CLOUDFLARE_ACCOUNT_ID` is
 required, `CLOUDFLARE_ZONE_ID` is used the same way as for R2. When Cloudflare
 answers with a bare "Authentication error", the deploy reports which of these
-permissions the call needed.
+permissions the call needed. A Worker that binds a KV namespace also needs
+**Account → Workers KV Storage → Edit**.
 
 ### What a deploy does
 
 For each Worker, in order:
 
-1. **Bundle.** The entry is built into one minified ES module
+1. **KV namespaces.** Each namespace in `bindings.kvNamespaces` is looked up
+   by title and created when it does not exist, so the upload can bind it by
+   id. The account's namespaces are listed once per deploy. Removing a binding
+   never deletes the namespace or its data. Analytics Engine datasets need
+   nothing here: Cloudflare creates one on its first write.
+2. **Bundle.** The entry is built into one minified ES module
    (`target: 'browser'`, `format: 'esm'`; `cloudflare:*` imports stay external
    for the runtime). A build that fails, or that emits more than one file (an
    imported image or `.wasm`), stops the deploy with the reason.
-2. **Upload, when changed.** The upload carries a plain-text binding,
+3. **Upload, when changed.** The upload carries a plain-text binding,
    `TS_CLOUD_CONTENT_HASH`, holding a SHA-256 over the bundle, the bindings
    and the compatibility settings. Cloudflare returns plain-text bindings from
    the script's settings, so the next deploy compares hashes and reports
@@ -465,7 +475,7 @@ For each Worker, in order:
    also triggers an upload, putting it back. The Worker itself can read
    `env.TS_CLOUD_CONTENT_HASH` to tell which build is live. Secrets set with
    `wrangler secret put` or in the dashboard are kept across uploads.
-3. **Custom domains.** Each hostname not already attached to this Worker is
+4. **Custom domains.** Each hostname not already attached to this Worker is
    attached as a [Workers Custom
    Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/);
    Cloudflare creates the DNS record and certificate, so a new domain shows as
@@ -508,3 +518,34 @@ const summary = await reconcileCloudflareWorkers(config, {
 })
 // { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }] }], warnings: string[] }
 ```
+
+### Writing to KV from an application
+
+A Worker often reads data an application publishes, such as which API keys it
+accepts. `KvProvider` gives the application the same account API the deploy
+uses, from the light `@stacksjs/ts-cloud/kv` entry (or the package root):
+
+```ts
+import { KvProvider } from '@stacksjs/ts-cloud/kv'
+
+const kv = new KvProvider({
+  apiToken: process.env.CLOUDFLARE_API_TOKEN!, // Workers KV Storage: Edit
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+})
+
+const { namespace } = await kv.ensureNamespace('my-app-keys')
+await kv.putMany(namespace!.id, [
+  { key: 'a1b2', value: JSON.stringify({ active: true }) },
+  { key: 'c3d4', value: JSON.stringify({ active: true }), expirationTtl: 3600 },
+])
+const keys = await kv.listKeys(namespace!.id)          // follows the cursor
+await kv.deleteMany(namespace!.id, ['c3d4'])
+const value = await kv.getValue(namespace!.id, 'a1b2') // string, or null when missing
+```
+
+`putMany` and `deleteMany` send up to 10,000 pairs per request and split
+larger batches. A bulk write Cloudflare accepts but in which it refuses some
+pairs throws, naming them, instead of reporting success. Keys are checked
+against KV's rules (not empty, not `.` or `..`, at most 512 bytes) before
+anything is sent. KV is eventually consistent: a Worker can read an old value
+for up to about a minute after a write.

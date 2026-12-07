@@ -105,6 +105,8 @@ export class WorkersPermissionError extends WorkersApiError {
 export type WorkerBinding =
   | { type: 'r2_bucket', name: string, bucket_name: string, jurisdiction?: string }
   | { type: 'plain_text', name: string, text: string }
+  | { type: 'kv_namespace', name: string, namespace_id: string }
+  | { type: 'analytics_engine', name: string, dataset: string }
   | { type: string, name: string, [key: string]: unknown }
 
 /** One module of an upload. */
@@ -446,6 +448,14 @@ export function withContentHash(upload: WorkerUpload, hash: string = workerConte
   }
 }
 
+/** Per binding type, the field that says what the binding points at. */
+const BINDING_TARGET: Record<string, string | undefined> = {
+  r2_bucket: 'bucket_name',
+  plain_text: 'text',
+  kv_namespace: 'namespace_id',
+  analytics_engine: 'dataset',
+}
+
 /**
  * Is the deployed script the one `upload` would produce?
  *
@@ -464,7 +474,7 @@ export function workerInSync(settings: WorkerSettings, upload: WorkerUpload, has
     // Only the field that says what the binding points at is compared: the
     // API may echo optional fields (a jurisdiction) differently from how they
     // were sent, and comparing those would re-upload on every deploy.
-    const key = wanted.type === 'r2_bucket' ? 'bucket_name' : wanted.type === 'plain_text' ? 'text' : undefined
+    const key = BINDING_TARGET[wanted.type]
     return !key || (current as Record<string, unknown>)[key] === (wanted as Record<string, unknown>)[key]
   })
 }

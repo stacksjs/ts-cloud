@@ -2683,6 +2683,20 @@ export interface WorkerBindingsConfig {
   r2Buckets?: Record<string, string>
   /** Plain-text environment variables, keyed by binding name. Visible in the dashboard; not for secrets. */
   vars?: Record<string, string>
+  /**
+   * Workers KV namespaces, keyed by the binding name the Worker reads
+   * (`env.KEYS`) with the namespace title as the value. The deploy creates a
+   * namespace that does not exist yet and binds it by id, so the same title
+   * names the same data on every deploy. Dropping a binding leaves the
+   * namespace and its data in place. The token needs `Workers KV Storage: Edit`.
+   */
+  kvNamespaces?: Record<string, string>
+  /**
+   * Workers Analytics Engine datasets, keyed by binding name (`env.USAGE`)
+   * with the dataset name as the value. Cloudflare creates a dataset on its
+   * first write, so nothing is created at deploy.
+   */
+  analyticsEngineDatasets?: Record<string, string>
 }
 
 /**

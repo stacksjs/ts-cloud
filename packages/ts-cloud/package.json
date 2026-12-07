@@ -62,6 +62,10 @@
       "types": "./dist/protection/index.d.ts",
       "import": "./dist/protection/index.js"
     },
+    "./kv": {
+      "types": "./dist/kv/index.d.ts",
+      "import": "./dist/kv/index.js"
+    },
     "./*": {
       "types": "./dist/*.d.ts",
       "import": "./dist/*"

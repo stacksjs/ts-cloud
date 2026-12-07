@@ -269,7 +269,135 @@ describe('reconcileCloudflareWorkers', () => {
   })
 })
 
+describe('KV namespace and Analytics Engine bindings', () => {
+  const KV = `/accounts/${ACCOUNT}/storage/kv/namespaces`
+  const keyed: WorkerConfig = {
+    name: 'my-tiles',
+    entry: 'tiles.ts',
+    bindings: { kvNamespaces: { KEYS: 'tile-keys' }, analyticsEngineDatasets: { USAGE: 'tile_usage' } },
+  }
+  const keyedConfig = { workers: { tiles: keyed } }
+  // A state file of its own, so hostnames earlier tests attached do not show up as stale here.
+  const kvOptions = (extra: Record<string, unknown> = {}) => options({ statePath: join(projectRoot, 'kv-state.json'), ...extra })
+
+  beforeEach(() => {
+    install({})
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('creates a missing namespace and binds it by id with the dataset', async () => {
+    const fake = install({
+      [`GET ${KV}`]: [{ id: 'other', title: 'unrelated' }],
+      [`POST ${KV}`]: { id: 'ns-new', title: 'tile-keys' },
+      [`GET ${SCRIPT}/settings`]: NOT_FOUND,
+      [`PUT ${SCRIPT}`]: { id: 'my-tiles' },
+    })
+
+    const summary = await reconcileCloudflareWorkers(keyedConfig, kvOptions())
+
+    expect(summary.warnings).toEqual([])
+    expect(summary.workers[0]!.changes.slice(1)).toEqual(['created KV namespace tile-keys', 'uploaded'])
+    const writes = fake.writes()
+    expect(writes.find(call => call.path === KV)!.body).toEqual({ title: 'tile-keys' })
+    const form = writes.find(call => call.method === 'PUT' && call.path === SCRIPT)!.body as FormData
+    const metadata = JSON.parse(form.get('metadata') as string)
+    expect(metadata.bindings.slice(0, 2)).toEqual([
+      { type: 'kv_namespace', name: 'KEYS', namespace_id: 'ns-new' },
+      { type: 'analytics_engine', name: 'USAGE', dataset: 'tile_usage' },
+    ])
+  })
+
+  it('reuses an existing namespace and skips an unchanged upload', async () => {
+    const bindings = workerBindings(keyed, { warnings: [], kvNamespaceIds: new Map([['tile-keys', 'ns1']]) })
+    const bundle = await bundleWorker(join(projectRoot, 'tiles.ts'))
+    const hash = workerContentHash({
+      mainModule: bundle.name,
+      modules: [{ name: bundle.name, content: bundle.content, type: bundle.type }],
+      bindings,
+      compatibilityDate: '2025-09-01',
+      compatibilityFlags: [],
+    })
+    const fake = install({
+      [`GET ${KV}`]: [{ id: 'ns1', title: 'tile-keys' }],
+      [`GET ${SCRIPT}/settings`]: {
+        bindings: [...bindings, { type: 'plain_text', name: CONTENT_HASH_BINDING, text: hash }],
+      },
+    })
+
+    const summary = await reconcileCloudflareWorkers(keyedConfig, kvOptions())
+
+    expect(summary.workers[0]!.changes.slice(1)).toEqual(['unchanged'])
+    expect(fake.writes()).toEqual([])
+  })
+
+  it('re-uploads when the bound namespace changed in the dashboard', async () => {
+    install({
+      [`GET ${KV}`]: [{ id: 'ns1', title: 'tile-keys' }],
+      [`GET ${SCRIPT}/settings`]: {
+        bindings: [
+          { type: 'kv_namespace', name: 'KEYS', namespace_id: 'someone-else' },
+          { type: 'analytics_engine', name: 'USAGE', dataset: 'tile_usage' },
+        ],
+      },
+      [`PUT ${SCRIPT}`]: { id: 'my-tiles' },
+    })
+
+    const summary = await reconcileCloudflareWorkers(keyedConfig, kvOptions())
+
+    expect(summary.workers[0]!.changes.slice(1)).toEqual(['uploaded'])
+  })
+
+  it('reports the namespace a dry run would create and writes nothing', async () => {
+    const fake = install({
+      [`GET ${KV}`]: [],
+      [`GET ${SCRIPT}/settings`]: NOT_FOUND,
+    })
+
+    const summary = await reconcileCloudflareWorkers(keyedConfig, kvOptions({ dryRun: true }))
+
+    expect(fake.writes()).toEqual([])
+    expect(summary.warnings).toEqual([])
+    expect(summary.workers[0]!.changes.slice(1)).toEqual(['would create KV namespace tile-keys', 'would upload'])
+  })
+
+  it('names the KV permission when the token cannot list namespaces', async () => {
+    install({ [`GET ${KV}`]: new CloudflareFailure(403, [{ code: 10000, message: 'Authentication error' }]) })
+
+    const error = await reconcileCloudflareWorkers(keyedConfig, kvOptions()).catch(caught => caught)
+
+    expect(error.message).toContain('Workers KV Storage: Edit')
+    expect(installed.writes()).toEqual([])
+  })
+
+  it('lists namespaces once for several Workers', async () => {
+    const fake = install({
+      [`GET ${KV}`]: [{ id: 'ns1', title: 'tile-keys' }],
+      [`GET ${SCRIPT}/settings`]: NOT_FOUND,
+      [`PUT ${SCRIPT}`]: { id: 'my-tiles' },
+      [`GET /accounts/${ACCOUNT}/workers/scripts/my-tiles-2/settings`]: NOT_FOUND,
+      [`PUT /accounts/${ACCOUNT}/workers/scripts/my-tiles-2`]: { id: 'my-tiles-2' },
+    })
+
+    await reconcileCloudflareWorkers({ workers: { a: keyed, b: { ...keyed, name: 'my-tiles-2' } } }, kvOptions())
+
+    expect(fake.calls.filter(call => call.path === KV)).toHaveLength(1)
+  })
+})
+
 describe('workerBindings', () => {
+  it('skips a KV binding whose namespace id is unknown, with a warning', () => {
+    const warnings: string[] = []
+    const bindings = workerBindings(
+      { name: 'w', entry: 'w.ts', bindings: { kvNamespaces: { KEYS: 'missing' }, analyticsEngineDatasets: { USAGE: 'u' } } },
+      { warnings },
+    )
+    expect(bindings).toEqual([{ type: 'analytics_engine', name: 'USAGE', dataset: 'u' }])
+    expect(warnings[0]).toContain('KV namespace missing')
+  })
+
   it('adds the jurisdiction the config gives a bucket and drops reserved or duplicate names', () => {
     const warnings: string[] = []
     const bindings = workerBindings(

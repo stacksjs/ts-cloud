@@ -28,6 +28,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { resolveStatePath } from '@ts-cloud/core'
 import { CloudflareProvider } from '../dns/cloudflare'
+import { KvApiError, KvProvider } from '../kv/provider'
 import { R2Provider } from '../r2/provider'
 import { bundleWorker } from './bundle'
 import {
@@ -142,6 +143,7 @@ export async function reconcileCloudflareWorkers(
   const ctx: ReconcileContext = {
     workers: new WorkersProvider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
     r2: new R2Provider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
+    kv: new KvProvider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
     cloudflare: new CloudflareProvider(options.apiToken, { zoneId: options.zoneId, accountId: options.accountId }),
     apiToken: options.apiToken,
     fetch: options.fetch ?? ((input, init) => fetch(input, init)),
@@ -264,6 +266,7 @@ async function reconcileStaleDomains(worker: WorkerConfig, summary: WorkerSummar
 interface ReconcileContext {
   workers: WorkersProvider
   r2: R2Provider
+  kv: KvProvider
   cloudflare: CloudflareProvider
   apiToken: string
   fetch: (input: string, init?: RequestInit) => Promise<Response>
@@ -282,6 +285,11 @@ interface ReconcileContext {
   attached?: WorkerCustomDomain[] | null
   /** Hostname to bucket name for every R2 custom domain on the account, scanned once on first need. */
   r2AccountDomains?: Map<string, string> | null
+  /**
+   * KV namespace title to id, listed once on first need. A namespace a dry
+   * run would create maps to an empty id.
+   */
+  kvNamespaceIds?: Map<string, string>
 }
 
 /** One Worker, start to finish. */
@@ -299,6 +307,8 @@ async function reconcileWorker(worker: WorkerConfig, summary: WorkerSummary, ctx
     throw new Error(`Worker ${name}: ${messageOf(error)}`)
   }
   summary.changes.push(`bundled ${formatSize(bundle.size)}`)
+
+  await ensureKvNamespaces(worker, summary, ctx)
 
   const upload: WorkerUpload = {
     mainModule: bundle.name,
@@ -321,6 +331,43 @@ async function reconcileWorker(worker: WorkerConfig, summary: WorkerSummary, ctx
 
   for (const domain of normalizeDomains(worker.customDomains))
     await reconcileDomain(name, domain, summary, ctx)
+}
+
+/**
+ * Make every KV namespace the Worker binds exist, so the upload can bind it by
+ * id. The account's namespaces are listed once per run.
+ *
+ * Throws: a Worker uploaded without a namespace it reads would fail at
+ * runtime, which is worse than a failed deploy. A refused call names the
+ * token permission it needs.
+ */
+async function ensureKvNamespaces(worker: WorkerConfig, summary: WorkerSummary, ctx: ReconcileContext): Promise<void> {
+  const titles = [...new Set(Object.values(worker.bindings?.kvNamespaces ?? {}))]
+  if (titles.length === 0)
+    return
+
+  try {
+    if (!ctx.kvNamespaceIds)
+      ctx.kvNamespaceIds = new Map((await ctx.kv.listNamespaces()).map(namespace => [namespace.title, namespace.id]))
+    for (const title of titles) {
+      if (ctx.kvNamespaceIds.has(title))
+        continue
+      if (ctx.dryRun) {
+        ctx.kvNamespaceIds.set(title, '')
+        summary.changes.push(`would create KV namespace ${title}`)
+        continue
+      }
+      const namespace = await ctx.kv.createNamespace(title)
+      ctx.kvNamespaceIds.set(title, namespace.id)
+      summary.changes.push(`created KV namespace ${title}`)
+    }
+  }
+  catch (error) {
+    const refused = error instanceof KvApiError && (error.status === 401 || error.status === 403)
+    throw new Error(refused
+      ? `Worker ${worker.name}: the Cloudflare API token cannot manage KV namespaces; give it Workers KV Storage: Edit. (${messageOf(error)})`
+      : `Worker ${worker.name}: ensuring its KV namespaces failed: ${messageOf(error)}`)
+  }
 }
 
 /** One declared hostname on one Worker. */
@@ -503,12 +550,17 @@ async function dnsRecordsAt(ctx: ReconcileContext, zoneId: string, hostname: str
 
 /**
  * Config bindings to the API's shape: R2 buckets (with the jurisdiction the
- * config's r2 block gives the bucket, if any) and plain-text vars.
+ * config's r2 block gives the bucket, if any), plain-text vars, KV namespaces
+ * (by the id `kvNamespaceIds` gives each title) and Analytics Engine datasets.
  *
  * A name used twice, or the reserved content-hash name, is dropped with a
- * warning rather than letting the upload fail on it.
+ * warning rather than letting the upload fail on it, as is a KV namespace
+ * with no known id.
  */
-export function workerBindings(worker: WorkerConfig, ctx: { warnings: string[], r2Buckets?: R2Config }): WorkerBinding[] {
+export function workerBindings(
+  worker: WorkerConfig,
+  ctx: { warnings: string[], r2Buckets?: R2Config, kvNamespaceIds?: Map<string, string> },
+): WorkerBinding[] {
   const bindings: WorkerBinding[] = []
   const seen = new Set<string>()
   const take = (binding: string): boolean => {
@@ -541,6 +593,19 @@ export function workerBindings(worker: WorkerConfig, ctx: { warnings: string[], 
   for (const [binding, text] of Object.entries(worker.bindings?.vars ?? {})) {
     if (take(binding))
       bindings.push({ type: 'plain_text', name: binding, text: String(text) })
+  }
+  for (const [binding, title] of Object.entries(worker.bindings?.kvNamespaces ?? {})) {
+    const id = ctx.kvNamespaceIds?.get(title)
+    if (id === undefined) {
+      ctx.warnings.push(`Workers: ${worker.name}: KV namespace ${title} for binding ${binding} has no known id, binding skipped.`)
+      continue
+    }
+    if (take(binding))
+      bindings.push({ type: 'kv_namespace', name: binding, namespace_id: id })
+  }
+  for (const [binding, dataset] of Object.entries(worker.bindings?.analyticsEngineDatasets ?? {})) {
+    if (take(binding))
+      bindings.push({ type: 'analytics_engine', name: binding, dataset })
   }
   return bindings
 }
