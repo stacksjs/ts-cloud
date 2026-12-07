@@ -209,6 +209,17 @@ describe('release staging without a CloudFormation stack', () => {
     expect(aws.callsTo('s3', 'createBucket')[0]!.args[0]).toBe('acme-production-deploy')
     expect(aws.callsTo('s3', 'putPublicAccessBlock')[0]!.args[1]).toEqual({ BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
     expect(aws.callsTo('s3', 'putBucketEncryption')[0]!.args[1]).toBe('AES256')
+    expect(aws.callsTo('s3', 'putBucketPolicy')[0]!.args).toEqual(['acme-production-deploy', {
+      Version: '2012-10-17',
+      Statement: [{
+        Sid: 'DenyInsecureTransport',
+        Effect: 'Deny',
+        Principal: '*',
+        Action: 's3:*',
+        Resource: ['arn:aws:s3:::acme-production-deploy', 'arn:aws:s3:::acme-production-deploy/*'],
+        Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+      }],
+    }])
     expect(aws.callsTo('s3', 'putBucketTagging')[0]!.args[1]).toContainEqual({ Key: 'Project', Value: 'acme' })
     expect(aws.callsTo('s3', 'putBucketLifecycleConfiguration')[0]!.args[1]).toEqual([
       { ID: 'expire-old-releases', Status: 'Enabled', Filter: { Prefix: 'releases/' }, Expiration: { Days: STAGING_RELEASE_EXPIRY_DAYS } },

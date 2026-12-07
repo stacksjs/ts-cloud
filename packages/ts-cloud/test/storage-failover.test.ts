@@ -260,11 +260,22 @@ describe('deploy-time replica steps', () => {
     while (spies.length) spies.pop()!.mockRestore()
   })
 
-  it('creates a missing replica private, encrypted and versioned', async () => {
+  const tlsOnly = {
+      Sid: 'DenyInsecureTransport',
+      Effect: 'Deny',
+      Principal: '*',
+      Action: 's3:*',
+      Resource: ['arn:aws:s3:::dst', 'arn:aws:s3:::dst/*'],
+      Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+    }
+
+  it('creates a missing replica private, encrypted, TLS-only and versioned', async () => {
     spy('headBucket', async () => ({ exists: false }))
     const created = spy('createBucket', async () => {})
     const pab = spy('putPublicAccessBlock', async () => {})
     const enc = spy('putBucketEncryption', async () => {})
+    spy('getBucketPolicy', async () => null)
+    const policy = spy('putBucketPolicy', async () => {})
     spy('getBucketVersioning', async () => ({}))
     const versioning = spy('putBucketVersioning', async () => {})
 
@@ -277,6 +288,7 @@ describe('deploy-time replica steps', () => {
       RestrictPublicBuckets: true,
     })
     expect(enc).toHaveBeenCalledWith('dst', 'AES256')
+    expect(policy.mock.calls).toEqual([['dst', { Version: '2012-10-17', Statement: [tlsOnly] }]])
     expect(versioning).toHaveBeenCalledWith('dst', 'Enabled')
   })
 
@@ -285,10 +297,14 @@ describe('deploy-time replica steps', () => {
     const created = spy('createBucket', async () => {})
     spy('putPublicAccessBlock', async () => {})
     spy('putBucketEncryption', async () => {})
+    // Already TLS-only, beside a grant of its own: its policy is not rewritten.
+    spy('getBucketPolicy', async () => ({ Version: '2012-10-17', Statement: [{ Sid: 'AllowCloudFrontFailoverRead' }, tlsOnly] }))
+    const policy = spy('putBucketPolicy', async () => {})
     spy('getBucketVersioning', async () => ({ Status: 'Enabled' }))
     const versioning = spy('putBucketVersioning', async () => {})
     await ensureFailoverReplicaBuckets([replica])
     expect(created).not.toHaveBeenCalled()
+    expect(policy).not.toHaveBeenCalled()
     expect(versioning).not.toHaveBeenCalled()
 
     while (spies.length) spies.pop()!.mockRestore()
@@ -316,9 +332,19 @@ describe('deploy-time replica steps', () => {
     })
     const [bucket, policy] = put.mock.calls[0] as [string, any]
     expect(bucket).toBe('dst')
-    expect(policy.Statement).toHaveLength(2)
+    expect(policy.Statement).toHaveLength(3)
     expect(policy.Statement[0].Sid).toBe('SomeoneElse')
     expect(policy.Statement[1].Condition.StringEquals['AWS:SourceArn']).toBe('arn:aws:cloudfront::123:distribution/E1')
+    // Writing the grant never drops the deny on plain HTTP.
+    expect(policy.Statement[2]).toEqual(tlsOnly)
+  })
+
+  it('keeps one copy of the deny when the replica policy already has it', async () => {
+    spy('getBucketPolicy', async () => ({ Version: '2012-10-17', Statement: [tlsOnly] }))
+    const put = spy('putBucketPolicy', async () => {})
+    await grantFailoverReplicaAccess([replica], { publicCloudFrontDistributionArn: 'arn:aws:cloudfront::123:distribution/E1' })
+    const [, policy] = put.mock.calls[0] as [string, any]
+    expect(policy.Statement.map((statement: any) => statement.Sid)).toEqual(['AllowCloudFrontFailoverRead', 'DenyInsecureTransport'])
   })
 
   it('refuses to grant access without the distribution ARN output', async () => {
