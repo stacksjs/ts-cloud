@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AwsDriver } from '../../src/drivers/aws/driver'
-import { awsBoxRoleName, buildBoxInlinePolicy, ensureBoxInstanceProfile, removeBoxInstanceProfile, SSM_CORE_POLICY_ARN } from '../../src/drivers/aws/instance-profile'
+import { awsBoxRoleName, buildBoxInlinePolicy, ensureBoxInstanceProfile, removeBoxInstanceProfile } from '../../src/drivers/aws/instance-profile'
 import { ensureStagingBucket, STAGING_RELEASE_EXPIRY_DAYS } from '../../src/drivers/aws/staging-bucket'
 import { resolveAwsInstanceType } from '@ts-cloud/core'
 import type { ElasticIpApi } from '../../src/drivers/aws/elastic-ip'
@@ -112,7 +112,22 @@ describe('AwsDriver.provisionComputeInfrastructure image selection', () => {
 describe('box instance profile', () => {
   const iamOf = (aws: FakeAws): BoxIamApi => aws.client<BoxIamApi>('iam')('us-east-1')
 
-  it('creates a tagged role and profile with SSM core and a project-scoped inline policy', async () => {
+  // The agent's policy, and the one the role carried before, which is the
+  // same with a read of every parameter in the account (stacksjs/stacks#3624).
+  const agentPolicy = 'arn:aws:iam::aws:policy/AmazonSSMManagedEC2InstanceDefaultPolicy'
+  const formerAgentPolicy = 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+  const existingRole = {
+    getRole: () => ({ RoleName: 'acme-production-box' }),
+    listRoleTags: () => ({ Tags: [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'ManagedBy', Value: 'ts-cloud' }] }),
+    getInstanceProfile: () => ({ InstanceProfileName: 'acme-production-box' }),
+    listInstanceProfilesForRole: () => ({ InstanceProfiles: [{ InstanceProfileName: 'acme-production-box' }] }),
+  }
+  /** The managed policies put on and taken off, in the order it happened. */
+  const managedPolicyCalls = (aws: FakeAws): string[] => aws.calls
+    .filter(call => call.service === 'iam' && ['attachRolePolicy', 'detachRolePolicy', 'putRolePolicy', 'deleteRole'].includes(call.method))
+    .map(call => [call.method, call.args[0].PolicyArn?.split('/').pop()].filter(Boolean).join(' '))
+
+  it('creates a tagged role and profile with the agent\'s policy and a project-scoped inline policy', async () => {
     const aws = fakeAws(freshAccountHandlers())
     const result = await ensureBoxInstanceProfile(iamOf(aws), config(), 'production')
     expect(result).toEqual({ name: 'acme-production-box', created: true })
@@ -120,7 +135,9 @@ describe('box instance profile', () => {
     expect(role.RoleName).toBe('acme-production-box')
     expect(JSON.parse(role.AssumeRolePolicyDocument).Statement[0].Principal.Service).toBe('ec2.amazonaws.com')
     expect(role.Tags).toContainEqual({ Key: 'ManagedBy', Value: 'ts-cloud' })
-    expect(aws.callsTo('iam', 'attachRolePolicy')[0]!.args[0].PolicyArn).toBe(SSM_CORE_POLICY_ARN)
+    expect(aws.callsTo('iam', 'attachRolePolicy').map(call => call.args[0])).toEqual([{ RoleName: 'acme-production-box', PolicyArn: agentPolicy }])
+    // A role made now never had the former policy: there is nothing to take off.
+    expect(aws.callsTo('iam', 'detachRolePolicy')).toHaveLength(0)
     expect(aws.callsTo('iam', 'createInstanceProfile')[0]!.args[0].InstanceProfileName).toBe('acme-production-box')
     expect(aws.callsTo('iam', 'addRoleToInstanceProfile')[0]!.args[0]).toEqual({ InstanceProfileName: 'acme-production-box', RoleName: 'acme-production-box' })
   })
@@ -154,6 +171,48 @@ describe('box instance profile', () => {
     expect(aws.callsTo('iam', 'createInstanceProfile')).toHaveLength(0)
     // Policies are re-converged so a config change (a new backup bucket) applies.
     expect(aws.callsTo('iam', 'putRolePolicy')).toHaveLength(1)
+  })
+
+  it('moves an existing role to the agent policy that reads no parameters, putting it on before the old one comes off', async () => {
+    // The other way round, the agent is without permissions in between and a
+    // deploy in flight loses its channel to the box.
+    const aws = fakeAws(freshAccountHandlers({ iam: existingRole }))
+    await ensureBoxInstanceProfile(iamOf(aws), config(), 'production')
+
+    expect(managedPolicyCalls(aws)).toEqual([
+      'attachRolePolicy AmazonSSMManagedEC2InstanceDefaultPolicy',
+      'detachRolePolicy AmazonSSMManagedInstanceCore',
+      'putRolePolicy',
+    ])
+    expect(aws.callsTo('iam', 'detachRolePolicy')[0]!.args[0]).toEqual({ RoleName: 'acme-production-box', PolicyArn: formerAgentPolicy })
+  })
+
+  it('finds nothing to take off a role that was moved already', async () => {
+    const aws = fakeAws(freshAccountHandlers({
+      iam: {
+        ...existingRole,
+        detachRolePolicy: () => {
+          throw new Error(`NoSuchEntity: Policy ${formerAgentPolicy} was not found.`)
+        },
+      },
+    }))
+    expect(await ensureBoxInstanceProfile(iamOf(aws), config(), 'production')).toEqual({ name: 'acme-production-box', created: false })
+    expect(aws.callsTo('iam', 'putRolePolicy')).toHaveLength(1)
+  })
+
+  it('stops, naming the permission it needs, when the former policy cannot be taken off', async () => {
+    // Going on would leave the box reading every parameter, and say nothing.
+    const aws = fakeAws(freshAccountHandlers({
+      iam: {
+        ...existingRole,
+        detachRolePolicy: () => {
+          throw new Error('AccessDenied: User: arn:aws:iam::123456789012:user/deploy is not authorized to perform: iam:DetachRolePolicy')
+        },
+      },
+    }))
+    await expect(ensureBoxInstanceProfile(iamOf(aws), config(), 'production')).rejects.toThrow(
+      'Could not take AmazonSSMManagedInstanceCore off the role acme-production-box: AccessDenied: User: arn:aws:iam::123456789012:user/deploy is not authorized to perform: iam:DetachRolePolicy. The deploying credentials need iam:DetachRolePolicy on it.',
+    )
   })
 
   it('refuses to adopt a same-named role another project owns', async () => {
@@ -197,6 +256,28 @@ describe('box instance profile', () => {
     const handMade = fakeAws({ iam: { listRoleTags: () => ({ Tags: [] }) } })
     expect(await removeBoxInstanceProfile(iamOf(handMade), 'acme', 'production')).toEqual([])
     expect(handMade.callsTo('iam', 'deleteRole')).toHaveLength(0)
+  })
+
+  it('takes both agent policies off before deleting a role, whichever of them it carries', async () => {
+    // IAM refuses to delete a role with a managed policy attached, and a role
+    // not converged since the change still has the former one.
+    for (const carried of [agentPolicy, formerAgentPolicy]) {
+      const aws = fakeAws({
+        iam: {
+          listRoleTags: existingRole.listRoleTags,
+          detachRolePolicy: ({ PolicyArn }: { PolicyArn: string }) => {
+            if (PolicyArn !== carried) throw new Error(`NoSuchEntity: Policy ${PolicyArn} was not found.`)
+            return {}
+          },
+        },
+      })
+      expect(await removeBoxInstanceProfile(iamOf(aws), 'acme', 'production')).toEqual(['instance profile acme-production-box', 'IAM role acme-production-box'])
+      expect(managedPolicyCalls(aws)).toEqual([
+        'detachRolePolicy AmazonSSMManagedEC2InstanceDefaultPolicy',
+        'detachRolePolicy AmazonSSMManagedInstanceCore',
+        'deleteRole',
+      ])
+    }
   })
 })
 

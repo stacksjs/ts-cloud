@@ -3752,8 +3752,10 @@ export interface ComputeConfig {
      * least-privilege role and profile named `<slug>-<environment>-box`
      * (and removes it on teardown). A profile you name here must grant at
      * least:
-     * - the AWS-managed `AmazonSSMManagedInstanceCore` policy, so deploys
-     *   (SSM Run Command) reach the box;
+     * - the AWS-managed `AmazonSSMManagedEC2InstanceDefaultPolicy`, so
+     *   deploys (SSM Run Command) reach the box. `AmazonSSMManagedInstanceCore`
+     *   does that too, and also lets the box read every parameter in the
+     *   account;
      * - `s3:GetObject` on `arn:aws:s3:::<slug>-<environment>-deploy/releases/*`
      *   and `.../bootstrap/*`, so the box can pull the releases it is sent
      *   and a first-boot script too large for user data;

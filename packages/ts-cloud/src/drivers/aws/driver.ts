@@ -171,7 +171,8 @@ export class AwsDriver implements CloudDriver {
    * tagged so deploys (SSM) find it. Idempotent: reuses a running instance.
    *
    * Deploys run over SSM, so the instance needs the SSM agent (in Canonical's
-   * images) and an instance profile granting AmazonSSMManagedInstanceCore.
+   * images) and an instance profile granting the agent's permissions
+   * (AmazonSSMManagedEC2InstanceDefaultPolicy).
    * Unless `compute.server.iamInstanceProfile` names one, a least-privilege
    * role and profile are created for the box (see `ensureBoxInstanceProfile`).
    */

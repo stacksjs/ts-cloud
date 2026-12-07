@@ -6,19 +6,28 @@
  * the SSM agent's core permissions and read access to that bucket. Without
  * one the first deploy fails until somebody builds IAM resources by hand.
  *
- * The profile ts-cloud creates is least-privilege: the AWS-managed
- * `AmazonSSMManagedInstanceCore` policy plus one inline policy limited to this
- * project's own bucket prefixes (release staging, and the backup prefix when
- * scheduled backups go to AWS S3). It is tagged so teardown removes only what
- * ts-cloud created. A configured `compute.server.iamInstanceProfile` is used
- * unchanged and nothing is created.
+ * The profile ts-cloud creates is least-privilege: the AWS-managed policy for
+ * the Systems Manager agent plus one inline policy limited to this project's
+ * own bucket prefixes (release staging, and the backup prefix when scheduled
+ * backups go to AWS S3). It is tagged so teardown removes only what ts-cloud
+ * created. A configured `compute.server.iamInstanceProfile` is used unchanged
+ * and nothing is created.
+ *
+ * The agent's policy is `AmazonSSMManagedEC2InstanceDefaultPolicy`. The role
+ * used to carry `AmazonSSMManagedInstanceCore`, which is the same policy with
+ * `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the
+ * account added, so a box could read every other project's parameters
+ * (stacksjs/stacks#3624). A role made before the change has that policy taken
+ * off when a box is next launched under it: a first box, or a replacement.
+ * The role of a box that is already running is not touched by a deploy.
  */
 import type { CloudConfig, IAMPolicyStatement } from '@ts-cloud/core'
 import type { IAMClient } from '../../aws/iam'
-import { backupStatements } from '@ts-cloud/core'
+import { backupStatements, SSM_AGENT_POLICY_ARN } from '@ts-cloud/core'
 import { awsErrorIs, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { awsStagingBucketName } from './staging-bucket'
 
+/** The agent policy a box role carried before, kept by name so it can be taken off. */
 export const SSM_CORE_POLICY_ARN = 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
 export const BOX_INLINE_POLICY_NAME = 'ts-cloud-box'
 
@@ -98,7 +107,10 @@ export async function ensureBoxInstanceProfile(iam: BoxIamApi, config: CloudConf
       Tags: tags,
     })
   }
-  await iam.attachRolePolicy({ RoleName: name, PolicyArn: SSM_CORE_POLICY_ARN })
+  // The new policy goes on before the old one comes off, so the agent is
+  // never without its permissions and a deploy in flight keeps its channel.
+  await iam.attachRolePolicy({ RoleName: name, PolicyArn: SSM_AGENT_POLICY_ARN })
+  if (roleExists) await detachFormerAgentPolicy(iam, name)
   await iam.putRolePolicy({ RoleName: name, PolicyName: BOX_INLINE_POLICY_NAME, PolicyDocument: JSON.stringify(buildBoxInlinePolicy(config, environment)) })
 
   let created = false
@@ -116,6 +128,22 @@ export async function ensureBoxInstanceProfile(iam: BoxIamApi, config: CloudConf
     created = true
   }
   return { name, created }
+}
+
+/**
+ * Take the former agent policy off a role that still carries it. A role
+ * without it is as it should be. Any other failure stops the deploy: going on
+ * would leave the box able to read every parameter in the account, and say
+ * nothing about it.
+ */
+async function detachFormerAgentPolicy(iam: Pick<BoxIamApi, 'detachRolePolicy'>, role: string): Promise<void> {
+  try {
+    await iam.detachRolePolicy({ RoleName: role, PolicyArn: SSM_CORE_POLICY_ARN })
+  }
+  catch (error) {
+    if (awsErrorIs(error, 'NoSuchEntity')) return
+    throw new Error(`Could not take AmazonSSMManagedInstanceCore off the role ${role}: ${error instanceof Error ? error.message : String(error)}. The deploying credentials need iam:DetachRolePolicy on it.`)
+  }
 }
 
 /**
@@ -141,6 +169,9 @@ export async function removeBoxInstanceProfile(iam: BoxIamApi, slug: string, env
   }
   await iam.removeRoleFromInstanceProfile({ InstanceProfileName: name, RoleName: name }).catch(ignoreMissing)
   await iam.deleteInstanceProfile({ InstanceProfileName: name }).catch(ignoreMissing)
+  // Both agent policies: a role that was never converged again still has the
+  // former one, and a role with any managed policy attached cannot be deleted.
+  await iam.detachRolePolicy({ RoleName: name, PolicyArn: SSM_AGENT_POLICY_ARN }).catch(ignoreMissing)
   await iam.detachRolePolicy({ RoleName: name, PolicyArn: SSM_CORE_POLICY_ARN }).catch(ignoreMissing)
   await iam.deleteRolePolicy({ RoleName: name, PolicyName: BOX_INLINE_POLICY_NAME }).catch(ignoreMissing)
   await iam.deleteRole({ RoleName: name }).catch(ignoreMissing)
