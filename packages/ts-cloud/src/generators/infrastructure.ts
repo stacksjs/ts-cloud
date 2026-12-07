@@ -301,12 +301,15 @@ export class InfrastructureGenerator {
     return normalized === '/' ? undefined : normalized
   }
 
+  /**
+   * Logical ID of the bucket generated for an `infrastructure.storage` entry:
+   * the one `Storage.createBucket` gives it, which comes from the bucket's
+   * physical name. It used to be built from `{slug}-{env}-s3-{name}`, an id no
+   * bucket in the template had, so a path-mounted website bucket was
+   * referenced by a resource that did not exist.
+   */
   private storageBucketLogicalId(slug: string, env: typeof this.environment, name: string): string {
-    return `${slug}-${env}-s3-${name}`
-      .split(/[^a-zA-Z0-9]+/)
-      .filter(Boolean)
-      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-      .join('')
+    return generateLogicalId(this.storageBucketName(slug, env, name))
   }
 
   private pathMountRewriteFunctionCode(mountPath: string, rewriteStyle: 'directory' | 'flat' = 'directory'): string {
