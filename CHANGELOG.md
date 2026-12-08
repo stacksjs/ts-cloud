@@ -1,3 +1,19 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.165...v0.16.166)
+
+## ✨ Features
+
+- **analytics-engine**: read Workers Analytics Engine datasets with SQL ([214d69c](https://github.com/stacksjs/ts-cloud/commit/214d69c)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.166 ([a01c8eb](https://github.com/stacksjs/ts-cloud/commit/a01c8eb)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: bump DEFAULT_POSTGRES_VERSION from 18.7 to 19.0 ([6c999e3](https://github.com/stacksjs/ts-cloud/commit/6c999e3)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.164...v0.16.165)
 
 ## ✨ Features
