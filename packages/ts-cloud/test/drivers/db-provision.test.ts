@@ -10,6 +10,7 @@ import {
   DEFAULT_POSTGRES_VERSION,
   DEFAULT_REDIS_VERSION,
   DEFAULT_VALKEY_VERSION,
+  DEFAULT_DRAGONFLY_VERSION,
   isLocalDatabase,
   managedServicePackages,
   pgAdminCommand,
@@ -66,6 +67,15 @@ describe('Postgres and Redis version pins', () => {
     expect(script).toContain("pantry start 'valkey'")
     expect(managedServicePackages({ postgres: true, valkey: {} })).toEqual(['postgresql.org@19.0', 'valkey.io@9.2.1'])
     expect(() => buildServicesProvisionScript({ valkey: { version: 'latest' } })).toThrow('managedServices.valkey.version must be an exact release')
+  })
+
+  it('supports managed Dragonfly pinned to 2.1 by default', () => {
+    expect(DEFAULT_DRAGONFLY_VERSION).toBe('2.1')
+    const script = buildServicesProvisionScript({ postgres: true, dragonfly: true }).join('\n')
+    expect(script).toContain("pantry install 'postgresql.org@19.0' 'dragonflydb.io@2.1'")
+    expect(script).toContain("pantry start 'dragonfly'")
+    expect(managedServicePackages({ postgres: true, dragonfly: {} })).toEqual(['postgresql.org@19.0', 'dragonflydb.io@2.1'])
+    expect(() => buildServicesProvisionScript({ dragonfly: { version: 'latest' } })).toThrow('managedServices.dragonfly.version must be an exact release')
   })
 
   it('guards the install with the major-upgrade check only when Postgres is declared', () => {

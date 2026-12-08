@@ -98,10 +98,11 @@ interface ServicePlan {
 export const DEFAULT_POSTGRES_VERSION = '19.0'
 export const DEFAULT_REDIS_VERSION = '8.12.0'
 export const DEFAULT_VALKEY_VERSION = '9.2.1'
+export const DEFAULT_DRAGONFLY_VERSION = '2.1'
 
 const EXACT_RELEASE = /^\d+\.\d+(?:\.\d+)?$/
 
-function pinnedRelease(service: 'postgres' | 'redis' | 'valkey', spec: ServiceSpec, fallback: string): string {
+function pinnedRelease(service: 'postgres' | 'redis' | 'valkey' | 'dragonfly', spec: ServiceSpec, fallback: string): string {
   const version = typeof spec === 'object' && spec ? spec.version : undefined
   if (version === undefined) return fallback
   if (typeof version !== 'string' || !EXACT_RELEASE.test(version))
@@ -122,6 +123,11 @@ export function managedRedisVersion(services: ComputeServicesConfig = {}): strin
 /** The exact `valkey.io` release a config installs. */
 export function managedValkeyVersion(services: ComputeServicesConfig = {}): string {
   return pinnedRelease('valkey', services.valkey, DEFAULT_VALKEY_VERSION)
+}
+
+/** The exact `dragonflydb.io` release a config installs. */
+export function managedDragonflyVersion(services: ComputeServicesConfig = {}): string {
+  return pinnedRelease('dragonfly', services.dragonfly, DEFAULT_DRAGONFLY_VERSION)
 }
 
 /**
@@ -186,7 +192,10 @@ function planServices(services: ComputeServicesConfig): ServicePlan {
     packages.push(`postgresql.org@${managedPostgresVersion(services)}`)
     names.push('postgres')
   }
-  if (enabled(services.valkey)) {
+  if (enabled(services.dragonfly)) {
+    packages.push(`dragonflydb.io@${managedDragonflyVersion(services)}`)
+    names.push('dragonfly')
+  } else if (enabled(services.valkey)) {
     packages.push(`valkey.io@${managedValkeyVersion(services)}`)
     names.push('valkey')
   } else if (enabled(services.redis)) {

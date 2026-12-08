@@ -5022,6 +5022,8 @@ export interface ComputeServicesConfig {
   redis?: boolean | { version?: string }
   /** `version`: exact Pantry release of `valkey.io` (BSD Redis-compatible fork); defaults to the tested one. */
   valkey?: boolean | { version?: string }
+  /** `version`: exact Pantry release of `dragonflydb.io` (multi-threaded Redis/Memcached-compatible store); defaults to the tested one. */
+  dragonfly?: boolean | { version?: string }
   memcached?: boolean | { version?: string }
   meilisearch?: boolean | { version?: string }
   /** Persistent authenticated search, with no development/default administrator key. */

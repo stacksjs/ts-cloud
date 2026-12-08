@@ -36,6 +36,7 @@ export const PANTRY_PACKAGES = {
   etcd: 'etcd.io',
   redis: 'redis.io',
   valkey: 'valkey.io',
+  dragonfly: 'dragonflydb.io',
   memcached: 'memcached.org',
   meilisearch: 'meilisearch.com',
   typesense: 'typesense.org',
