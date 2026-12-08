@@ -1,3 +1,21 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.168...v0.16.169)
+
+## 🐛 Bug Fixes
+
+- **aws**: keep a generated database's password in Secrets Manager ([5d2a91a](https://github.com/stacksjs/ts-cloud/commit/5d2a91a)) _(by glennmichael123)_ ([stacksjs/stacks#3623](https://github.com/stacksjs/stacks/issues/3623))
+
+## 📝 Documentation
+
+- **aws**: what a generated database is given ([a54398f](https://github.com/stacksjs/ts-cloud/commit/a54398f)) _(by glennmichael123)_ ([stacksjs/stacks#3623](https://github.com/stacksjs/stacks/issues/3623))
+
+## 🔧 Chores
+
+- release v0.16.169 _(by glennmichael123)_
+
+## Contributors
+
+- _glennmichael123_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.167...v0.16.168)
 
 ## 🐛 Bug Fixes
