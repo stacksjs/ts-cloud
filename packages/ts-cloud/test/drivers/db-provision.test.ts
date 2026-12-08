@@ -9,6 +9,7 @@ import {
   buildServicesProvisionScript,
   DEFAULT_POSTGRES_VERSION,
   DEFAULT_REDIS_VERSION,
+  DEFAULT_VALKEY_VERSION,
   isLocalDatabase,
   managedServicePackages,
   pgAdminCommand,
@@ -56,6 +57,15 @@ describe('Postgres and Redis version pins', () => {
       expect(() => buildServicesProvisionScript({ postgres: { version } })).toThrow('managedServices.postgres.version must be an exact release')
       expect(() => buildServicesProvisionScript({ redis: { version } })).toThrow('managedServices.redis.version must be an exact release')
     }
+  })
+
+  it('supports managed Valkey (BSD Redis-compatible fork) pinned to 9.2.1 by default', () => {
+    expect(DEFAULT_VALKEY_VERSION).toBe('9.2.1')
+    const script = buildServicesProvisionScript({ postgres: true, valkey: true }).join('\n')
+    expect(script).toContain("pantry install 'postgresql.org@19.0' 'valkey.io@9.2.1'")
+    expect(script).toContain("pantry start 'valkey'")
+    expect(managedServicePackages({ postgres: true, valkey: {} })).toEqual(['postgresql.org@19.0', 'valkey.io@9.2.1'])
+    expect(() => buildServicesProvisionScript({ valkey: { version: 'latest' } })).toThrow('managedServices.valkey.version must be an exact release')
   })
 
   it('guards the install with the major-upgrade check only when Postgres is declared', () => {

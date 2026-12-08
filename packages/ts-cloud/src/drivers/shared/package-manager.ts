@@ -35,6 +35,7 @@ export const PANTRY_PACKAGES = {
   vitess: 'vitess.io',
   etcd: 'etcd.io',
   redis: 'redis.io',
+  valkey: 'valkey.io',
   memcached: 'memcached.org',
   meilisearch: 'meilisearch.com',
   typesense: 'typesense.org',

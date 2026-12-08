@@ -5020,6 +5020,8 @@ export interface ComputeServicesConfig {
   postgres?: boolean | PostgresServiceConfig
   /** `version`: exact Pantry release of `redis.io`; defaults to the tested one. */
   redis?: boolean | { version?: string }
+  /** `version`: exact Pantry release of `valkey.io` (BSD Redis-compatible fork); defaults to the tested one. */
+  valkey?: boolean | { version?: string }
   memcached?: boolean | { version?: string }
   meilisearch?: boolean | { version?: string }
   /** Persistent authenticated search, with no development/default administrator key. */
