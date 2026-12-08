@@ -183,6 +183,33 @@ The comment on `compute.server.iamInstanceProfile` lists what that profile has t
 
 The jump box's role carries the agent's policy and nothing else, so a shell on it cannot read the account's parameters. `mountEfs` adds an NFS client's permissions on the one file system it mounts.
 
+## Databases
+
+A Postgres or MySQL entry in `infrastructure.databases` becomes an RDS instance set up the same way every time:
+
+- **No password in the template.** Secrets Manager generates the master password and the instance reads it through a dynamic reference, so the template, the stack's history and the console never hold it. A `password` in the config is refused. The `<name>DatabaseSecretArn` output names the secret, which also records the host, port and database once the instance exists.
+- **Private.** The instance sits in two private subnets in two availability zones, whose route table has no route out of the VPC. It is not publicly accessible, and its security group admits only the stack's own compute (its container services, instances and functions) on the engine's port.
+- **Backed up.** RDS keeps 7 days of automated backups, or `backupRetentionDays`, which takes 7 to 35. Deleting the stack takes a final snapshot and keeps the secret, because the snapshot restores with that password.
+- **Encrypted.** Storage, backups and snapshots are encrypted with a KMS key: the account's AWS managed key for RDS, or the key whose ARN `kmsKeyId` gives. Set it before the first deploy, because CloudFormation replaces the instance when the key changes.
+- **Kept current.** Minor versions upgrade in the maintenance window.
+
+`multiAZ: true` adds a standby in a second availability zone that RDS fails over to. It about doubles what the instance costs, so it is off unless asked for.
+
+```typescript
+infrastructure: {
+  databases: {
+    main: {
+      engine: 'postgres',
+      multiAZ: true,
+      backupRetentionDays: 14,
+      kmsKeyId: 'arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab',
+    },
+  },
+}
+```
+
+When the stack has one such database and a container service, the containers get `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE` and `DB_SSL=true` in their environment, and ECS reads `DB_USERNAME` and `DB_PASSWORD` from the secret with the task execution role when a task starts. With several databases nothing is injected, and the app takes the one it uses from the outputs.
+
 ## The account itself: password policy and root-user alarm
 
 Two things the benchmark asks for belong to the AWS account and to no stack, so no deploy sets them. They are done once per account, by asking: `planAccountHardening` looks, and `applyAccountHardening` makes the changes a plan lists.
@@ -257,6 +284,8 @@ Among the roles an app's servers and containers run as, two grants on `*` remain
 
 ## What this does not cover
 
+- A database's master password is not rotated. It stays what Secrets Manager generated until someone changes it.
+- `parameters` on a database is not applied, so RDS for MySQL, which accepts connections without TLS by default, cannot be made to refuse them from the config. RDS for Postgres refuses them by default from version 15.
 - Other roles a stack can contain, such as a function's or the serverless realtime handler's, are as they were.
 - A template built with `CloudFormationBuilder` gets IMDSv2 and the agent's policy. Its buckets do not get the transport statement, and its server role carries no grant for the app.
 - The role of a lightweight box that is already running, as described above.
