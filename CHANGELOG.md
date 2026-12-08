@@ -1,3 +1,28 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.166...v0.16.167)
+
+## ✨ Features
+
+- **aws**: plan and apply the account's password policy and root-user alarm ([960eaea](https://github.com/stacksjs/ts-cloud/commit/960eaea)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **aws**: a CloudTrail client, metric filters and the alarms on a metric ([f777b31](https://github.com/stacksjs/ts-cloud/commit/f777b31)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **deploy**: add ephemeral staging/dev environment helpers and Buddy command generator ([32292e8](https://github.com/stacksjs/ts-cloud/commit/32292e8)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: add managed Dragonfly 2.1 service support via Pantry ([8b43f55](https://github.com/stacksjs/ts-cloud/commit/8b43f55)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: add managed Valkey 9.2.1 service support via Pantry ([d52dd4e](https://github.com/stacksjs/ts-cloud/commit/d52dd4e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **aws**: a failed read in account hardening keeps AWS's error ([03a80bf](https://github.com/stacksjs/ts-cloud/commit/03a80bf)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **waf**: let compute.waf set the methods CRS rule 911100 allows ([eca3008](https://github.com/stacksjs/ts-cloud/commit/eca3008)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.167 _(by glennmichael123)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+- _glennmichael123_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.165...v0.16.166)
 
 ## ✨ Features
