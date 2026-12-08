@@ -16,11 +16,32 @@ export interface MetricDatapoint {
 /** A CloudWatch alarm summary. */
 export interface MetricAlarm {
   AlarmName?: string
+  AlarmArn?: string
   StateValue?: string
   MetricName?: string
   ComparisonOperator?: string
   Threshold?: number
   Namespace?: string
+  /** What the alarm does on entering ALARM: ARNs, an SNS topic's among them. */
+  AlarmActions?: string[]
+  /** False when the alarm is muted: it changes state and runs none of its actions. */
+  ActionsEnabled?: boolean
+}
+
+/** An alarm as the query API returns it, read into the fields this client reports. */
+function toMetricAlarm(a: any): MetricAlarm {
+  const actions = a.AlarmActions?.member
+  return {
+    AlarmName: a.AlarmName,
+    AlarmArn: a.AlarmArn,
+    StateValue: a.StateValue,
+    MetricName: a.MetricName,
+    ComparisonOperator: a.ComparisonOperator,
+    Threshold: a.Threshold != null ? Number(a.Threshold) : undefined,
+    Namespace: a.Namespace,
+    AlarmActions: actions == null || actions === '' ? [] : Array.isArray(actions) ? actions : [actions],
+    ActionsEnabled: a.ActionsEnabled == null ? undefined : a.ActionsEnabled === true || a.ActionsEnabled === 'true',
+  }
 }
 
 /**
@@ -144,14 +165,33 @@ export class CloudWatchClient {
     const response = result.DescribeAlarmsResult || result
     let alarms = response?.MetricAlarms?.member ?? []
     if (!Array.isArray(alarms)) alarms = alarms ? [alarms] : []
-    return alarms.map((a: any) => ({
-      AlarmName: a.AlarmName,
-      StateValue: a.StateValue,
-      MetricName: a.MetricName,
-      ComparisonOperator: a.ComparisonOperator,
-      Threshold: a.Threshold != null ? Number(a.Threshold) : undefined,
-      Namespace: a.Namespace,
-    }))
+    return alarms.map(toMetricAlarm)
+  }
+
+  /**
+   * The alarms that watch one metric. A metric with dimensions is matched
+   * only when they are given; a metric filter's metric has none.
+   */
+  async describeAlarmsForMetric(options: {
+    Namespace: string
+    MetricName: string
+    Dimensions?: Array<{ Name: string; Value: string }>
+  }): Promise<MetricAlarm[]> {
+    const params: Record<string, any> = {
+      Action: 'DescribeAlarmsForMetric',
+      Namespace: options.Namespace,
+      MetricName: options.MetricName,
+    }
+    ;(options.Dimensions ?? []).forEach((d, i) => {
+      params[`Dimensions.member.${i + 1}.Name`] = d.Name
+      params[`Dimensions.member.${i + 1}.Value`] = d.Value
+    })
+
+    const result = await this.query(params)
+    const response = result?.DescribeAlarmsForMetricResult || result
+    let alarms = response?.MetricAlarms?.member ?? []
+    if (!Array.isArray(alarms)) alarms = alarms ? [alarms] : []
+    return alarms.map(toMetricAlarm)
   }
 
   /** Create or update a metric alarm. */
