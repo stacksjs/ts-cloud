@@ -392,6 +392,27 @@ describe('cache rules', () => {
     expect(edgeTtl(assets)).toBeGreaterThan(edgeTtl(documents))
   })
 
+  it('leaves an asset\'s browser lifetime to the origin', () => {
+    // The rule matches by extension, and `/favicon.svg` has the same extension
+    // as `/app.4f2a9c.svg`. A year forced onto both kept a redesigned favicon,
+    // touch icon and social image out of every returning visitor's browser
+    // after the deploy that replaced them, where no purge can reach. The origin
+    // already tells the two apart, so its header is the one that goes out.
+    const assets = buildStaticSiteCacheRules(['example.com']).find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).browser_ttl).toEqual({ mode: 'respect_origin' })
+  })
+
+  it('still holds assets at the edge, where a deploy can purge them', () => {
+    const assets = buildStaticSiteCacheRules(['example.com']).find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).edge_ttl).toEqual({ mode: 'override_origin', default: 2_592_000 })
+  })
+
+  it('forces a browser lifetime onto assets only when one is configured', () => {
+    const assets = buildStaticSiteCacheRules(['example.com'], { assetBrowserTtl: 86_400 })
+      .find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).browser_ttl).toEqual({ mode: 'override_origin', default: 86_400 })
+  })
+
   it('produces nothing when disabled', () => {
     expect(buildStaticSiteCacheRules(['example.com'], { enabled: false })).toEqual([])
   })

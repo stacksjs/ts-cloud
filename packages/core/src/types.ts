@@ -5655,11 +5655,16 @@ export interface CloudflareZoneSettingsConfig {
 export interface CloudflareCacheRulesConfig {
   /** Generate cache rules at all. @default true */
   enabled?: boolean
-  /** Extensions treated as immutable, fingerprinted build output. */
+  /** Extensions treated as static assets. */
   assetExtensions?: string[]
   /** Edge TTL for those assets, in seconds. @default 2592000 (30 days) */
   assetEdgeTtl?: number
-  /** Browser TTL for those assets, in seconds. @default 31536000 (1 year) */
+  /**
+   * Browser TTL for those assets, in seconds. Unset, the origin's own
+   * `Cache-Control` reaches the browser as sent: a year for the fingerprinted
+   * urls it knows, far less for names like `/favicon.svg` that never change.
+   * Set a number only when every asset url changes with its content.
+   */
   assetBrowserTtl?: number
   /** Edge TTL for HTML documents, in seconds. @default 3600 */
   documentEdgeTtl?: number

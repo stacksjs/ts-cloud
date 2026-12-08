@@ -91,7 +91,7 @@ export default {
               hsts: { enabled: true, maxAge: 31536000, includeSubdomains: true },
             },
             cache: {
-              assetEdgeTtl: 2592000,     // 30d for fingerprinted build output
+              assetEdgeTtl: 2592000,     // 30d at the edge for static assets
               documentEdgeTtl: 3600,     // 1h for HTML
             },
           },
@@ -168,9 +168,14 @@ that have nothing to do with this deploy, and an unscoped catch-all would start
 caching someone else's dynamic responses. In order:
 
 1. **bypass** — any `bypassPaths` prefixes, uncached.
-2. **fingerprinted assets** — `.js`, `.css`, images, fonts, `.wasm` and friends:
-   30d edge / 1y browser by default. Their URLs contain a content hash, so the
-   bytes at a URL never change.
+2. **assets** — `.js`, `.css`, images, fonts, `.wasm` and friends: 30d at the
+   edge by default, where each deploy's purge takes stale copies back. The
+   browser lifetime is whatever the origin sent. Only the origin knows which
+   URLs carry a content hash: stx and Stacks answer those with a year and
+   `immutable`, and a name that never changes (`/favicon.svg`, `/og-image.png`)
+   with an hour or less. Set `assetBrowserTtl` to force one lifetime onto every
+   matching extension, which is only right when every asset URL changes with
+   its content: no purge reaches a browser's cache.
 3. **documents** — everything else (HTML): 1h edge, browser revalidates. HTML
    carries the references to the fingerprinted files, so caching it as long
    would pin visitors to a stale deploy.
