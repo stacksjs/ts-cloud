@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.167...v0.16.168)
+
+## 🐛 Bug Fixes
+
+- **cloudflare**: leave an asset's browser lifetime to the origin ([f37b23f](https://github.com/stacksjs/ts-cloud/commit/f37b23f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.168 ([9e71c07](https://github.com/stacksjs/ts-cloud/commit/9e71c07)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.166...v0.16.167)
 
 ## ✨ Features
