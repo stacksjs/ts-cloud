@@ -5692,22 +5692,43 @@ export interface DatabaseItemConfig {
   engine?: 'dynamodb' | 'postgres' | 'mysql'
   partitionKey?: string | { name: string; type: string }
   sortKey?: string | { name: string; type: string }
+  /**
+   * The Postgres or MySQL master user.
+   * @default 'postgres' for Postgres, 'admin' for MySQL
+   */
   username?: string
-  password?: string
+  /**
+   * Not accepted. The master password is generated in AWS Secrets Manager and
+   * the instance reads it from there, so a password is never written into the
+   * template. The stack output `<name>DatabaseSecretArn` names the secret.
+   */
+  password?: never
   storage?: number
   instanceClass?: string
+  /** The engine version. A major version alone takes RDS's current minor. @default '16' for Postgres, '8.4' for MySQL */
   version?: string
   allocatedStorage?: number
   maxAllocatedStorage?: number
+  /** A standby in a second availability zone that RDS fails over to. @default false */
   multiAZ?: boolean
+  /** Days of automated backups RDS keeps, from 7 to 35. @default 7 */
   backupRetentionDays?: number
+  /**
+   * The ARN of the KMS key that encrypts the storage, its backups and
+   * snapshots. Storage is always encrypted; unset, RDS uses the account's AWS
+   * managed key for RDS. Set it before the first deploy: CloudFormation
+   * replaces the instance when the key changes.
+   */
+  kmsKeyId?: string
   preferredBackupWindow?: string
   preferredMaintenanceWindow?: string
+  /** @default true */
   deletionProtection?: boolean
   streamEnabled?: boolean
   pointInTimeRecovery?: boolean
   billingMode?: string
   parameters?: Record<string, string | number>
+  /** The database created on the instance, and the app's `DB_DATABASE`. @default the database's key in `databases` */
   databaseName?: string
   enablePerformanceInsights?: boolean
   performanceInsightsRetention?: number

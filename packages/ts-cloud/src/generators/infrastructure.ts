@@ -2,9 +2,19 @@
  * Infrastructure Generator
  * Generates CloudFormation templates from cloud.config.ts using all Phase 2 modules
  */
-import type { CloudConfig, CloudFrontOriginGroups, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
+import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
 import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+
+/** What the app needs to reach a database the stack creates. */
+interface RelationalDatabase {
+  /** The logical id of the secret holding the master user and password. */
+  secretId: string
+  /** Container environment: where the database is. */
+  environment: Array<{ Name: string, Value: unknown }>
+  /** Container secrets: the user and password, read from the secret. */
+  secrets: Array<{ Name: string, ValueFrom: unknown }>
+}
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -595,6 +605,290 @@ export class InfrastructureGenerator {
           RouteTableId: { Ref: routeTableId },
         },
       } as any)
+    }
+  }
+
+  /**
+   * Two private subnets in two availability zones for the stack's databases,
+   * and the RDS subnet group over them. Their route table holds only the
+   * VPC's own route, so nothing in them reaches the internet or is reached
+   * from it. Made once and shared by every database of the stack.
+   */
+  private generateDatabaseSubnetGroup(slug: string, env: typeof this.environment): string {
+    const groupId = `${slug}${env}DatabaseSubnetGroup`.replace(/[^a-zA-Z0-9]/g, '')
+    if (this.builder.hasResource(groupId)) return groupId
+
+    const region = this.mergedConfig.environments[env]?.region || this.mergedConfig.project.region || 'us-east-1'
+    const routeTableId = `${slug}${env}PrivateRT`.replace(/[^a-zA-Z0-9]/g, '')
+    this.builder.addResource(routeTableId, {
+      Type: 'AWS::EC2::RouteTable',
+      Properties: {
+        VpcId: { Ref: 'VPC' },
+        Tags: [
+          { Key: 'Name', Value: `${slug}-${env}-private-rt` },
+          { Key: 'Environment', Value: env },
+        ],
+      },
+    } as any)
+
+    const azSuffixes = ['a', 'b']
+    for (let i = 0; i < 2; i++) {
+      const subnetLogicalId = `PrivateSubnet${i + 1}`
+      this.builder.addResource(subnetLogicalId, {
+        Type: 'AWS::EC2::Subnet',
+        Properties: {
+          VpcId: { Ref: 'VPC' },
+          // The public subnets hold 10.0.0.0/24 and 10.0.1.0/24.
+          CidrBlock: `10.0.${10 + i}.0/24`,
+          AvailabilityZone: `${region}${azSuffixes[i]}`,
+          MapPublicIpOnLaunch: false,
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-private-${azSuffixes[i]}` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+
+      this.builder.addResource(`${subnetLogicalId}RTAssoc`, {
+        Type: 'AWS::EC2::SubnetRouteTableAssociation',
+        Properties: {
+          SubnetId: { Ref: subnetLogicalId },
+          RouteTableId: { Ref: routeTableId },
+        },
+      } as any)
+    }
+
+    this.builder.addResource(groupId, {
+      Type: 'AWS::RDS::DBSubnetGroup',
+      Properties: {
+        DBSubnetGroupDescription: `Private subnets for the ${slug}-${env} databases`,
+        SubnetIds: [{ Ref: 'PrivateSubnet1' }, { Ref: 'PrivateSubnet2' }],
+        Tags: [
+          { Key: 'Name', Value: `${slug}-${env}-db-subnets` },
+          { Key: 'Environment', Value: env },
+        ],
+      },
+    } as any)
+
+    return groupId
+  }
+
+  /**
+   * The security groups of the stack's compute in its VPC: those of its
+   * container services, its instances and its functions. A database admits
+   * these and nothing else.
+   */
+  private computeSecurityGroupsInVpc(): Array<{ Ref: string }> {
+    const resources = this.builder.getResources() as Record<string, any>
+    const referenced: unknown[] = []
+    for (const resource of Object.values(resources)) {
+      if (resource.Type === 'AWS::ECS::Service')
+        referenced.push(...(resource.Properties?.NetworkConfiguration?.AwsvpcConfiguration?.SecurityGroups ?? []))
+      else if (resource.Type === 'AWS::EC2::Instance')
+        referenced.push(...(resource.Properties?.SecurityGroupIds ?? []))
+      else if (resource.Type === 'AWS::Lambda::Function')
+        referenced.push(...(resource.Properties?.VpcConfig?.SecurityGroupIds ?? []))
+    }
+
+    const groups: Array<{ Ref: string }> = []
+    for (const reference of referenced) {
+      const id = (reference as { Ref?: unknown } | null)?.Ref
+      if (typeof id !== 'string' || groups.some(group => group.Ref === id)) continue
+      const group = resources[id]
+      if (group?.Type === 'AWS::EC2::SecurityGroup' && group.Properties?.VpcId?.Ref === 'VPC') groups.push({ Ref: id })
+    }
+    return groups
+  }
+
+  /**
+   * A Postgres or MySQL instance (stacksjs/stacks#3623).
+   *
+   * The master password is generated by Secrets Manager and the instance
+   * reads it through a dynamic reference, so no password is ever written into
+   * the template. The generator used to write the configured one, or a
+   * literal default. The instance sits in private subnets, admits only the
+   * stack's own compute on its port, keeps at least a week of backups and
+   * encrypts its storage: what the CIS AWS Foundations benchmark checks of a
+   * live RDS instance.
+   */
+  private generateRelationalDatabase(slug: string, env: typeof this.environment, name: string, dbConfig: DatabaseItemConfig): RelationalDatabase {
+    const engine = dbConfig.engine === 'mysql' ? 'mysql' : 'postgres'
+    const setting = `infrastructure.databases.${name}`
+    const outputPrefix = `${name.replace(/[^a-zA-Z0-9]/g, '')}Database`
+
+    if ((dbConfig as { password?: unknown }).password !== undefined) {
+      throw new Error(
+        `${setting}.password: a database password is not written into the template. `
+        + `The master password is generated in AWS Secrets Manager, and the stack output ${outputPrefix}SecretArn names the secret. Remove the setting.`,
+      )
+    }
+
+    const retention = dbConfig.backupRetentionDays ?? 7
+    if (!Number.isInteger(retention) || retention < 7 || retention > 35) {
+      throw new Error(`${setting}.backupRetentionDays must be a whole number of days from 7 to 35, got ${retention}. RDS keeps at most 35, and fewer than 7 fails the benchmark's backup check.`)
+    }
+
+    this.generateNetworkInfrastructure(slug, env)
+    const subnetGroupId = this.generateDatabaseSubnetGroup(slug, env)
+
+    const id = `${slug}${env}${name}Database`.replace(/[^a-zA-Z0-9]/g, '')
+    const secretId = `${id}Secret`
+    const securityGroupId = `${id}SecurityGroup`
+    const port = engine === 'postgres' ? 5432 : 3306
+    // RDS refuses `admin` as the Postgres master user: the word is reserved there.
+    const username = dbConfig.username || (engine === 'postgres' ? 'postgres' : 'admin')
+    // A database name is letters, digits and underscores, starting with a letter.
+    const key = name.replace(/[^a-zA-Z0-9_]/g, '')
+    const databaseName = dbConfig.databaseName || (/^[a-z]/i.test(key) ? key : `db${key}`)
+    const tags = (suffix: string): Array<{ Key: string, Value: string }> => [
+      { Key: 'Name', Value: `${slug}-${env}-${name}${suffix}` },
+      { Key: 'Environment', Value: env },
+    ]
+
+    this.builder.addResource(secretId, {
+      Type: 'AWS::SecretsManager::Secret',
+      // A snapshot restores with the password it was taken under, so the
+      // secret outlives the instance.
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: {
+        Description: `Master user and password of the ${name} database of ${slug}-${env}`,
+        GenerateSecretString: {
+          SecretStringTemplate: JSON.stringify({ username }),
+          GenerateStringKey: 'password',
+          PasswordLength: 32,
+          // Letters and digits only, so it can sit unquoted in a URL or an env file.
+          ExcludePunctuation: true,
+        },
+        Tags: tags('-db-credentials'),
+      },
+    } as any)
+
+    this.builder.addResource(securityGroupId, {
+      Type: 'AWS::EC2::SecurityGroup',
+      Properties: {
+        // An EC2 description takes no apostrophes.
+        GroupDescription: `The ${name} database of ${slug}-${env}, reachable from the stack compute only`,
+        VpcId: { Ref: 'VPC' },
+        SecurityGroupIngress: this.computeSecurityGroupsInVpc().map(source => ({
+          IpProtocol: 'tcp',
+          FromPort: port,
+          ToPort: port,
+          SourceSecurityGroupId: source,
+          Description: `${engine} from the stack compute`,
+        })),
+        Tags: tags('-db-sg'),
+      },
+    } as any)
+
+    this.builder.addResource(id, {
+      Type: 'AWS::RDS::DBInstance',
+      DeletionPolicy: 'Snapshot',
+      UpdateReplacePolicy: 'Snapshot',
+      Properties: {
+        DBInstanceIdentifier: `${slug}-${env}-${name}`,
+        Engine: engine,
+        EngineVersion: dbConfig.version || (engine === 'postgres' ? '16' : '8.4'),
+        DBInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
+        AllocatedStorage: String(dbConfig.allocatedStorage ?? dbConfig.storage ?? 20),
+        ...(dbConfig.maxAllocatedStorage ? { MaxAllocatedStorage: dbConfig.maxAllocatedStorage } : {}),
+        StorageType: 'gp3',
+        StorageEncrypted: true,
+        ...(dbConfig.kmsKeyId ? { KmsKeyId: dbConfig.kmsKeyId } : {}),
+        DBName: databaseName,
+        MasterUsername: username,
+        MasterUserPassword: { 'Fn::Sub': `{{resolve:secretsmanager:\${${secretId}}:SecretString:password}}` },
+        DBSubnetGroupName: { Ref: subnetGroupId },
+        VPCSecurityGroups: [{ Ref: securityGroupId }],
+        PubliclyAccessible: false,
+        MultiAZ: dbConfig.multiAZ === true,
+        BackupRetentionPeriod: retention,
+        ...(dbConfig.preferredBackupWindow ? { PreferredBackupWindow: dbConfig.preferredBackupWindow } : {}),
+        ...(dbConfig.preferredMaintenanceWindow ? { PreferredMaintenanceWindow: dbConfig.preferredMaintenanceWindow } : {}),
+        AutoMinorVersionUpgrade: true,
+        CopyTagsToSnapshot: true,
+        DeletionProtection: dbConfig.deletionProtection !== false,
+        EnableCloudwatchLogsExports: engine === 'postgres' ? ['postgresql'] : ['error', 'general', 'slowquery'],
+        Tags: tags('-db'),
+      },
+    } as any)
+
+    // Adds the instance's host, port and database name to the secret.
+    this.builder.addResource(`${secretId}Attachment`, {
+      Type: 'AWS::SecretsManager::SecretTargetAttachment',
+      Properties: {
+        SecretId: { Ref: secretId },
+        TargetId: { Ref: id },
+        TargetType: 'AWS::RDS::DBInstance',
+      },
+    } as any)
+
+    this.builder.addOutput(`${outputPrefix}Endpoint`, {
+      Description: `Host of the ${name} database`,
+      Value: { 'Fn::GetAtt': [id, 'Endpoint.Address'] },
+    })
+    this.builder.addOutput(`${outputPrefix}Port`, {
+      Description: `Port of the ${name} database`,
+      Value: { 'Fn::GetAtt': [id, 'Endpoint.Port'] },
+    })
+    this.builder.addOutput(`${outputPrefix}SecretArn`, {
+      Description: `Secret holding the master user and password of the ${name} database`,
+      Value: { Ref: secretId },
+    })
+
+    return {
+      secretId,
+      environment: [
+        { Name: 'DB_CONNECTION', Value: engine },
+        { Name: 'DB_HOST', Value: { 'Fn::GetAtt': [id, 'Endpoint.Address'] } },
+        { Name: 'DB_PORT', Value: { 'Fn::GetAtt': [id, 'Endpoint.Port'] } },
+        { Name: 'DB_DATABASE', Value: databaseName },
+        // RDS Postgres refuses a connection without TLS.
+        { Name: 'DB_SSL', Value: 'true' },
+      ],
+      secrets: [
+        { Name: 'DB_USERNAME', ValueFrom: { 'Fn::Sub': `\${${secretId}}:username::` } },
+        { Name: 'DB_PASSWORD', ValueFrom: { 'Fn::Sub': `\${${secretId}}:password::` } },
+      ],
+    }
+  }
+
+  /**
+   * Tells the app's containers where the database is: its endpoint as plain
+   * environment, its user and password as secrets ECS reads from Secrets
+   * Manager when a task starts, with the task execution role. A variable a
+   * container already sets is left alone.
+   */
+  private connectContainersToDatabase(database: RelationalDatabase): void {
+    const resources = this.builder.getResources() as Record<string, any>
+    const executionRoles = new Set<string>()
+
+    for (const resource of Object.values(resources)) {
+      if (resource.Type !== 'AWS::ECS::TaskDefinition') continue
+      for (const container of resource.Properties?.ContainerDefinitions ?? []) {
+        const environment: Array<{ Name: string }> = container.Environment ?? []
+        const secrets: Array<{ Name: string }> = container.Secrets ?? []
+        const taken = new Set([...environment, ...secrets].map(entry => entry.Name))
+        container.Environment = [...environment, ...database.environment.filter(entry => !taken.has(entry.Name))]
+        container.Secrets = [...secrets, ...database.secrets.filter(entry => !taken.has(entry.Name))]
+      }
+      const roleId = resource.Properties?.ExecutionRoleArn?.['Fn::GetAtt']?.[0]
+      if (typeof roleId === 'string') executionRoles.add(roleId)
+    }
+
+    for (const roleId of executionRoles) {
+      const role = resources[roleId]
+      if (role?.Type !== 'AWS::IAM::Role') continue
+      role.Properties.Policies = [
+        ...(role.Properties.Policies ?? []),
+        {
+          PolicyName: 'DatabaseSecretRead',
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [{ Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: { Ref: database.secretId } }],
+          },
+        },
+      ]
     }
   }
 
@@ -2182,7 +2476,9 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
 
     // Databases
     if (this.mergedConfig.infrastructure?.databases) {
-      for (const [name, dbConfig] of Object.entries(this.mergedConfig.infrastructure.databases)) {
+      const databases = Object.entries(this.mergedConfig.infrastructure.databases)
+      const relational = databases.filter(([, dbConfig]) => dbConfig.engine === 'postgres' || dbConfig.engine === 'mysql')
+      for (const [name, dbConfig] of databases) {
         if (dbConfig.engine === 'dynamodb') {
           const { table, logicalId } = Database.createTable({
             slug,
@@ -2196,30 +2492,11 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           })
 
           this.builder.addResource(logicalId, table)
-        } else if (dbConfig.engine === 'postgres') {
-          const { dbInstance, logicalId } = Database.createPostgres({
-            slug,
-            environment: env,
-            dbInstanceIdentifier: `${slug}-${env}-${name}`,
-            masterUsername: dbConfig.username || 'admin',
-            masterUserPassword: dbConfig.password || 'changeme123',
-            allocatedStorage: dbConfig.storage || 20,
-            dbInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
-          })
-
-          this.builder.addResource(logicalId, dbInstance)
-        } else if (dbConfig.engine === 'mysql') {
-          const { dbInstance, logicalId } = Database.createMysql({
-            slug,
-            environment: env,
-            dbInstanceIdentifier: `${slug}-${env}-${name}`,
-            masterUsername: dbConfig.username || 'admin',
-            masterUserPassword: dbConfig.password || 'changeme123',
-            allocatedStorage: dbConfig.storage || 20,
-            dbInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
-          })
-
-          this.builder.addResource(logicalId, dbInstance)
+        } else if (dbConfig.engine === 'postgres' || dbConfig.engine === 'mysql') {
+          const database = this.generateRelationalDatabase(slug, env, name, dbConfig)
+          // With one database the app's containers are told where it is.
+          // With several the app has to say which it uses, from the outputs.
+          if (relational.length === 1) this.connectContainersToDatabase(database)
         }
       }
     }
