@@ -155,6 +155,14 @@ export interface WorkerCustomDomain {
   cert_id?: string
 }
 
+/** A Worker route on a zone: requests matching `pattern` run `script`. */
+export interface WorkerRoute {
+  id: string
+  pattern: string
+  /** The Worker it runs; absent or null for a route that turns Workers off for the pattern. */
+  script?: string | null
+}
+
 export interface WorkersProviderOptions {
   /** Account API token with `Workers Scripts: Edit` (plus `Workers Routes: Edit` for custom domains). */
   apiToken: string
@@ -188,13 +196,15 @@ export class WorkersProvider {
    * Make an authenticated request against the account-scoped Workers API.
    *
    * @param method - HTTP method
-   * @param endpoint - Path below `/accounts/{id}/workers`, starting with a slash
+   * @param endpoint - Path below `base`, starting with a slash
    * @param body - JSON body, or a `FormData` for the multipart upload (whose
    * boundary `fetch` sets, so no Content-Type is sent for it here)
+   * @param base - The API path the endpoint is under: the account's Workers by
+   * default, or a zone's (`/zones/{id}/workers`) for routes
    * @throws {WorkersPermissionError} When the token lacks the permission the call needs
    * @throws {WorkersApiError} When Cloudflare reports any other failure
    */
-  private async request<T>(method: string, endpoint: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, endpoint: string, body?: unknown, base = `/accounts/${this.accountId}/workers`): Promise<T> {
     const headers: Record<string, string> = { Authorization: `Bearer ${this.apiToken}` }
     let payload: RequestInit['body']
     if (body instanceof FormData) {
@@ -205,7 +215,7 @@ export class WorkersProvider {
       payload = JSON.stringify(body)
     }
 
-    const response = await this.fetchImpl(`${CLOUDFLARE_API_URL}/accounts/${this.accountId}/workers${endpoint}`, {
+    const response = await this.fetchImpl(`${CLOUDFLARE_API_URL}${base}${endpoint}`, {
       method,
       headers,
       body: payload,
@@ -374,6 +384,30 @@ export class WorkersProvider {
     const domain = await this.attachCustomDomain(hostname, options)
     return { action: 'attached', domain: { ...domain, hostname: domain?.hostname || hostname } }
   }
+
+  /** The Worker routes on a zone. */
+  async listRoutes(zoneId: string): Promise<WorkerRoute[]> {
+    return (await this.request<WorkerRoute[]>('GET', '/routes', undefined, this.zoneBase(zoneId))) ?? []
+  }
+
+  /**
+   * Add a route running `script` on `pattern`. This is the raw call:
+   * Cloudflare refuses a pattern the zone already has, so callers check
+   * {@link listRoutes} first.
+   */
+  async createRoute(zoneId: string, pattern: string, script: string): Promise<WorkerRoute> {
+    const route = await this.request<WorkerRoute>('POST', '/routes', { pattern, script }, this.zoneBase(zoneId))
+    return { ...route, pattern: route?.pattern || pattern, script: route?.script ?? script }
+  }
+
+  /** Delete a route, by its id (from {@link listRoutes}). */
+  async deleteRoute(zoneId: string, routeId: string): Promise<void> {
+    await this.request('DELETE', `/routes/${encodeURIComponent(routeId)}`, undefined, this.zoneBase(zoneId))
+  }
+
+  private zoneBase(zoneId: string): string {
+    return `/zones/${encodeURIComponent(zoneId)}/workers`
+  }
 }
 
 /** Is this failure the token lacking a permission, rather than a bad request? */
@@ -389,6 +423,8 @@ function isPermissionFailure(status: number, errors: Array<{ code: number }>): b
 function permissionFor(endpoint: string): string {
   if (endpoint.startsWith('/domains'))
     return 'Workers Routes: Edit (zone, for Workers custom domains) and Workers Scripts: Edit (account)'
+  if (endpoint.startsWith('/routes'))
+    return 'Workers Routes: Edit (zone)'
   return 'Workers Scripts: Edit (account)'
 }
 

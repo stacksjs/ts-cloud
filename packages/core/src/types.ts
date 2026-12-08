@@ -2736,6 +2736,28 @@ export interface WorkerConfig {
    * @default false
    */
   pruneCustomDomains?: boolean
+  /**
+   * Route patterns the Worker runs on, in front of the hostname's own origin,
+   * e.g. `api.example.com/v1/search*`. Unlike a custom domain, a route leaves
+   * the hostname, its DNS record and every other path where they are: the
+   * Worker sees only matching requests, and a `fetch()` of the same URL from
+   * it goes on to the origin. A pattern without a scheme matches both `http`
+   * and `https`. The zone is looked up from the pattern's hostname.
+   *
+   * A pattern another Worker already runs on is never moved: the deploy warns
+   * and leaves it. ts-cloud records the patterns it added; one later removed
+   * from this list is reported on every deploy and stays unless
+   * {@link pruneRoutes} is set. The token needs `Workers Routes: Edit` on the
+   * zone.
+   */
+  routes?: string[]
+  /**
+   * Delete routes ts-cloud added for this Worker that are no longer in
+   * {@link routes}. A route added outside ts-cloud, or one that now runs
+   * another Worker, is never deleted. A dry run lists the pending deletes.
+   * @default false
+   */
+  pruneRoutes?: boolean
 }
 
 export interface StorageItemConfig {

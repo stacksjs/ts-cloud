@@ -9,6 +9,7 @@ export type {
   WorkerBinding,
   WorkerCustomDomain,
   WorkerModule,
+  WorkerRoute,
   WorkerScript,
   WorkerSettings,
   WorkersProviderOptions,

@@ -5,25 +5,28 @@
  * Runs on every deploy, so it is a reconcile rather than a create. Per Worker:
  * bundle the entry (always, locally: the bundle is what the content hash is
  * taken over), upload only when the hash differs from the deployed one, then
- * attach each custom domain that is not already attached to it.
+ * attach each custom domain that is not already attached to it, and add each
+ * route pattern the zone does not have yet.
  *
  * Hostnames ts-cloud attached are recorded per Worker in the state directory
  * (`workers/<account>.json`). One that is no longer declared is listed on every
  * deploy (and in a dry run); with the Worker's `pruneCustomDomains` set it is
  * detached, and Cloudflare removes the DNS record the custom domain created.
+ * Routes are recorded and pruned the same way, with `pruneRoutes`.
  *
  * What is NOT done, deliberately:
  *
  *  - Nothing is deleted, and nothing is detached unless `pruneCustomDomains`
- *    asks. A Worker dropped from config stays where it is, as does a hostname
+ *    (or, for routes, `pruneRoutes`) asks. A Worker dropped from config stays where it is, as does a hostname
  *    ts-cloud did not attach itself, because removing either takes a URL down.
  *  - A hostname that something else already serves (an R2 bucket's custom
  *    domain, another Worker, an ordinary DNS record) is never taken over. The
  *    deploy warns with what is in the way and how to remove it, and moves on.
  *    Attaching anyway would either fail at Cloudflare or silently move traffic.
+ *    A route pattern that runs another Worker is left on it the same way.
  */
 import type { R2Config, R2Jurisdiction, WorkerConfig } from '@ts-cloud/core'
-import type { WorkerBinding, WorkerCustomDomain, WorkerUpload } from './provider'
+import type { WorkerBinding, WorkerCustomDomain, WorkerRoute, WorkerUpload } from './provider'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { resolveStatePath } from '@ts-cloud/core'
@@ -62,6 +65,17 @@ export interface WorkerSummary {
    * `would detach` (dry run with pruning), or `kept` (pruning off).
    */
   staleDomains: Array<{ domain: string, action: 'detached' | 'would detach' | 'kept' | 'error' }>
+  /**
+   * Every declared route pattern and its state: `active` (already runs this
+   * Worker), `added`, `not added` (dry run), `conflict` (another Worker runs
+   * on it, or Workers are turned off for it) or `error`.
+   */
+  routes: Array<{ pattern: string, status?: string }>
+  /**
+   * Route patterns ts-cloud added that config no longer declares: `deleted`,
+   * `would delete` (dry run with pruning), or `kept` (pruning off).
+   */
+  staleRoutes: Array<{ pattern: string, action: 'deleted' | 'would delete' | 'kept' | 'error' }>
 }
 
 export interface WorkersReconcileSummary {
@@ -71,7 +85,7 @@ export interface WorkersReconcileSummary {
 }
 
 export interface ReconcileCloudflareWorkersOptions {
-  /** Account API token with `Workers Scripts: Edit` (plus `Workers Routes: Edit` and `Zone: Read` for custom domains). */
+  /** Account API token with `Workers Scripts: Edit` (plus `Workers Routes: Edit` and `Zone: Read` for custom domains and routes). */
   apiToken?: string
   /** Account the Workers live under. */
   accountId?: string
@@ -87,7 +101,7 @@ export interface ReconcileCloudflareWorkersOptions {
   /** Bundle and read everything, write nothing, and report what would change. */
   dryRun?: boolean
   /**
-   * File recording the hostnames ts-cloud attached to each Worker.
+   * File recording the hostnames ts-cloud attached to each Worker, and the route patterns it added.
    * @default <stateDir>/workers/<accountId>.json, under `projectRoot`
    */
   statePath?: string
@@ -140,6 +154,7 @@ export async function reconcileCloudflareWorkers(
 
   const r2 = config.infrastructure?.r2 ?? config.r2
   const statePath = options.statePath ?? resolveStatePath(options.projectRoot ?? process.cwd(), 'workers', `${options.accountId}.json`)
+  const state = readState(statePath)
   const ctx: ReconcileContext = {
     workers: new WorkersProvider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
     r2: new R2Provider({ apiToken: options.apiToken, accountId: options.accountId, fetch: options.fetch }),
@@ -154,7 +169,10 @@ export async function reconcileCloudflareWorkers(
     r2ConfigDomains: r2ConfigDomains(r2),
     r2Buckets: r2,
     claimed: new Map(),
-    attachedByUs: readAttachedState(statePath),
+    attachedByUs: state.domains,
+    routesByUs: state.routes,
+    claimedRoutes: new Map(),
+    zoneRoutes: new Map(),
   }
 
   for (const [key, worker] of declared) {
@@ -171,42 +189,59 @@ export async function reconcileCloudflareWorkers(
     }
 
     log(`Workers: ${ctx.dryRun ? 'checking' : 'reconciling'} ${name}...`)
-    const workerSummary: WorkerSummary = { name, changes: [], domains: [], staleDomains: [] }
+    const workerSummary: WorkerSummary = { name, changes: [], domains: [], staleDomains: [], routes: [], staleRoutes: [] }
     summary.workers.push(workerSummary)
 
     await reconcileWorker(worker, workerSummary, ctx)
     await reconcileStaleDomains(worker, workerSummary, ctx)
+    await reconcileStaleRoutes(worker, workerSummary, ctx)
     for (const change of workerSummary.changes) log(`Workers: ${name}: ${change}`)
   }
 
-  if (!ctx.dryRun) writeAttachedState(statePath, ctx.attachedByUs)
+  if (!ctx.dryRun) writeState(statePath, { domains: ctx.attachedByUs, routes: ctx.routesByUs })
   return summary
 }
 
-/** Worker name to the hostnames ts-cloud attached to it. */
+/** Worker name to the hostnames (or route patterns) ts-cloud attached to it. */
 type AttachedState = Record<string, string[]>
 
-function readAttachedState(path: string): AttachedState {
+interface WorkersState {
+  /** Custom domains, by Worker. */
+  domains: AttachedState
+  /** Route patterns, by Worker. */
+  routes: AttachedState
+}
+
+function readSection(value: unknown): AttachedState {
+  if (!value || typeof value !== 'object') return {}
+  const section: AttachedState = {}
+  for (const [name, entries] of Object.entries(value as Record<string, unknown>)) {
+    if (Array.isArray(entries)) section[name] = entries.filter((entry): entry is string => typeof entry === 'string')
+  }
+  return section
+}
+
+function readState(path: string): WorkersState {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { workers?: unknown }
-    const workers = parsed.workers
-    if (!workers || typeof workers !== 'object') return {}
-    const state: AttachedState = {}
-    for (const [name, domains] of Object.entries(workers as Record<string, unknown>)) {
-      if (Array.isArray(domains)) state[name] = domains.filter((domain): domain is string => typeof domain === 'string')
-    }
-    return state
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { workers?: unknown, routes?: unknown }
+    return { domains: readSection(parsed.workers), routes: readSection(parsed.routes) }
   }
   catch {
-    return {}
+    return { domains: {}, routes: {} }
   }
 }
 
-function writeAttachedState(path: string, state: AttachedState): void {
-  const workers = Object.fromEntries(Object.entries(state).filter(([, domains]) => domains.length > 0).map(([name, domains]) => [name, [...new Set(domains)].sort()]))
+function writeSection(section: AttachedState): AttachedState {
+  return Object.fromEntries(Object.entries(section).filter(([, entries]) => entries.length > 0).map(([name, entries]) => [name, [...new Set(entries)].sort()]))
+}
+
+function writeState(path: string, state: WorkersState): void {
+  // `workers` keeps its name from before routes were recorded, so older state files read the same.
+  const routes = writeSection(state.routes)
+  const body = { workers: writeSection(state.domains), ...(Object.keys(routes).length ? { routes } : {}) }
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${process.pid}.tmp`
-  writeFileSync(tmp, `${JSON.stringify({ workers }, null, 2)}\n`)
+  writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`)
   renameSync(tmp, path)
 }
 
@@ -281,6 +316,12 @@ interface ReconcileContext {
   claimed: Map<string, string>
   /** Worker name to the hostnames ts-cloud attached to it, as recorded in state. */
   attachedByUs: AttachedState
+  /** Worker name to the route patterns ts-cloud added for it, as recorded in state. */
+  routesByUs: AttachedState
+  /** Route pattern to the Worker that claimed it first in this run. */
+  claimedRoutes: Map<string, string>
+  /** Zone id to its Worker routes, listed once per zone; null when the list could not be read. */
+  zoneRoutes: Map<string, WorkerRoute[] | null>
   /** Every Worker custom domain on the account, listed once on first need. */
   attached?: WorkerCustomDomain[] | null
   /** Hostname to bucket name for every R2 custom domain on the account, scanned once on first need. */
@@ -331,6 +372,162 @@ async function reconcileWorker(worker: WorkerConfig, summary: WorkerSummary, ctx
 
   for (const domain of normalizeDomains(worker.customDomains))
     await reconcileDomain(name, domain, summary, ctx)
+  for (const pattern of normalizeRoutes(worker.routes))
+    await reconcileRoute(name, pattern, summary, ctx)
+}
+
+/** One declared route pattern on one Worker. */
+async function reconcileRoute(name: string, pattern: string, summary: WorkerSummary, ctx: ReconcileContext): Promise<void> {
+  const report = (status: string): void => {
+    summary.routes.push({ pattern, status })
+  }
+  const conflict = (message: string): void => {
+    ctx.warnings.push(`Workers: ${message}`)
+    report('conflict')
+  }
+
+  const owner = ctx.claimedRoutes.get(pattern)
+  if (owner && owner !== name) {
+    conflict(`the route ${pattern} is declared on both ${owner} and ${name}; leaving it on ${owner}.`)
+    return
+  }
+  ctx.claimedRoutes.set(pattern, name)
+
+  const host = routeHostname(pattern)
+  if (!host) {
+    ctx.warnings.push(`Workers: ${name}: the route '${pattern}' names no hostname, skipped.`)
+    report('error')
+    return
+  }
+
+  let zoneId: string
+  try {
+    zoneId = await ctx.cloudflare.zoneIdFor(host)
+  }
+  catch (error) {
+    ctx.warnings.push(`Workers: could not resolve the zone for the route ${pattern}, not added: ${messageOf(error)}`)
+    report('error')
+    return
+  }
+
+  const routes = await zoneRoutes(ctx, zoneId, pattern)
+  if (routes === null) {
+    report('error')
+    return
+  }
+  const current = routes.find(route => route.pattern === pattern)
+  if (current?.script === name) {
+    report('active')
+    return
+  }
+  if (current) {
+    conflict(current.script
+      ? `the route ${pattern} runs the Worker '${current.script}'. Remove it there first (Workers & Pages, ${current.script}, Settings, Domains & Routes); it is not moved automatically.`
+      : `the route ${pattern} turns Workers off for those requests. Remove it first (the zone's Workers Routes); it is not changed automatically.`)
+    return
+  }
+
+  if (ctx.dryRun) {
+    summary.changes.push(`would add route ${pattern}`)
+    report('not added')
+    return
+  }
+
+  try {
+    const route = await ctx.workers.createRoute(zoneId, pattern, name)
+    routes.push(route)
+    ctx.routesByUs[name] = [...new Set([...(ctx.routesByUs[name] ?? []), pattern])]
+    summary.changes.push(`route ${pattern} added`)
+    report('added')
+  }
+  catch (error) {
+    ctx.warnings.push(`Workers: route ${pattern} on ${name} failed: ${messageOf(error)}`)
+    report('error')
+  }
+}
+
+/**
+ * A zone's Worker routes, listed once per reconcile.
+ *
+ * @returns `null` when the list cannot be read (with a warning), so the
+ * route is reported as an error rather than added blind.
+ */
+async function zoneRoutes(ctx: ReconcileContext, zoneId: string, pattern: string): Promise<WorkerRoute[] | null> {
+  if (ctx.zoneRoutes.has(zoneId))
+    return ctx.zoneRoutes.get(zoneId)!
+  let routes: WorkerRoute[] | null
+  try {
+    routes = await ctx.workers.listRoutes(zoneId)
+  }
+  catch (error) {
+    ctx.warnings.push(`Workers: could not list the Worker routes of the zone for ${pattern}: ${messageOf(error)}`)
+    routes = null
+  }
+  ctx.zoneRoutes.set(zoneId, routes)
+  return routes
+}
+
+/**
+ * Route patterns ts-cloud added for this Worker that config no longer
+ * declares: delete them when pruning is on (only while they still run this
+ * very Worker), otherwise report them and keep them recorded.
+ */
+async function reconcileStaleRoutes(worker: WorkerConfig, summary: WorkerSummary, ctx: ReconcileContext): Promise<void> {
+  const name = worker.name
+  const declared = new Set(normalizeRoutes(worker.routes))
+  const recorded = ctx.routesByUs[name] ?? []
+  const stale = recorded.filter(pattern => !declared.has(pattern))
+  if (!stale.length) return
+
+  if (!worker.pruneRoutes) {
+    for (const pattern of stale) {
+      summary.staleRoutes.push({ pattern, action: 'kept' })
+      ctx.warnings.push(`Workers: the route ${pattern} was added for ${name} by ts-cloud and is no longer declared; it stays. Set pruneRoutes: true on the Worker to delete it.`)
+    }
+    return
+  }
+
+  const keep = new Set(recorded)
+  for (const pattern of stale) {
+    const host = routeHostname(pattern)
+    let zoneId: string
+    try {
+      zoneId = await ctx.cloudflare.zoneIdFor(host)
+    }
+    catch (error) {
+      ctx.warnings.push(`Workers: could not resolve the zone for the route ${pattern}, not deleted: ${messageOf(error)}`)
+      summary.staleRoutes.push({ pattern, action: 'error' })
+      continue
+    }
+    const routes = await zoneRoutes(ctx, zoneId, pattern)
+    if (routes === null) {
+      summary.staleRoutes.push({ pattern, action: 'error' })
+      continue
+    }
+    const entry = routes.find(route => route.pattern === pattern)
+    if (!entry || entry.script !== name) {
+      // Already gone, or now another Worker's: nothing of ours to delete.
+      keep.delete(pattern)
+      continue
+    }
+    if (ctx.dryRun) {
+      summary.changes.push(`would delete route ${pattern}`)
+      summary.staleRoutes.push({ pattern, action: 'would delete' })
+      continue
+    }
+    try {
+      await ctx.workers.deleteRoute(zoneId, entry.id)
+      routes.splice(routes.indexOf(entry), 1)
+      keep.delete(pattern)
+      summary.changes.push(`route ${pattern} deleted`)
+      summary.staleRoutes.push({ pattern, action: 'deleted' })
+    }
+    catch (error) {
+      ctx.warnings.push(`Workers: deleting the route ${pattern} of ${name} failed: ${messageOf(error)}`)
+      summary.staleRoutes.push({ pattern, action: 'error' })
+    }
+  }
+  ctx.routesByUs[name] = [...keep]
 }
 
 /**
@@ -626,6 +823,25 @@ function r2ConfigDomains(r2?: R2Config): Map<string, string> {
 /** Declared hostnames, lowercased, without a trailing dot, de-duplicated. */
 function normalizeDomains(domains?: string[]): string[] {
   return [...new Set((domains ?? []).map(normalizeHostname).filter(Boolean))]
+}
+
+/**
+ * Declared route patterns, trimmed, with the hostname lowercased (the path
+ * keeps its case: Cloudflare matches it as written), de-duplicated.
+ */
+function normalizeRoutes(patterns?: string[]): string[] {
+  const normalized = (patterns ?? []).map((pattern) => {
+    const trimmed = (pattern ?? '').trim()
+    const match = /^((?:https?:\/\/)?)([^/]*)(.*)$/i.exec(trimmed)
+    return match ? `${match[1]!.toLowerCase()}${match[2]!.toLowerCase()}${match[3]}` : trimmed
+  })
+  return [...new Set(normalized.filter(Boolean))]
+}
+
+/** The hostname a route pattern's zone is looked up by: no scheme, path or leading wildcard. */
+export function routeHostname(pattern: string): string {
+  const host = pattern.replace(/^https?:\/\//i, '').split('/')[0] ?? ''
+  return normalizeHostname(host.replace(/^\*\.?/, ''))
 }
 
 function normalizeHostname(domain?: string): string {

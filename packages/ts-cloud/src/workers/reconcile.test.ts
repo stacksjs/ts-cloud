@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { CloudflareFailure, fakeCloudflare } from '../r2/test-fetch'
 import { bundleWorker } from './bundle'
 import { CONTENT_HASH_BINDING, workerContentHash, WorkersPermissionError } from './provider'
-import { reconcileCloudflareWorkers, workerBindings } from './reconcile'
+import { reconcileCloudflareWorkers, routeHostname, workerBindings } from './reconcile'
 
 const ACCOUNT = 'acc123'
 const ZONE = 'zone1'
@@ -492,5 +492,172 @@ describe('pruning custom domains removed from config', () => {
     const summary = await reconcileCloudflareWorkers({ infrastructure: { workers: { tiles: { ...worker, pruneCustomDomains: true } } } }, options({ statePath }))
     expect(summary.workers[0]!.staleDomains).toEqual([])
     expect(fake.writes()).toEqual([])
+  })
+})
+
+describe('worker routes', () => {
+  const ROUTES = `/zones/${ZONE}/workers/routes`
+  const routed: WorkerConfig = {
+    name: 'my-tiles',
+    entry: 'tiles.ts',
+    bindings: worker.bindings,
+    routes: ['API.example.com/v1/Search*', 'api.example.com/v1/suggest*', 'api.example.com/v1/suggest*'],
+  }
+  const routedConfig = { infrastructure: { workers: { edge: routed } } }
+  const settingsInSync = async () => ({
+    bindings: [
+      { type: 'r2_bucket', name: 'TILES', bucket_name: 'my-tiles-bucket' },
+      { type: 'plain_text', name: 'MODE', text: 'prod' },
+      { type: 'plain_text', name: CONTENT_HASH_BINDING, text: await expectedHash() },
+    ],
+  })
+  let statePath: string
+
+  beforeEach(() => {
+    statePath = join(projectRoot, `workers-state-${Math.random().toString(36).slice(2)}.json`)
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('adds each declared pattern on its zone, once, and records it', async () => {
+    let next = 0
+    const fake = install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${ROUTES}`]: [{ id: 'other', pattern: 'example.com/*', script: 'site' }],
+      [`POST ${ROUTES}`]: (request: { body: { pattern: string, script: string } }) => ({ id: `r${++next}`, ...request.body }),
+    })
+
+    const summary = await reconcileCloudflareWorkers(routedConfig, options({ statePath }))
+
+    expect(summary.warnings).toEqual([])
+    expect(summary.workers[0]!.routes).toEqual([
+      { pattern: 'api.example.com/v1/Search*', status: 'added' },
+      { pattern: 'api.example.com/v1/suggest*', status: 'added' },
+    ])
+    expect(summary.workers[0]!.changes.slice(1)).toEqual(['unchanged', 'route api.example.com/v1/Search* added', 'route api.example.com/v1/suggest* added'])
+    expect(fake.writes().map(call => call.body)).toEqual([
+      { pattern: 'api.example.com/v1/Search*', script: 'my-tiles' },
+      { pattern: 'api.example.com/v1/suggest*', script: 'my-tiles' },
+    ])
+    expect(fake.calls.filter(call => call.method === 'GET' && call.path === ROUTES)).toHaveLength(1)
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual({ workers: {}, routes: { 'my-tiles': ['api.example.com/v1/Search*', 'api.example.com/v1/suggest*'] } })
+  })
+
+  it('leaves routes that already run the Worker alone', async () => {
+    const fake = install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${ROUTES}`]: [
+        { id: 'r1', pattern: 'api.example.com/v1/Search*', script: 'my-tiles' },
+        { id: 'r2', pattern: 'api.example.com/v1/suggest*', script: 'my-tiles' },
+      ],
+    })
+    const summary = await reconcileCloudflareWorkers(routedConfig, options({ statePath }))
+    expect(summary.workers[0]!.routes.map(route => route.status)).toEqual(['active', 'active'])
+    expect(fake.writes()).toEqual([])
+  })
+
+  it('shows the routes it would add in a dry run, and writes nothing', async () => {
+    const fake = install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${ROUTES}`]: [],
+    })
+    const summary = await reconcileCloudflareWorkers(routedConfig, options({ statePath, dryRun: true }))
+    expect(summary.workers[0]!.changes).toContain('would add route api.example.com/v1/suggest*')
+    expect(summary.workers[0]!.routes.map(route => route.status)).toEqual(['not added', 'not added'])
+    expect(fake.writes()).toEqual([])
+  })
+
+  it('never moves a pattern another Worker runs on, or one that turns Workers off', async () => {
+    const fake = install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${ROUTES}`]: [
+        { id: 'x', pattern: 'api.example.com/v1/Search*', script: 'someone-else' },
+        { id: 'y', pattern: 'api.example.com/v1/suggest*', script: null },
+      ],
+    })
+    const summary = await reconcileCloudflareWorkers(routedConfig, options({ statePath }))
+    expect(summary.workers[0]!.routes.map(route => route.status)).toEqual(['conflict', 'conflict'])
+    expect(summary.warnings[0]).toContain('runs the Worker \'someone-else\'')
+    expect(summary.warnings[1]).toContain('turns Workers off')
+    expect(fake.writes()).toEqual([])
+  })
+
+  it('refuses a pattern two Workers declare, keeping the first', async () => {
+    install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET /accounts/${ACCOUNT}/workers/scripts/other/settings`]: NOT_FOUND,
+      [`PUT /accounts/${ACCOUNT}/workers/scripts/other`]: { id: 'other' },
+      [`GET ${ROUTES}`]: [{ id: 'r1', pattern: 'api.example.com/v1/suggest*', script: 'my-tiles' }],
+    })
+    const both = { infrastructure: { workers: {
+      edge: { ...routed, routes: ['api.example.com/v1/suggest*'] },
+      other: { name: 'other', entry: 'tiles.ts', routes: ['api.example.com/v1/suggest*'] },
+    } } }
+    const summary = await reconcileCloudflareWorkers(both, options({ statePath }))
+    expect(summary.workers[1]!.routes).toEqual([{ pattern: 'api.example.com/v1/suggest*', status: 'conflict' }])
+    expect(summary.warnings[0]).toContain('declared on both my-tiles and other')
+  })
+
+  it('keeps a stale route it added unless pruning is on, then deletes it, and never one that runs another Worker', async () => {
+    writeFileSync(statePath, JSON.stringify({ workers: {}, routes: { 'my-tiles': ['api.example.com/v1/old*', 'api.example.com/v1/moved*'] } }))
+    const zone = {
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${ROUTES}`]: [
+        { id: 'r1', pattern: 'api.example.com/v1/Search*', script: 'my-tiles' },
+        { id: 'r2', pattern: 'api.example.com/v1/suggest*', script: 'my-tiles' },
+        { id: 'r3', pattern: 'api.example.com/v1/old*', script: 'my-tiles' },
+        { id: 'r4', pattern: 'api.example.com/v1/moved*', script: 'someone-else' },
+      ],
+      [`DELETE ${ROUTES}/r3`]: null,
+    }
+
+    const kept = install(zone)
+    const keeping = await reconcileCloudflareWorkers(routedConfig, options({ statePath }))
+    expect(keeping.workers[0]!.staleRoutes).toEqual([
+      { pattern: 'api.example.com/v1/old*', action: 'kept' },
+      { pattern: 'api.example.com/v1/moved*', action: 'kept' },
+    ])
+    expect(kept.writes()).toEqual([])
+
+    const pruning = { infrastructure: { workers: { edge: { ...routed, pruneRoutes: true } } } }
+    const dry = install(zone)
+    const preview = await reconcileCloudflareWorkers(pruning, options({ statePath, dryRun: true }))
+    expect(preview.workers[0]!.staleRoutes).toEqual([{ pattern: 'api.example.com/v1/old*', action: 'would delete' }])
+    expect(dry.writes()).toEqual([])
+
+    const live = install(zone)
+    const summary = await reconcileCloudflareWorkers(pruning, options({ statePath }))
+    expect(summary.workers[0]!.staleRoutes).toEqual([{ pattern: 'api.example.com/v1/old*', action: 'deleted' }])
+    expect(live.writes().map(call => `${call.method} ${call.path}`)).toEqual([`DELETE ${ROUTES}/r3`])
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).routes).toBeUndefined()
+  })
+
+  it('reads a state file written before routes were recorded', async () => {
+    writeFileSync(statePath, JSON.stringify({ workers: { 'my-tiles': ['tiles.example.com'] } }))
+    install({
+      ...ZONE_ROUTES,
+      [`GET ${SCRIPT}/settings`]: await settingsInSync(),
+      [`GET ${DOMAINS}`]: [{ id: 'd1', hostname: 'tiles.example.com', service: 'my-tiles', zone_id: ZONE }],
+      [`GET ${ROUTES}`]: [{ id: 'r2', pattern: 'api.example.com/v1/suggest*', script: 'my-tiles' }],
+    })
+    const both = { infrastructure: { workers: { tiles: { ...worker, routes: ['api.example.com/v1/suggest*'] } } } }
+    const summary = await reconcileCloudflareWorkers(both, options({ statePath }))
+    expect(summary.workers[0]!.staleDomains).toEqual([])
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual({ workers: { 'my-tiles': ['tiles.example.com'] } })
+  })
+
+  it('looks the zone up by the pattern\'s hostname', () => {
+    expect(routeHostname('api.example.com/v1/suggest*')).toBe('api.example.com')
+    expect(routeHostname('https://*.Example.com/images/*')).toBe('example.com')
+    expect(routeHostname('*example.com/*')).toBe('example.com')
+    expect(routeHostname('/no-host*')).toBe('')
   })
 })

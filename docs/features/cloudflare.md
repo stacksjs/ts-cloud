@@ -485,6 +485,27 @@ For each Worker, in order:
    Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/);
    Cloudflare creates the DNS record and certificate, so a new domain shows as
    `pending` for a minute or two.
+5. **Routes.** Each pattern in `routes` that the zone does not have yet is added
+   as a [Worker route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+   running this Worker. A route sits in front of the hostname's own origin:
+   only matching requests reach the Worker, every other path and the DNS
+   record stay as they are, and a `fetch()` of the same URL from the Worker
+   goes on to the origin. Use one to put a Worker in front of part of an
+   application, such as a cache on two API paths:
+
+   ```ts
+   workers: {
+     apiEdge: {
+       name: 'api-edge',
+       entry: 'cloud/workers/api-edge.ts',
+       routes: ['api.example.com/v1/suggest*', 'api.example.com/v1/search*'],
+     },
+   },
+   ```
+
+   The zone is looked up from the pattern's hostname, and the token needs
+   `Workers Routes: Edit` on it. A pattern without a scheme matches both
+   `http` and `https`.
 
 A hostname something else already serves is **never taken over**. The deploy
 warns and leaves it alone when the hostname:
@@ -495,6 +516,9 @@ warns and leaves it alone when the hostname:
 - is attached to a different Worker. Detach it there first.
 - has an existing DNS record. Delete the record first.
 
+A route pattern is never taken over either: one that runs another Worker, or
+that turns Workers off for its requests, is left as it is with a warning.
+
 Nothing is deleted by default: removing a Worker or a custom domain from the
 config leaves it in place. ts-cloud records the hostnames it attached to each
 Worker (in the state directory, `workers/<account id>.json`), and a recorded
@@ -503,6 +527,11 @@ hostname that is no longer declared is listed as a warning on every deploy. Set
 Cloudflare removes the DNS record the custom domain created. A hostname attached
 outside ts-cloud is never detached, pruning or not, and a dry run reports
 `would detach custom domain <hostname>`.
+
+Routes work the same way: ts-cloud records the patterns it added, warns about a
+recorded pattern that is no longer declared, and deletes it only with
+`pruneRoutes: true`, and only while it still runs this Worker. A dry run reports
+`would add route <pattern>` and `would delete route <pattern>`.
 
 `cloud deploy --dry-run` bundles each Worker and reports `would upload` and
 `would attach custom domain tiles.example.com` without writing anything. The
@@ -521,7 +550,8 @@ const summary = await reconcileCloudflareWorkers(config, {
   projectRoot: process.cwd(),
   log: line => console.log(line),
 })
-// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }] }], warnings: string[] }
+// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }],
+//              routes: [{ pattern, status }], staleRoutes: [{ pattern, action }] }], warnings: string[] }
 ```
 
 ### Writing to KV from an application
