@@ -549,3 +549,32 @@ pairs throws, naming them, instead of reporting success. Keys are checked
 against KV's rules (not empty, not `.` or `..`, at most 512 bytes) before
 anything is sent. KV is eventually consistent: a Worker can read an old value
 for up to about a minute after a write.
+
+### Reading Analytics Engine from an application
+
+A Worker writes data points to an Analytics Engine dataset it binds
+(`analyticsEngineDatasets`). `AnalyticsEngineProvider` reads them back with
+SQL, from `@stacksjs/ts-cloud/analytics-engine` (or the package root):
+
+```ts
+import { AnalyticsEngineProvider, sqlDateTime, sqlIdentifier } from '@stacksjs/ts-cloud/analytics-engine'
+
+const ae = new AnalyticsEngineProvider({
+  apiToken: process.env.CLOUDFLARE_API_TOKEN!, // Account Analytics: Read
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+})
+
+const { rows } = await ae.query<{ key: string, hour: string, requests: number }>(`
+  SELECT index1 AS key, toStartOfHour(timestamp) AS hour, SUM(_sample_interval) AS requests
+  FROM ${sqlIdentifier('my_usage')}
+  WHERE timestamp >= ${sqlDateTime(from)} AND timestamp < ${sqlDateTime(to)}
+  GROUP BY key, hour
+`)
+```
+
+Analytics Engine samples, so count with `SUM(_sample_interval)` and sum a value
+with `SUM(_sample_interval * double1)`. Numeric columns come back as numbers,
+including 64-bit sums the API sends as strings. The API takes no parameters:
+build names with `sqlIdentifier`, strings with `sqlString` and times with
+`sqlDateTime` (UTC). A refused token throws `AnalyticsEngineApiError` with the
+HTTP status. Data is kept for three months.

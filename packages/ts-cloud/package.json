@@ -66,6 +66,10 @@
       "types": "./dist/kv/index.d.ts",
       "import": "./dist/kv/index.js"
     },
+    "./analytics-engine": {
+      "types": "./dist/analytics-engine/index.d.ts",
+      "import": "./dist/analytics-engine/index.js"
+    },
     "./*": {
       "types": "./dist/*.d.ts",
       "import": "./dist/*"

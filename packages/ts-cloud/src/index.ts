@@ -595,6 +595,7 @@ export * from './pages'
 
 // Cloudflare R2: buckets, custom domains and S3 credentials, reconciled on deploy
 export * from './kv'
+export * from './analytics-engine'
 export * from './r2'
 
 // Cloudflare Workers: bundled, uploaded and given custom domains on deploy
