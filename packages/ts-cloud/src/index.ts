@@ -154,6 +154,8 @@ export {
   SQSClient,
   LambdaClient,
   CloudWatchLogsClient,
+  CloudWatchClient,
+  CloudTrailClient,
   ConnectClient,
   ELBv2Client,
   RDSClient,
@@ -189,6 +191,15 @@ export {
   // AWS End User Messaging, which owns the phone-number inventory. `SmsClient`
   // above sends through SNS and cannot see it.
   SmsVoiceClient,
+  // The account-wide settings no stack owns: the IAM password policy and the
+  // alarm on use of the root user (stacksjs/stacks#3625).
+  planAccountHardening,
+  applyAccountHardening,
+  awsAccountHardeningApi,
+  hardenedPasswordPolicy,
+  PASSWORD_POLICY_BASELINE,
+  ROOT_USAGE_FILTER_PATTERN,
+  ROOT_USAGE_ALARM_NAMES,
 } from './aws'
 
 export type {
@@ -227,6 +238,20 @@ export type {
   S3ListOptions,
   S3Object,
   BucketPolicyApi,
+  AccountHardeningApi,
+  AccountHardeningRegionApi,
+  AccountHardeningOptions,
+  AccountHardeningPlan,
+  AccountHardeningChange,
+  AccountHardeningGap,
+  AccountHardeningResult,
+  RootUsageAlarmNames,
+  CloudTrailTrail,
+  CloudTrailStatus,
+  CloudTrailEventSelectors,
+  LogMetricFilter,
+  LogMetricTransformation,
+  MetricAlarm,
   CertificateDetail,
   Certificate as ELBv2Certificate,
   RekognitionS3Object,
