@@ -246,6 +246,8 @@ Two things an auditor's tooling may still say:
 
 The credentials need `sts:GetCallerIdentity`, `iam:GetAccountPasswordPolicy`, `cloudtrail:DescribeTrails`, `cloudtrail:GetTrailStatus`, `cloudtrail:GetEventSelectors`, `logs:DescribeMetricFilters`, `cloudwatch:DescribeAlarms`, `cloudwatch:DescribeAlarmsForMetric` and `sns:ListSubscriptionsByTopic` to plan, and `iam:UpdateAccountPasswordPolicy`, `logs:PutMetricFilter`, `sns:CreateTopic`, `sns:Subscribe` and `cloudwatch:PutMetricAlarm` to apply.
 
+A read that fails stops the plan: `planAccountHardening` throws an error that says what could not be read and names the call, with AWS's own error as its `cause`. When no credentials are found at all, it throws the client's error instead, whose `code` is `CredentialsMissing`.
+
 ## What still allows every resource
 
 Among the roles an app's servers and containers run as, two grants on `*` remain, and a test pins them so a third cannot arrive unnoticed:

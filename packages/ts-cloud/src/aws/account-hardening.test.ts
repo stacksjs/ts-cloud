@@ -245,6 +245,56 @@ describe('planAccountHardening on an account nobody has hardened', () => {
   })
 })
 
+describe('a plan that cannot be made', () => {
+  it('says there are no credentials in the client\'s own words, and asks nothing more', async () => {
+    // What AWSClient throws when the environment, the shared files and the instance all have none.
+    const missing = Object.assign(new Error('AWS credentials not found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables, or run on an EC2 instance with an IAM role.'), { code: 'CredentialsMissing' })
+    const aws = fakeAws(freshAccount({ fail: { 'sts:GetCallerIdentity': missing } }))
+    const thrown = await planAccountHardening(aws.api).catch(error => error)
+    // The same error, not one that speaks of "these credentials" when there are none.
+    expect(thrown).toBe(missing)
+    expect(aws.calls).toEqual(['sts:GetCallerIdentity'])
+  })
+
+  it('names the call when the credentials are refused, and keeps AWS\'s error as the cause', async () => {
+    const refused = awsError('InvalidClientTokenId', 403, 'The security token included in the request is invalid.')
+    const aws = fakeAws(freshAccount({ fail: { 'sts:GetCallerIdentity': refused } }))
+    const thrown = await planAccountHardening(aws.api).catch(error => error)
+    expect(thrown.message).toBe('Could not read which AWS account these credentials belong to (sts:GetCallerIdentity): AWS Error [InvalidClientTokenId]: The security token included in the request is invalid.')
+    expect(thrown.cause).toBe(refused)
+    expect(aws.calls).toEqual(['sts:GetCallerIdentity'])
+  })
+
+  it('keeps AWS\'s error as the cause of every other read that fails', async () => {
+    const denied = awsError('AccessDenied', 403, 'not authorized')
+    const silent: Partial<FakeAccount> = {
+      ...HARDENED,
+      filters: { [`us-east-1/${LOG_GROUP}`]: [ROOT_FILTER] },
+      alarms: { 'us-east-1': [{ AlarmName: 'cis-root-usage-alarm', Namespace: 'CISBenchmark', MetricName: 'RootUsage', AlarmActions: [`arn:aws:sns:us-east-1:${ACCOUNT}:alerts`], ActionsEnabled: true }] },
+      topics: { [`arn:aws:sns:us-east-1:${ACCOUNT}:alerts`]: [] },
+    }
+    const reads: Array<[string, string, Partial<FakeAccount>]> = [
+      ['iam:GetAccountPasswordPolicy', 'Could not read the account\'s password policy (iam:GetAccountPasswordPolicy)', {}],
+      ['us-east-1 cloudtrail:DescribeTrails', 'Could not read this account\'s CloudTrail trails (cloudtrail:DescribeTrails)', {}],
+      [`us-east-1 cloudtrail:GetTrailStatus ${TRAIL_ARN}`, 'Could not read whether the trail management-events is logging (cloudtrail:GetTrailStatus)', {}],
+      [`us-east-1 cloudtrail:GetEventSelectors ${TRAIL_ARN}`, 'Could not read which events the trail management-events records (cloudtrail:GetEventSelectors)', {}],
+      [`us-east-1 logs:DescribeMetricFilters ${LOG_GROUP}`, `Could not read the metric filters on the log group ${LOG_GROUP} (logs:DescribeMetricFilters)`, {}],
+      ['us-east-1 cloudwatch:DescribeAlarmsForMetric LogMetrics/RootAccountUsage', 'Could not read the alarms on LogMetrics/RootAccountUsage (cloudwatch:DescribeAlarmsForMetric)', {}],
+      ['us-east-1 cloudwatch:DescribeAlarms root-account-usage', 'Could not read the alarm root-account-usage (cloudwatch:DescribeAlarms)', {}],
+      [`us-east-1 sns:ListSubscriptionsByTopic arn:aws:sns:us-east-1:${ACCOUNT}:alerts`, 'Could not read who the topic alerts notifies (sns:ListSubscriptionsByTopic)', silent],
+    ]
+    for (const [call, saying, account] of reads) {
+      const aws = fakeAws(freshAccount({ ...account, fail: { [call]: denied } }))
+      const thrown = await planAccountHardening(aws.api).catch(error => error)
+      expect(thrown.message).toBe(`${saying}: AWS Error [AccessDenied]: not authorized`)
+      expect(thrown.cause).toBe(denied)
+      // The read that failed is the last thing asked, and nothing was written.
+      expect(aws.calls.at(-1)).toBe(call)
+      expect(aws.writes).toEqual([])
+    }
+  })
+})
+
 describe('applyAccountHardening', () => {
   it('makes exactly the changes the plan listed', async () => {
     const aws = fakeAws(freshAccount())

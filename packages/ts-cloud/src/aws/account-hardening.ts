@@ -126,13 +126,17 @@ export interface AccountHardeningResult {
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const codeOf = (error: unknown): string => String((error as { code?: unknown } | null)?.code ?? '').split('#').pop()!
 
-/** A read whose failure says what could not be read, and the call that reads it: the permission to check. */
+/**
+ * A read whose failure says what could not be read, and the call that reads
+ * it: the permission to check. AWS's own error stays on it as `cause`, so a
+ * caller can still tell a refusal from a timeout by its code.
+ */
 async function reading<T>(what: string, call: string, read: () => Promise<T>): Promise<T> {
   try {
     return await read()
   }
   catch (error) {
-    throw new Error(`Could not read ${what} (${call}): ${messageOf(error)}`)
+    throw new Error(`Could not read ${what} (${call}): ${messageOf(error)}`, { cause: error })
   }
 }
 
@@ -245,7 +249,7 @@ async function topicSubscribers(api: AccountHardeningRegionApi, topicArn: string
   catch (error) {
     if (isMissingTopic(error))
       return { exists: false, confirmed: 0, pending: [], emails: [] }
-    throw new Error(`Could not read who the topic ${topicNameOf(topicArn)} notifies (sns:ListSubscriptionsByTopic): ${messageOf(error)}`)
+    throw new Error(`Could not read who the topic ${topicNameOf(topicArn)} notifies (sns:ListSubscriptionsByTopic): ${messageOf(error)}`, { cause: error })
   }
   return found
 }
@@ -442,15 +446,26 @@ function notifies(alarm: MetricAlarm): boolean {
 /**
  * Look at the account and say what hardening it would take. Reads only.
  *
- * Throws when something cannot be read, naming the permission that reads it.
- * A policy or a filter that could not be read is never taken for one that is
- * not there: that is how a stricter setting gets overwritten.
+ * Throws when something cannot be read, naming the call that reads it and
+ * carrying AWS's error as `cause`. Finding no credentials at all throws the
+ * client's own error, whose `code` is `CredentialsMissing`. A policy or a
+ * filter that could not be read is never taken for one that is not there:
+ * that is how a stricter setting gets overwritten.
  */
 export async function planAccountHardening(api: AccountHardeningApi, options: AccountHardeningOptions = {}): Promise<AccountHardeningPlan> {
   if (options.alarmEmail !== undefined && !/^[^\s@]+@[^\s@]+$/.test(options.alarmEmail.trim()))
     throw new Error(`The alarm address "${options.alarmEmail}" is not an email address.`)
 
-  const identity = await reading('which AWS account these credentials belong to', 'sts:GetCallerIdentity', () => api.getCallerIdentity())
+  let identity: Awaited<ReturnType<AccountHardeningApi['getCallerIdentity']>>
+  try {
+    identity = await api.getCallerIdentity()
+  }
+  catch (error) {
+    // With no credentials at all there is no "these credentials" to speak of: the client's own error says what to set.
+    if (codeOf(error) === 'CredentialsMissing')
+      throw error
+    throw new Error(`Could not read which AWS account these credentials belong to (sts:GetCallerIdentity): ${messageOf(error)}`, { cause: error })
+  }
   if (!identity.Account)
     throw new Error('Could not read which AWS account these credentials belong to (sts:GetCallerIdentity): AWS returned no account')
   const plan: AccountHardeningPlan = { accountId: identity.Account, inPlace: [], changes: [], remaining: [] }
@@ -462,7 +477,7 @@ export async function planAccountHardening(api: AccountHardeningApi, options: Ac
   catch (error) {
     // No policy of its own is a normal state for an account: AWS's default applies.
     if (codeOf(error) !== 'NoSuchEntity')
-      throw new Error(`Could not read the account's password policy (iam:GetAccountPasswordPolicy): ${messageOf(error)}`)
+      throw new Error(`Could not read the account's password policy (iam:GetAccountPasswordPolicy): ${messageOf(error)}`, { cause: error })
     current = null
   }
   const password = hardenedPasswordPolicy(current)
