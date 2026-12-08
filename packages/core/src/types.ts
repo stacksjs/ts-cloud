@@ -4720,6 +4720,11 @@ export interface ComputeWafConfig {
    * a root-only file on the box, never into the WAF config; the local audit log stays as fallback.
    */
   forward?: { url: string, token: string, intervalSeconds?: number }
+  /**
+   * HTTP methods CRS rule 911100 lets through. Unset keeps the CRS default, `GET HEAD POST OPTIONS`,
+   * which refuses an API's PUT, PATCH and DELETE once the mode is `blocking`.
+   */
+  allowedMethods?: string[]
 }
 
 /** One reviewed WAF rule exclusion. See {@link ComputeWafConfig.exclusions}. */

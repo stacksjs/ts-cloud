@@ -113,6 +113,30 @@ describe('config generation', () => {
     expect(renderWafConfig({ mode: 'blocking', blockStatus: 429 }).config).toContain('status:429')
   })
 
+  it('sets the methods rule 911100 allows ahead of the CRS rules', () => {
+    const { config, warnings } = renderWafConfig({ mode: 'blocking', allowedMethods: ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'] })
+    expect(config).toContain(`SecAction "id:900005,phase:1,pass,nolog,t:none,setvar:'tx.allowed_methods=GET HEAD OPTIONS POST PUT PATCH DELETE'"`)
+    expect(config.indexOf('id:900005')).toBeLessThan(config.indexOf('id:949110'))
+    expect(warnings.some(w => w.includes('allowedMethods') || w.includes('Allowed method'))).toBeFalse()
+  })
+
+  it('leaves the CRS default methods alone when none are configured', () => {
+    expect(renderWafConfig({ mode: 'blocking' }).config).not.toContain('tx.allowed_methods')
+  })
+
+  it('drops a method that could break out of the directive, and says so', () => {
+    const { config, warnings } = renderWafConfig({ allowedMethods: ['GET', 'POST\'"', 'get', 'DELETE'] })
+    expect(config).toContain(`tx.allowed_methods=GET DELETE'`)
+    expect(warnings).toContain('Allowed method "POST\'"" was dropped: a method is upper-case letters only.')
+    expect(warnings).toContain('Allowed method "get" was dropped: a method is upper-case letters only.')
+  })
+
+  it('falls back to the CRS default when no configured method is valid', () => {
+    const { config, warnings } = renderWafConfig({ allowedMethods: ['get'] })
+    expect(config).not.toContain('tx.allowed_methods')
+    expect(warnings).toContain('allowedMethods has no valid method, so the CRS default (GET HEAD POST OPTIONS) applies.')
+  })
+
   it('warns about every bypass path, because each one is an unguarded route', () => {
     const result = renderWafConfig({ bypassPaths: ['/uploads/**', '/webhooks/*'] })
     expect(result.config).toContain('ctl:ruleEngine=Off')

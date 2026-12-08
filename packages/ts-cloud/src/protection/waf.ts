@@ -78,6 +78,12 @@ export interface WafConfig {
   forward?: WafAuditForwarding
   /** Status returned to a blocked request. */
   blockStatus?: number
+  /**
+   * HTTP methods CRS rule 911100 lets through. Unset keeps the CRS default,
+   * `GET HEAD POST OPTIONS`, which refuses the PUT, PATCH and DELETE an API's
+   * update and destroy routes use once the mode is `blocking`.
+   */
+  allowedMethods?: string[]
 }
 
 export type WafAuditFormat = 'Native' | 'JSON' | 'LegacyJSON' | 'OCSF'
@@ -300,6 +306,26 @@ export function renderWafConfig(config: WafConfig = {}, rateLimits: readonly Rat
     'SecAction "id:900004,phase:1,pass,nolog,t:none,setvar:tx.anomaly_score=0"',
     '',
   )
+
+  if (config.allowedMethods !== undefined) {
+    const methods = config.allowedMethods.filter((method) => {
+      if (/^[A-Z]+$/.test(method))
+        return true
+      warnings.push(`Allowed method "${method}" was dropped: a method is upper-case letters only.`)
+      return false
+    })
+    if (methods.length === 0) {
+      warnings.push('allowedMethods has no valid method, so the CRS default (GET HEAD POST OPTIONS) applies.')
+    } else {
+      // CRS sets allowed_methods only when nothing set it before (REQUEST-901),
+      // so this, ahead of the rule files, is what rule 911100 checks against.
+      lines.push(
+        '# Methods rule 911100 allows.',
+        `SecAction "id:900005,phase:1,pass,nolog,t:none,setvar:'tx.allowed_methods=${methods.join(' ')}'"`,
+        '',
+      )
+    }
+  }
 
   let bypassId = RULE_IDS.bypassBase
   for (const path of config.bypassPaths ?? []) {
