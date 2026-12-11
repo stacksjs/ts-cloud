@@ -127,6 +127,7 @@ describe('resolving a job', () => {
     expect(() => job({ instanceTypes: ['u-12tb1.112xlarge', 'mac2-m2.metal', 't4g.micro'] })).not.toThrow()
     expect(() => job({ silenceMinutes: 5 })).toThrow('at least 15')
     expect(() => job({ env: { JOB_BUCKET: 'x' } })).toThrow('JOB_ is reserved')
+    expect(() => job({ env: { UPLOAD: true as unknown as string } })).toThrow('jobMachines.index-build.env.UPLOAD must be a string, not boolean (true)')
   })
 })
 

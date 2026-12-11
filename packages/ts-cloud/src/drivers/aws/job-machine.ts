@@ -72,8 +72,12 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
   if (!artifact?.bucket || artifact.prefix === undefined) throw new Error(`${where}.artifact needs a bucket and a prefix`)
   for (const key of ['accessKeyIdEnv', 'secretAccessKeyEnv'] as const)
     if (!artifact[key] || !ENV_NAME.test(artifact[key])) throw new Error(`${where}.artifact.${key} must name an environment variable`)
-  for (const key of Object.keys(job.env ?? {}))
+  for (const [key, value] of Object.entries(job.env ?? {})) {
     if (!ENV_NAME.test(key) || key.startsWith('JOB_')) throw new Error(`${where}.env.${key}: names are upper-case identifiers, and JOB_ is reserved`)
+    // A config read through a typed env can hand over `true` or `42`: the
+    // machine gets text, so say which one is not, rather than fail at launch.
+    if (typeof value !== 'string') throw new Error(`${where}.env.${key} must be a string, not ${value === null ? 'null' : typeof value} (${String(value)}); wrap it in String()`)
+  }
   const maxAgeHours = job.maxAgeHours ?? 12
   if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0 || maxAgeHours > 72) throw new Error(`${where}.maxAgeHours must be above 0 and at most 72`)
   const silenceMinutes = job.silenceMinutes ?? 60
