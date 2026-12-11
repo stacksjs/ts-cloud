@@ -137,6 +137,17 @@ describe('account:apply alarms on an SSH host', () => {
     expect(result.warnings[0]).toMatch(/not an EC2 instance/)
   })
 
+  it('asks SNS again for an HTTPS endpoint that never confirmed, and leaves a confirmed one alone', async () => {
+    const endpoint = 'https://acme.test/api/ops/alarms'
+    const pending = fakeAccount({ 'sns.listSubscriptionsByTopic': () => ({ Subscriptions: [{ Protocol: 'https', Endpoint: endpoint, SubscriptionArn: 'PendingConfirmation' }] }) })
+    await ensureAlarmTopic(pending.api.sns('us-east-1'), 'acme', 'production', { endpoints: [endpoint] })
+    expect(pending.of('subscribe').map(c => c.args[0].Endpoint)).toEqual([endpoint])
+
+    const confirmed = fakeAccount({ 'sns.listSubscriptionsByTopic': () => ({ Subscriptions: [{ Protocol: 'https', Endpoint: endpoint, SubscriptionArn: 'arn:aws:sns:us-east-1:1:acme-production-alarms:abc' }] }) })
+    await ensureAlarmTopic(confirmed.api.sns('us-east-1'), 'acme', 'production', { endpoints: [endpoint] })
+    expect(confirmed.of('subscribe')).toEqual([])
+  })
+
   it('refuses a plain-http endpoint', async () => {
     const fake = fakeAccount()
     await expect(ensureAlarmTopic(fake.api.sns('us-east-1'), 'acme', 'production', { endpoints: ['http://acme.test/hook'] })).rejects.toThrow(/must be https/)

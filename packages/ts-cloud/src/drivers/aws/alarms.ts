@@ -215,9 +215,14 @@ export async function ensureAlarmTopic(sns: AlarmTopicApi, slug: string, environ
   for (const email of emails) {
     if (!emailSubs.has(email.toLowerCase())) await sns.subscribe({ TopicArn, Protocol: 'email', Endpoint: email })
   }
-  const httpsSubs = subscribed('https')
+  // An HTTPS endpoint confirms itself, so one still pending missed its
+  // confirmation (it was not deployed yet, or was down): subscribing again
+  // makes SNS send it another. A pending email waits for a person instead.
+  const confirmedHttps = new Set((Subscriptions ?? [])
+    .filter(s => s.Protocol === 'https' && s.SubscriptionArn && s.SubscriptionArn !== 'PendingConfirmation')
+    .map(s => s.Endpoint?.toLowerCase()))
   for (const endpoint of endpoints) {
-    if (!httpsSubs.has(endpoint.toLowerCase())) await sns.subscribe({ TopicArn, Protocol: 'https', Endpoint: endpoint })
+    if (!confirmedHttps.has(endpoint.toLowerCase())) await sns.subscribe({ TopicArn, Protocol: 'https', Endpoint: endpoint })
   }
   return TopicArn
 }
