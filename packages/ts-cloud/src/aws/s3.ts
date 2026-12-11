@@ -1231,6 +1231,7 @@ export class S3Client {
       Expiration?: { Days?: number; Date?: string }
       Transitions?: Array<{ Days?: number; StorageClass: string }>
       NoncurrentVersionExpiration?: { NoncurrentDays: number }
+      AbortIncompleteMultipartUpload?: { DaysAfterInitiation: number }
     }>,
   ): Promise<void> {
     const rulesXml = rules
@@ -1259,6 +1260,10 @@ export class S3Client {
 
         if (rule.NoncurrentVersionExpiration) {
           ruleXml += `<NoncurrentVersionExpiration><NoncurrentDays>${rule.NoncurrentVersionExpiration.NoncurrentDays}</NoncurrentDays></NoncurrentVersionExpiration>`
+        }
+
+        if (rule.AbortIncompleteMultipartUpload) {
+          ruleXml += `<AbortIncompleteMultipartUpload><DaysAfterInitiation>${rule.AbortIncompleteMultipartUpload.DaysAfterInitiation}</DaysAfterInitiation></AbortIncompleteMultipartUpload>`
         }
 
         ruleXml += '</Rule>'

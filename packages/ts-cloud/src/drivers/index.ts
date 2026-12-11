@@ -279,3 +279,5 @@ export {
   MANAGED_ORIGIN_REQUEST_POLICY_ALL_VIEWER,
 } from './shared/cloudfront-origin'
 export type { BuildCloudFrontOriginOptions, OriginFrontedBehavior } from './shared/cloudfront-origin'
+export { applyAwsAccount, awsAccountApi, hasAccountDeclarations, identityPath, identityPolicy, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './aws/account'
+export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey } from './aws/account'

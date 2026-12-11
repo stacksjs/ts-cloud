@@ -770,6 +770,41 @@ export interface InfrastructureConfig {
    * not meter.
    */
   budget?: BudgetConfig
+
+  /**
+   * More AWS Budgets beside {@link budget}, by name: `ts-cloud-<slug>.<name>`.
+   * Each is reconciled the same way (created, updated in place, deleted with
+   * its declaration) and can be narrowed to regions, such as a low daily-ish
+   * cap on the region a build machine runs in, so a machine left running is
+   * caught within a day instead of at the end of the month.
+   *
+   * @example
+   * budgets: {
+   *   'build-region': { monthly: 40, regions: ['us-west-2'], thresholds: [{ percent: 100, forecast: true }], notify: { alarmTopic: true } },
+   * }
+   */
+  budgets?: Record<string, BudgetConfig>
+
+  /**
+   * Least-privilege IAM identities for the project, by name: an IAM user
+   * `<slug>-<name>` per entry, tagged for the project, whose only permissions
+   * are the statements given here (one inline policy, replaced on every
+   * apply). Used where the project does not own an instance role, such as an
+   * app that is a tenant on a shared box, or the credentials a CI deploy
+   * holds.
+   *
+   * Identities are created and their policies converged only by
+   * `cloud account:apply --identities`, run with credentials that may manage
+   * IAM; a deploy never touches them, so a deploy identity cannot widen its
+   * own rights. A new access key is written only where `--credentials-out`
+   * says, never logged.
+   *
+   * @example
+   * identities: {
+   *   box: { statements: [{ Effect: 'Allow', Action: ['s3:GetObject'], Resource: 'arn:aws:s3:::acme-artifacts/*' }] },
+   * }
+   */
+  identities?: Record<string, IdentityConfig>
   api?: ApiConfig
   loadBalancer?: LoadBalancerConfig
   ssl?: SslConfig
@@ -2952,12 +2987,24 @@ export interface StorageItemConfig {
   lifecycleRules?: Array<{
     id?: string
     enabled?: boolean
+    /** Only objects under this key prefix. @default the whole bucket */
+    prefix?: string
     expirationDays?: number
+    /** Remove versions this many days after a newer one replaced them (versioned buckets). */
+    noncurrentVersionExpirationDays?: number
+    /** Abort multipart uploads left unfinished this many days. */
+    abortIncompleteMultipartUploadDays?: number
     transitions?: Array<{
       days?: number
       storageClass?: string
     }>
   }>
+  /**
+   * Region the bucket lives in, for buckets reconciled outside a
+   * CloudFormation stack (server mode, `cloud account:apply`).
+   * @default the project's region
+   */
+  region?: string
   /**
    * Performance mode (for EFS)
    */
@@ -4613,6 +4660,12 @@ export interface ComputeMonitoringConfig {
    * instance itself is down or impaired; these can. Reconciled on every
    * provision: an alarm removed here is deleted, and alarms follow a
    * replacement instance.
+   *
+   * On the `ssh` provider, when the host is an EC2 instance in the
+   * project's region (found by its address), `cloud account:apply` and a
+   * Stacks deploy put the same alarms on that instance. A box the project
+   * does not own (a tenant on a shared host) never gets the recover action:
+   * moving the instance is its owner's call.
    */
   alarms?: ServerAlarmsConfig
 }
@@ -4643,7 +4696,38 @@ export interface BudgetConfig {
    * `<slug>-<environment>-alarms` topic of `compute.monitoring.alarms`). A
    * topic's access policy must allow `budgets.amazonaws.com` to publish.
    */
-  notify: { emails?: string[], topicArn?: string }
+  notify: {
+    emails?: string[]
+    topicArn?: string
+    /**
+     * Notify the environment's `<slug>-<environment>-alarms` topic of
+     * `compute.monitoring.alarms`, so budgets and alarms reach the same
+     * subscribers. ts-cloud lets `budgets.amazonaws.com` publish to it.
+     */
+    alarmTopic?: boolean
+  }
+  /**
+   * Only spend in these AWS regions counts, such as the region a build
+   * machine runs in. @default every region
+   */
+  regions?: string[]
+}
+
+/** One IAM policy statement, as AWS writes it. */
+export interface IamPolicyStatement {
+  Sid?: string
+  Effect: 'Allow' | 'Deny'
+  Action: string | string[]
+  Resource: string | string[]
+  Condition?: Record<string, Record<string, string | string[] | boolean>>
+}
+
+/** A least-privilege IAM identity. See {@link InfrastructureConfig.identities}. */
+export interface IdentityConfig {
+  /** What it is for, kept on the IAM user's `ts-cloud:purpose` tag. */
+  description?: string
+  /** Everything it may do; nothing else is allowed. */
+  statements: IamPolicyStatement[]
 }
 
 /** Box-level alarms. See {@link ComputeMonitoringConfig.alarms}. */
@@ -4664,7 +4748,17 @@ export interface ServerAlarmsConfig {
    * creates `<slug>-<environment>-alarms` and subscribes them; each address
    * confirms once by email). Without either, alarms still fire and recover.
    */
-  notify?: { topicArn?: string, emails?: string[] }
+  notify?: {
+    topicArn?: string
+    emails?: string[]
+    /**
+     * HTTPS endpoints subscribed to the `<slug>-<environment>-alarms` topic,
+     * such as an app route that verifies each message (`verifySnsMessage`)
+     * and passes it on to mail and error tracking. The endpoint confirms the
+     * subscription itself, by fetching the `SubscribeURL` SNS sends it.
+     */
+    endpoints?: string[]
+  }
 }
 
 /** An application endpoint reporting its own object-storage egress. */

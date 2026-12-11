@@ -625,3 +625,12 @@ export * from './r2'
 
 // Cloudflare Workers: bundled, uploaded and given custom domains on deploy
 export * from './workers'
+
+// The AWS account side of a project deployed over SSH: buckets, identities,
+// budgets and alarms, converged by `cloud account:apply` and on deploy
+export { applyAwsAccount, awsAccountApi, hasAccountDeclarations, identityPath, identityPolicy, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './drivers/aws/account'
+export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey } from './drivers/aws/account'
+
+// Verifying SNS messages an app's HTTPS endpoint receives (alarms, budgets)
+export { clearSnsCertificateCache, confirmSnsSubscription, isSnsUrl, parseSnsMessage, SnsMessageError, snsStringToSign, verifySnsMessage } from './aws/sns-message'
+export type { SnsMessage, SnsMessageType, VerifySnsMessageOptions } from './aws/sns-message'

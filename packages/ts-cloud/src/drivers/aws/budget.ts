@@ -17,10 +17,22 @@ export type BudgetsApi = Pick<BudgetsClient,
   | 'describeBudget' | 'createBudget' | 'updateBudget' | 'deleteBudget' | 'describeNotificationsForBudget'
   | 'describeSubscribersForNotification' | 'createNotification' | 'deleteNotification' | 'isCostAllocationTagActive'>
 
+export type NamedBudgetsApi = BudgetsApi & Pick<BudgetsClient, 'describeBudgets'>
+
 export const DEFAULT_BUDGET_THRESHOLDS: NonNullable<BudgetConfig['thresholds']> = [80, 100, { percent: 100, forecast: true }]
 
 export function awsBudgetName(slug: string): string {
   return `ts-cloud-${slug}`
+}
+
+/**
+ * The name of an `infrastructure.budgets` entry. The dot cannot appear in a
+ * project slug, so one project's named budgets never look like another
+ * project's (`acme` and `acme-api` would both match a `-` prefix).
+ */
+export function awsNamedBudgetName(slug: string, name: string): string {
+  if (!/^[a-z0-9][a-z0-9-]*$/i.test(name)) throw new Error(`infrastructure.budgets: ${name} must be letters, digits and dashes`)
+  return `${awsBudgetName(slug)}.${name}`
 }
 
 export interface AwsBudgetDefinition {
@@ -29,39 +41,63 @@ export interface AwsBudgetDefinition {
 }
 
 /** The budget and notifications a declaration asks for. Pure. */
-export function buildAwsBudget(slug: string, declaration: BudgetConfig, scopedToProject: boolean): AwsBudgetDefinition {
-  if (!(declaration.monthly > 0)) throw new Error('infrastructure.budget.monthly must be a positive amount')
+export function buildAwsBudget(
+  slug: string,
+  declaration: BudgetConfig,
+  scopedToProject: boolean,
+  options: {
+    /** The budget's name. @default `ts-cloud-<slug>` */
+    name?: string
+    /** Where the declaration is, for messages. @default 'infrastructure.budget' */
+    path?: string
+    /** The alarm topic `notify.alarmTopic` refers to. */
+    alarmTopicArn?: string
+  } = {},
+): AwsBudgetDefinition {
+  const path = options.path ?? 'infrastructure.budget'
+  if (!(declaration.monthly > 0)) throw new Error(`${path}.monthly must be a positive amount`)
   const currency = declaration.currency ?? 'USD'
-  if (!/^[A-Z]{3}$/.test(currency)) throw new Error(`infrastructure.budget.currency must be an ISO code such as USD, not ${currency}`)
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error(`${path}.currency must be an ISO code such as USD, not ${currency}`)
+  if (declaration.notify.alarmTopic && !options.alarmTopicArn)
+    throw new Error(`${path}.notify.alarmTopic needs compute.monitoring.alarms.notify, so that the alarm topic exists`)
+  const topics = [...new Set([declaration.notify.topicArn, declaration.notify.alarmTopic ? options.alarmTopicArn : undefined].filter((arn): arn is string => !!arn))]
   const subscribers: AwsBudgetSubscriber[] = [
     ...(declaration.notify.emails ?? []).map((email) => {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error(`infrastructure.budget.notify.emails: ${email} is not an email address`)
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error(`${path}.notify.emails: ${email} is not an email address`)
       return { SubscriptionType: 'EMAIL' as const, Address: email }
     }),
-    ...(declaration.notify.topicArn ? [{ SubscriptionType: 'SNS' as const, Address: declaration.notify.topicArn }] : []),
+    ...topics.map(Address => ({ SubscriptionType: 'SNS' as const, Address })),
   ]
-  if (!subscribers.length) throw new Error('infrastructure.budget.notify needs at least one email or an SNS topic')
-  if (subscribers.filter(s => s.SubscriptionType === 'EMAIL').length > 10) throw new Error('infrastructure.budget.notify: AWS allows at most 10 email subscribers')
+  if (!subscribers.length) throw new Error(`${path}.notify needs at least one email or an SNS topic`)
+  if (subscribers.filter(s => s.SubscriptionType === 'EMAIL').length > 10) throw new Error(`${path}.notify: AWS allows at most 10 email subscribers`)
+  if (subscribers.filter(s => s.SubscriptionType === 'SNS').length > 1) throw new Error(`${path}.notify: AWS allows one SNS topic per notification`)
+  for (const region of declaration.regions ?? []) {
+    if (!/^[a-z]{2}-[a-z]+(?:-[a-z]+)?-\d$/.test(region)) throw new Error(`${path}.regions: ${region} is not an AWS region`)
+  }
 
   const seen = new Set<string>()
   const notifications = (declaration.thresholds ?? DEFAULT_BUDGET_THRESHOLDS).map((threshold) => {
     const { percent, forecast } = typeof threshold === 'number' ? { percent: threshold, forecast: false } : threshold
-    if (!(percent > 0 && percent <= 1000)) throw new Error(`infrastructure.budget.thresholds: ${percent} is not a percentage`)
+    if (!(percent > 0 && percent <= 1000)) throw new Error(`${path}.thresholds: ${percent} is not a percentage`)
     const key = `${forecast ? 'F' : 'A'}${percent}`
-    if (seen.has(key)) throw new Error(`infrastructure.budget.thresholds: ${percent}% ${forecast ? 'forecast' : 'actual'} is declared twice`)
+    if (seen.has(key)) throw new Error(`${path}.thresholds: ${percent}% ${forecast ? 'forecast' : 'actual'} is declared twice`)
     seen.add(key)
     return {
       Notification: { NotificationType: forecast ? 'FORECASTED' as const : 'ACTUAL' as const, ComparisonOperator: 'GREATER_THAN' as const, Threshold: percent, ThresholdType: 'PERCENTAGE' as const },
       Subscribers: subscribers,
     }
   })
+  const filters: Record<string, string[]> = {
+    ...(scopedToProject ? { TagKeyValue: [`user:Project$${slug}`] } : {}),
+    ...(declaration.regions?.length ? { Region: [...declaration.regions] } : {}),
+  }
   return {
     budget: {
-      BudgetName: awsBudgetName(slug),
+      BudgetName: options.name ?? awsBudgetName(slug),
       BudgetLimit: { Amount: String(declaration.monthly), Unit: currency },
       TimeUnit: 'MONTHLY',
       BudgetType: 'COST',
-      ...(scopedToProject ? { CostFilters: { TagKeyValue: [`user:Project$${slug}`] } } : {}),
+      ...(Object.keys(filters).length ? { CostFilters: filters } : {}),
     },
     notifications,
   }
@@ -75,6 +111,7 @@ export async function reconcileAwsBudget(
   accountId: string,
   config: CloudConfig,
   warn: (message: string) => void = message => console.warn(`[ts-cloud] ${message}`),
+  options: { alarmTopicArn?: string } = {},
 ): Promise<string[]> {
   const slug = config.project.slug
   const name = awsBudgetName(slug)
@@ -94,11 +131,60 @@ export async function reconcileAwsBudget(
     return [`deleted budget ${name}`]
   }
 
+  const scoped = await projectTagActive(api, slug, name, warn)
+  return convergeBudget(api, accountId, buildAwsBudget(slug, declaration, scoped, { alarmTopicArn: options.alarmTopicArn }))
+}
+
+/**
+ * Reconcile `infrastructure.budgets`: each entry converged as
+ * `ts-cloud-<slug>.<name>`, and this project's named budgets that config no
+ * longer declares deleted.
+ */
+export async function reconcileNamedAwsBudgets(
+  api: NamedBudgetsApi,
+  accountId: string,
+  config: CloudConfig,
+  warn: (message: string) => void = message => console.warn(`[ts-cloud] ${message}`),
+  options: { alarmTopicArn?: string } = {},
+): Promise<string[]> {
+  const slug = config.project.slug
+  const declared = config.infrastructure?.budgets ?? {}
+  const report: string[] = []
+  const prefix = `${awsBudgetName(slug)}.`
+  let existing: string[]
+  try {
+    existing = (await api.describeBudgets(accountId)).map(b => b.BudgetName).filter(n => n.startsWith(prefix))
+  }
+  catch (error) {
+    // Nothing declared and no Budgets access: nothing to clean up.
+    if (!Object.keys(declared).length && awsErrorIs(error, 'AccessDenied')) return []
+    throw error
+  }
+  const wantedNames = new Set<string>()
+  let scoped: boolean | undefined
+  for (const [key, declaration] of Object.entries(declared)) {
+    const name = awsNamedBudgetName(slug, key)
+    wantedNames.add(name)
+    scoped ??= await projectTagActive(api, slug, name, warn)
+    report.push(...await convergeBudget(api, accountId, buildAwsBudget(slug, declaration, scoped, { name, path: `infrastructure.budgets.${key}`, alarmTopicArn: options.alarmTopicArn })))
+  }
+  for (const name of existing.filter(n => !wantedNames.has(n))) {
+    await api.deleteBudget(accountId, name)
+    report.push(`deleted budget ${name}`)
+  }
+  return report
+}
+
+async function projectTagActive(api: Pick<BudgetsApi, 'isCostAllocationTagActive'>, slug: string, name: string, warn: (message: string) => void): Promise<boolean> {
   const scoped = await api.isCostAllocationTagActive('Project').catch(() => false)
   if (!scoped)
-    warn(`The Project cost-allocation tag is not active, so budget ${name} covers the whole account. Activate it under Billing > Cost allocation tags to scope the budget to ${slug}.`)
-  const wanted = buildAwsBudget(slug, declaration, scoped)
+    warn(`The Project cost-allocation tag is not active, so budget ${name} covers the whole account. Activate it under Billing > Cost allocation tags (or run \`cloud account:apply --identities\`, which activates it) to scope the budget to ${slug}.`)
+  return scoped
+}
 
+/** Create the budget, or update it in place and bring its notifications to the declaration. */
+async function convergeBudget(api: BudgetsApi, accountId: string, wanted: AwsBudgetDefinition): Promise<string[]> {
+  const name = wanted.budget.BudgetName
   const existing = await api.describeBudget(accountId, name)
   if (!existing) {
     await api.createBudget(accountId, wanted.budget, wanted.notifications)
@@ -106,6 +192,8 @@ export async function reconcileAwsBudget(
   }
 
   const report: string[] = []
+  // UpdateBudget replaces the budget: a filter config no longer asks for has
+  // to be sent as absent, which it is when CostFilters is omitted.
   await api.updateBudget(accountId, wanted.budget)
   report.push(`updated budget ${name}`)
   const current = await api.describeNotificationsForBudget(accountId, name)
