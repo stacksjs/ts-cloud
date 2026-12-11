@@ -5,7 +5,7 @@ import { generateKeyPairSync, createSign } from 'node:crypto'
 import { accountApplyCommand } from '../../bin/commands/account'
 import { clearSnsCertificateCache, confirmSnsSubscription, snsStringToSign, verifySnsMessage } from '../../src/aws/sns-message'
 import { alarmTopicPolicy, ensureAlarmTopic } from '../../src/drivers/aws/alarms'
-import { accountReconcileStatements, applyAwsAccount, hasAccountDeclarations, identityPolicy, jobLauncherStatements, s3ReadStatements, s3ReadWriteStatements } from '../../src/drivers/aws/account'
+import { AccountApplyError, accountReconcileStatements, applyAwsAccount, iamTagValue, hasAccountDeclarations, identityPolicy, jobLauncherStatements, s3ReadStatements, s3ReadWriteStatements } from '../../src/drivers/aws/account'
 import { awsNamedBudgetName, buildAwsBudget, reconcileNamedAwsBudgets } from '../../src/drivers/aws/budget'
 
 interface Call { service: string, method: string, args: any[] }
@@ -284,6 +284,29 @@ describe('account:apply identities', () => {
     const manage = launcher.find(s => s.Sid === 'JobManageTagged')!
     expect(manage.Action).toContain('ec2:TerminateInstances')
     expect(manage.Condition).toEqual({ StringEquals: { 'aws:ResourceTag/Project': 'acme' } })
+  })
+})
+
+describe('account:apply when a later step fails', () => {
+  it('still writes the keys it made, since IAM shows a secret once', async () => {
+    const fake = fakeAccount({ 'iam.createUser': (params: any) => { if (params.UserName === 'acme-deploy') throw new Error('ValidationError: tag'); return {} } })
+    const files: Record<string, string> = {}
+    await expect(accountApplyCommand(config({ identities: { box: { statements: s3ReadStatements('acme-a') }, deploy: { statements: s3ReadStatements('acme-b') } } }), {
+      identities: true,
+      credentialsOut: '/tmp/keys.json',
+      api: async () => fake.api,
+      log: () => {},
+      warn: () => {},
+      writeFile: (path, body) => { files[path] = body },
+    })).rejects.toBeInstanceOf(AccountApplyError)
+    expect(JSON.parse(files['/tmp/keys.json']!)).toEqual({ box: { user: 'acme-box', accessKeyId: 'AKIANEW', secretAccessKey: 'secret-new' } })
+  })
+
+  it('checks every identity before touching IAM, and makes a description a valid tag', async () => {
+    const fake = fakeAccount()
+    await expect(applyAwsAccount(fake.api, config({ identities: { box: { statements: s3ReadStatements('acme-a') }, bad: { statements: [] } } }), { environment: 'production', identities: true, canStoreKeys: true })).rejects.toThrow(/no statements/)
+    expect(fake.calls.filter(c => c.service === 'iam' && c.method !== 'listUsers')).toEqual([])
+    expect(iamTagValue('buddy deploy: the buckets, alarms (and budgets)!')).toBe('buddy deploy: the buckets alarms and budgets')
   })
 })
 

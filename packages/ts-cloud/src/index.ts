@@ -628,7 +628,7 @@ export * from './workers'
 
 // The AWS account side of a project deployed over SSH: buckets, identities,
 // budgets and alarms, converged by `cloud account:apply` and on deploy
-export { accountReconcileStatements, applyAwsAccount, awsAccountApi, hasAccountDeclarations, identityPath, identityPolicy, identityPolicyName, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './drivers/aws/account'
+export { AccountApplyError, accountReconcileStatements, applyAwsAccount, awsAccountApi, iamTagValue, hasAccountDeclarations, identityPath, identityPolicy, identityPolicyName, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './drivers/aws/account'
 export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey } from './drivers/aws/account'
 
 // Verifying SNS messages an app's HTTPS endpoint receives (alarms, budgets)

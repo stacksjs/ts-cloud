@@ -9,7 +9,7 @@ import type { AccountApi, AccountApplyResult } from '../../src/drivers/aws/accou
 import { writeFileSync } from 'node:fs'
 import process from 'node:process'
 import * as output from '../../src/utils/cli'
-import { applyAwsAccount, awsAccountApi, hasAccountDeclarations } from '../../src/drivers/aws/account'
+import { AccountApplyError, applyAwsAccount, awsAccountApi, hasAccountDeclarations } from '../../src/drivers/aws/account'
 import { loadValidatedConfig } from './shared'
 
 export interface AccountApplyCommandOptions {
@@ -44,7 +44,9 @@ export async function accountApplyCommand(config: CloudConfig, options: AccountA
     log('Nothing to apply: no infrastructure.storage, budget(s), identities or compute.monitoring.alarms declared.')
     return null
   }
-  const result = await applyAwsAccount(await (options.api ?? awsAccountApi)(), config, {
+  let result: AccountApplyResult
+  try {
+    result = await applyAwsAccount(await (options.api ?? awsAccountApi)(), config, {
     environment: options.env ?? 'production',
     hostAddress: accountHostAddress(config, options.host),
     identities: options.identities,
@@ -54,6 +56,17 @@ export async function accountApplyCommand(config: CloudConfig, options: AccountA
     log: line => log(options.dryRun ? `would converge ${line}` : line),
     warn,
   })
+  }
+  catch (error) {
+    // A key made before the failure has no other copy of its secret.
+    if (error instanceof AccountApplyError && error.result.keys.length) storeKeys(error.result, options, log)
+    throw error
+  }
+  storeKeys(result, options, log)
+  return result
+}
+
+function storeKeys(result: AccountApplyResult, options: AccountApplyCommandOptions, log: (line: string) => void): void {
   if (result.keys.length && options.credentialsOut) {
     const body = `${JSON.stringify(Object.fromEntries(result.keys.map(k => [k.identity, { user: k.user, accessKeyId: k.accessKeyId, secretAccessKey: k.secretAccessKey }])), null, 2)}\n`
     if (options.credentialsOut === '-') {
@@ -65,7 +78,6 @@ export async function accountApplyCommand(config: CloudConfig, options: AccountA
       log(`${result.keys.length} new access key(s) written to ${options.credentialsOut}; store them encrypted and delete the file`)
     }
   }
-  return result
 }
 
 export function registerAccountCommands(app: CLI): void {

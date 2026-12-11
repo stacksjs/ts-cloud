@@ -71,6 +71,23 @@ export interface AccountApi {
     | 'attachUserPolicy' | 'detachUserPolicy' | 'listAttachedUserPolicies'>
 }
 
+/**
+ * A run that failed part of the way. Its `result` holds what was done before,
+ * above all any access key already created: IAM returns a secret only once,
+ * so the caller must still store those keys.
+ */
+export class AccountApplyError extends Error {
+  override name = 'AccountApplyError'
+  constructor(message: string, readonly result: AccountApplyResult, options?: { cause?: unknown }) {
+    super(message, options)
+  }
+}
+
+/** IAM tag values allow letters, digits, spaces and `_.:/=+-@`, at most 256 characters. */
+export function iamTagValue(value: string): string {
+  return value.replace(/[^\p{L}\p{Z}\p{N}_.:/=+\-@]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
+}
+
 export interface AccountApplyOptions {
   environment: string
   /**
@@ -458,9 +475,17 @@ async function applyIdentities(api: AccountApi, config: CloudConfig, options: Ac
     }
   }
 
+  // Every identity is checked before IAM is touched, so a mistake in the
+  // second cannot leave the first half made.
+  const documents = Object.fromEntries(Object.entries(declared).map(([name, identity]) => {
+    identityUserName(slug, name)
+    identityPolicyName(slug, name)
+    return [name, JSON.stringify(identityPolicy(name, identity))]
+  }))
+
   for (const [name, identity] of Object.entries(declared)) {
     const user = identityUserName(slug, name)
-    const policy = JSON.stringify(identityPolicy(name, identity))
+    const policy = documents[name]!
     if (options.dryRun) {
       result.changes.push(`identity ${user}: ${identity.statements.length} statement(s)${rotate.has(name) ? ', new access key' : ''}`)
       continue
@@ -476,7 +501,7 @@ async function applyIdentities(api: AccountApi, config: CloudConfig, options: Ac
           { Key: 'Project', Value: slug },
           { Key: 'ManagedBy', Value: 'ts-cloud' },
           { Key: 'ts-cloud:identity', Value: name },
-          ...(identity.description ? [{ Key: 'ts-cloud:purpose', Value: identity.description.slice(0, 256) }] : []),
+          ...(identity.description ? [{ Key: 'ts-cloud:purpose', Value: iamTagValue(identity.description) }] : []),
         ],
       })
       created = true
@@ -545,10 +570,17 @@ export async function applyAwsAccount(api: AccountApi, config: CloudConfig, opti
   const budgets = [config.infrastructure?.budget, ...Object.values(config.infrastructure?.budgets ?? {})].filter(Boolean)
   const needsTopicForBudgets = budgets.some(b => b!.notify?.alarmTopic)
 
-  if (options.identities) await applyIdentities(api, config, options, result)
-  await applyBuckets(api, config, environment, options, result)
-  await applyAlarms(api, config, environment, options, result, needsTopicForBudgets)
-  await applyBudgets(api, config, options, result)
+  try {
+    if (options.identities) await applyIdentities(api, config, options, result)
+    await applyBuckets(api, config, environment, options, result)
+    await applyAlarms(api, config, environment, options, result, needsTopicForBudgets)
+    await applyBudgets(api, config, options, result)
+  }
+  catch (error) {
+    for (const line of result.changes) options.log?.(line)
+    for (const line of result.warnings) options.warn?.(line)
+    throw new AccountApplyError((error as Error).message ?? String(error), result, { cause: error })
+  }
 
   for (const line of result.changes) options.log?.(line)
   for (const line of result.warnings) options.warn?.(line)
