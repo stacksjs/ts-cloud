@@ -1,3 +1,22 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.174...v0.16.175)
+
+## ✨ Features
+
+- **database**: let the app role create databases with appDatabase.createDatabases ([7863712](https://github.com/stacksjs/ts-cloud/commit/7863712)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **account**: give identities a managed policy, since IAM caps inline user policies at 2,048 characters ([7182500](https://github.com/stacksjs/ts-cloud/commit/7182500)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **budget**: count usage, not the bill after credits ([23efba6](https://github.com/stacksjs/ts-cloud/commit/23efba6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.175 ([7a86d4e](https://github.com/stacksjs/ts-cloud/commit/7a86d4e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.173...v0.16.174)
 
 ## ✨ Features
