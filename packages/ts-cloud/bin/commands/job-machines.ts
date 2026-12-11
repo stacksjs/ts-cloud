@@ -1,5 +1,5 @@
 /**
- * `job:run`, `job:status`, `job:logs` and `job:reap`: the ephemeral job
+ * `job:setup`, `job:run`, `job:status`, `job:logs` and `job:reap`: the ephemeral job
  * machines declared in `jobMachines` (see src/drivers/aws/job-machine.ts).
  *
  * Distinct from `jobs:*`, which manages recurring schedules: a job machine is
@@ -8,9 +8,13 @@
 import type { CLI } from '@stacksjs/clapp'
 import type { CloudConfig } from '@ts-cloud/core'
 import type { JobMachineApi, JobReapReport, JobStatus, ResolvedJobMachine } from '../../src/drivers/aws/job-machine'
+import type { JobSetupApi, JobSetupResult } from '../../src/drivers/aws/job-machine-setup'
 import type { SendNotificationsOptions } from '../../src/drivers/shared/notifications'
+import { writeFileSync } from 'node:fs'
+import process from 'node:process'
 import * as output from '../../src/utils/cli'
-import { awsJobMachineApi, launchJobMachine, listJobRuns, notifyJobReapEvent, planJobLaunch, readJobRun, reapJobMachines, resolveJobMachine, resolveJobMachines } from '../../src/drivers/aws/job-machine'
+import { awsJobSetupApi, planJobSetup, setupJobMachine } from '../../src/drivers/aws/job-machine-setup'
+import { awsJobMachineApi,launchJobMachine, listJobRuns, notifyJobReapEvent, planJobLaunch, readJobRun, reapJobMachines, resolveJobMachine, resolveJobMachines } from '../../src/drivers/aws/job-machine'
 import { loadValidatedConfig } from './shared'
 
 export type JobApiFactory = (job: ResolvedJobMachine) => Promise<JobMachineApi>
@@ -102,6 +106,41 @@ export async function jobReapCommand(config: CloudConfig, name: string | undefin
   return { ok, reports }
 }
 
+export type JobSetupApiFactory = (job: ResolvedJobMachine) => Promise<JobSetupApi>
+
+/**
+ * Provision the job's artifact bucket and writer identity. A new key's
+ * secret goes only to `credentialsOut`: a file created with mode 0600, or
+ * `-` for stdout (to pipe into an encrypted env file). It is never logged.
+ */
+export async function jobSetupCommand(config: CloudConfig, name: string, options: JobCommandOptions & { dryRun?: boolean, rotate?: boolean, credentialsOut?: string, setupApi?: JobSetupApiFactory, writeFile?: (path: string, body: string) => void } = {}): Promise<JobSetupResult | null> {
+  const log = options.log ?? output.info
+  const job = resolveJobMachine(config, name)
+  if (options.dryRun) {
+    for (const step of planJobSetup(job)) log(`would ${step}`)
+    return null
+  }
+  const result = await setupJobMachine(await (options.setupApi ?? awsJobSetupApi)(job), job, { rotate: options.rotate, canStoreKey: Boolean(options.credentialsOut) })
+  log(`bucket ${result.bucket}: ${result.createdBucket ? 'created' : 'exists'}, private, encrypted, TLS only${result.tlsPolicyWritten ? ' (policy updated)' : ''}`)
+  log(`writer ${result.user}: ${result.createdUser ? 'created' : 'exists'}, limited to ${result.bucket}`)
+  for (const id of result.deletedKeys) log(`deleted the old access key ${id}`)
+  if (result.key && options.credentialsOut) {
+    const body = `${JSON.stringify({ [job.artifact.accessKeyIdEnv]: result.key.accessKeyId, [job.artifact.secretAccessKeyEnv]: result.key.secretAccessKey }, null, 2)}\n`
+    if (options.credentialsOut === '-') {
+      process.stdout.write(body)
+    }
+    else {
+      const write = options.writeFile ?? ((path: string, text: string) => writeFileSync(path, text, { mode: 0o600, flag: 'wx' }))
+      write(options.credentialsOut, body)
+      log(`new access key ${result.key.accessKeyId} written to ${options.credentialsOut} as $${job.artifact.accessKeyIdEnv} and $${job.artifact.secretAccessKeyEnv}; store it encrypted and delete the file`)
+    }
+  }
+  else if (!result.key) {
+    log(`${result.user} already has an access key; pass --rotate to replace it`)
+  }
+  return result
+}
+
 async function run(action: () => Promise<boolean | void>): Promise<void> {
   try {
     if ((await action()) === false) process.exitCode = 1
@@ -118,6 +157,17 @@ export function registerJobMachineCommands(app: CLI): void {
     .option('--dry-run', 'Print what the launch would do without renting anything')
     .action(async (name: string, options: { dryRun?: boolean }) => run(async () => {
       await jobRunCommand(await loadValidatedConfig(), name, { dryRun: options.dryRun })
+    }))
+
+  app
+    .command('job:setup <name>', 'Create a job machine\'s artifact bucket and an IAM writer limited to it')
+    .option('--dry-run', 'Print what setup would do without changing anything')
+    .option('--rotate', 'Replace the writer\'s access key')
+    .option('--credentials-out <file>', 'Where a new access key goes: a file created with mode 0600, or - for stdout')
+    .action(async (name: string, options: { dryRun?: boolean, rotate?: boolean, credentialsOut?: string }) => run(async () => {
+      // With `-`, stdout carries only the key, so progress goes to stderr.
+      const log = options.credentialsOut === '-' ? (line: string) => { process.stderr.write(`${line}\n`) } : undefined
+      await jobSetupCommand(await loadValidatedConfig(), name, { dryRun: options.dryRun, rotate: options.rotate, credentialsOut: options.credentialsOut, ...(log ? { log } : {}) })
     }))
 
   app

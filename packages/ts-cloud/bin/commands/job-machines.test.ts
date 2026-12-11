@@ -1,8 +1,9 @@
 import type { CloudConfig } from '@ts-cloud/core'
 import type { JobMachineApi } from '../../src/drivers/aws/job-machine'
+import { withTlsOnly } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
 import { JOB_RUN_TAG, JOB_TAG } from '../../src/drivers/aws/job-machine'
-import { jobLogsCommand, jobReapCommand, jobRunCommand, jobStatusCommand } from './job-machines'
+import { jobLogsCommand, jobReapCommand, jobRunCommand, jobSetupCommand, jobStatusCommand } from './job-machines'
 
 const NOW = Date.parse('2026-12-01T12:00:00Z')
 
@@ -120,5 +121,100 @@ describe('job:reap', () => {
     })
     expect(regions.sort()).toEqual(['eu-central-1', 'us-west-2'])
     expect(calls).toContain('terminate i-1')
+  })
+})
+
+describe('job:setup', () => {
+  function setupApi(state: { bucket?: 'missing' | 'mine' | 'foreign', bucketRegion?: string, user?: boolean, keys?: string[], policy?: object | null } = {}, calls: string[] = []) {
+    const keys = [...(state.keys ?? [])]
+    let policy = state.policy ?? null
+    let user = state.user ?? false
+    let n = 0
+    return {
+      calls,
+      keys,
+      factory: async () => ({
+        s3: {
+          headBucket: async () => {
+            if (state.bucket === 'foreign') throw Object.assign(new Error('Forbidden'), { statusCode: 403 })
+            return state.bucket === 'mine' ? { exists: true, region: state.bucketRegion ?? 'us-west-2' } : { exists: false }
+          },
+          createBucket: async (bucket: string) => { calls.push(`createBucket ${bucket}`) },
+          putPublicAccessBlock: async (bucket: string) => { calls.push(`publicAccessBlock ${bucket}`) },
+          putBucketEncryption: async (bucket: string, algorithm: string) => { calls.push(`encryption ${bucket} ${algorithm}`) },
+          getBucketPolicy: async () => policy,
+          putBucketPolicy: async (bucket: string, next: object | string) => { calls.push(`policy ${bucket}`); policy = typeof next === 'string' ? JSON.parse(next) : next },
+        },
+        iam: {
+          getUser: async ({ UserName }: { UserName?: string }) => {
+            if (!user) throw Object.assign(new Error('NoSuchEntity'), { code: 'NoSuchEntity' })
+            return { UserName } as any
+          },
+          createUser: async ({ UserName, Tags }: { UserName: string, Tags?: Array<{ Key: string, Value: string }> }) => { user = true; calls.push(`createUser ${UserName} ${Tags?.map(t => `${t.Key}=${t.Value}`).join(',')}`); return { UserName } as any },
+          putUserPolicy: async ({ UserName, PolicyDocument }: { UserName: string, PolicyDocument: string }) => { calls.push(`userPolicy ${UserName} ${JSON.parse(PolicyDocument).Statement.map((s: any) => s.Resource).join(' ')}`) },
+          listAccessKeys: async () => ({ AccessKeyMetadata: keys.map(AccessKeyId => ({ AccessKeyId, UserName: 'u', Status: 'Active' as const })), IsTruncated: false }),
+          createAccessKey: async () => { const id = `AKIANEW${++n}`; keys.push(id); calls.push(`createKey ${id}`); return { AccessKey: { UserName: 'u', AccessKeyId: id, Status: 'Active' as const, SecretAccessKey: `secret-${n}` } } },
+          deleteAccessKey: async ({ AccessKeyId }: { AccessKeyId: string }) => { keys.splice(keys.indexOf(AccessKeyId), 1); calls.push(`deleteKey ${AccessKeyId}`) },
+        },
+      }) as any,
+    }
+  }
+
+  it('creates a private, encrypted, TLS-only bucket and a writer limited to it, and hands over the key once', async () => {
+    const lines: string[] = []
+    const files: Record<string, string> = {}
+    const api = setupApi()
+    const result = await jobSetupCommand(config(), 'index-build', { setupApi: api.factory, credentialsOut: '/tmp/key.json', writeFile: (path, body) => { files[path] = body }, log: line => lines.push(line) })
+    expect(result).toMatchObject({ bucket: 'builds', createdBucket: true, tlsPolicyWritten: true, user: 'mapshq-job-index-build', createdUser: true, deletedKeys: [] })
+    expect(api.calls).toEqual([
+      'createBucket builds',
+      'publicAccessBlock builds',
+      'encryption builds AES256',
+      'policy builds',
+      'createUser mapshq-job-index-build ts-cloud:project=mapshq,ts-cloud:job=index-build',
+      'userPolicy mapshq-job-index-build arn:aws:s3:::builds arn:aws:s3:::builds/*',
+      'createKey AKIANEW1',
+    ])
+    expect(JSON.parse(files['/tmp/key.json']!)).toEqual({ K: 'AKIANEW1', S: 'secret-1' })
+    expect(lines.join('\n')).not.toContain('secret-1')
+  })
+
+  it('changes nothing on a second run and keeps the existing key', async () => {
+    const lines: string[] = []
+    const api = setupApi({ bucket: 'mine', user: true, keys: ['AKIAOLD'], policy: withTlsOnly(null, 'builds') })
+    const first = await jobSetupCommand(config(), 'index-build', { setupApi: api.factory, log: line => lines.push(line) })
+    expect(first).toMatchObject({ createdBucket: false, createdUser: false, key: null })
+    expect(api.calls.some(call => call.startsWith('createBucket') || call.startsWith('createUser') || call.startsWith('createKey'))).toBe(false)
+    expect(lines.at(-1)).toBe('mapshq-job-index-build already has an access key; pass --rotate to replace it')
+  })
+
+  it('replaces the old keys on --rotate, making room first when the user has two', async () => {
+    const api = setupApi({ bucket: 'mine', user: true, keys: ['AKIAOLD1', 'AKIAOLD2'] })
+    const result = await jobSetupCommand(config(), 'index-build', { setupApi: api.factory, rotate: true, credentialsOut: '/tmp/k', writeFile: () => {}, log: () => {} })
+    expect(api.calls.filter(call => /Key/.test(call))).toEqual(['deleteKey AKIAOLD1', 'createKey AKIANEW1', 'deleteKey AKIAOLD2'])
+    expect(result?.deletedKeys).toEqual(['AKIAOLD1', 'AKIAOLD2'])
+    expect(api.keys).toEqual(['AKIANEW1'])
+  })
+
+  it('refuses to create a key nobody would receive', async () => {
+    const api = setupApi({ bucket: 'mine', user: true })
+    await expect(jobSetupCommand(config(), 'index-build', { setupApi: api.factory, log: () => {} })).rejects.toThrow('pass --credentials-out')
+    expect(api.calls.some(call => call.startsWith('createKey'))).toBe(false)
+  })
+
+  it('stops at a bucket owned by another account, or in another region', async () => {
+    await expect(jobSetupCommand(config(), 'index-build', { setupApi: setupApi({ bucket: 'foreign' }).factory, log: () => {} })).rejects.toThrow('belongs to another account')
+    await expect(jobSetupCommand(config(), 'index-build', { setupApi: setupApi({ bucket: 'mine', bucketRegion: 'eu-west-1' }).factory, log: () => {} })).rejects.toThrow('is in eu-west-1')
+  })
+
+  it('leaves S3-compatible destinations to their provider', async () => {
+    const r2 = config({ jobMachines: { 'index-build': { script: 'b.sh', instanceTypes: ['c7g.large'], artifact: { bucket: 'b', prefix: 'p', endpoint: 'https://acct.r2.cloudflarestorage.com', accessKeyIdEnv: 'K', secretAccessKeyEnv: 'S' } } } } as any)
+    await expect(jobSetupCommand(r2, 'index-build', { setupApi: setupApi().factory, log: () => {} })).rejects.toThrow('AWS S3 only')
+  })
+
+  it('prints the plan on a dry run', async () => {
+    const lines: string[] = []
+    expect(await jobSetupCommand(config(), 'index-build', { dryRun: true, log: line => lines.push(line), setupApi: async () => { throw new Error('touched AWS') } })).toBeNull()
+    expect(lines[0]).toBe('would create the bucket builds in us-west-2 if it does not exist')
   })
 })

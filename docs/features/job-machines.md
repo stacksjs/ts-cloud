@@ -38,10 +38,36 @@ The script runs as root in `/root/ts-cloud-job` with:
 For an S3-compatible bucket such as Cloudflare R2, set `artifact.endpoint` to
 the account endpoint; the signing region then defaults to `auto`.
 
+## Setting up the destination
+
+`cloud job:setup <name>` creates what the job writes to, in the account the
+launcher's credentials belong to:
+
+- the artifact bucket in `artifact.region`, if it does not exist: private,
+  encrypted with SSE-S3, and refusing requests made without TLS;
+- an IAM user, `<project>-job-<name>`, allowed to read, write, list and delete
+  objects in that bucket and nothing else;
+- an access key for that user, if it has none. Its secret is shown once by
+  IAM, so setup writes it only where `--credentials-out` says: a new file
+  created with mode 0600, or `-` for stdout, to pipe into an encrypted env
+  file. Store it under the names `artifact.accessKeyIdEnv` and
+  `artifact.secretAccessKeyEnv` give.
+
+```sh
+cloud job:setup index-build --dry-run
+cloud job:setup index-build --credentials-out - | your-encrypted-env-writer
+cloud job:setup index-build --rotate --credentials-out -   # replace the key
+```
+
+Running it again changes nothing. A bucket name taken by another account, or
+a bucket in another region than `artifact.region`, stops setup. S3-compatible
+destinations (`artifact.endpoint`) are set up with their provider.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
+| `cloud job:setup <name> [--dry-run] [--rotate] [--credentials-out <file>]` | Create the artifact bucket and a writer key limited to it |
 | `cloud job:run <name> [--dry-run]` | Launch a run, or print what the launch would do |
 | `cloud job:status <name> [--run <id>]` | The job's recent runs, newest first, or one run |
 | `cloud job:logs <name> [--run <id>]` | The log tail the newest (or named) run last reported |
