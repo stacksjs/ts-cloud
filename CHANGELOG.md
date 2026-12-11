@@ -1,3 +1,19 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.169...v0.16.170)
+
+## ✨ Features
+
+- **jobs**: job:setup creates a job's artifact bucket and a writer limited to it ([95776a9](https://github.com/stacksjs/ts-cloud/commit/95776a9)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#38](https://github.com/stacksjs/ts-cloud/issues/38))
+- **workers**: run a Worker on route patterns, in front of a hostname's origin ([10bd819](https://github.com/stacksjs/ts-cloud/commit/10bd819)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#62](https://github.com/stacksjs/ts-cloud/issues/62))
+
+## 🔧 Chores
+
+- release v0.16.170 ([c0a5b0a](https://github.com/stacksjs/ts-cloud/commit/c0a5b0a)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.168...v0.16.169)
 
 ## 🐛 Bug Fixes
