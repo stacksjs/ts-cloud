@@ -36,7 +36,7 @@ import type { S3Client } from '../../aws/s3'
 import type { SNSClient } from '../../aws/sns'
 import type { ResolvedJobMachine } from './job-machine'
 import { ensureBucketRequiresTls } from '../../aws/bucket-transport'
-import { alarmTopicName, buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } from './alarms'
+import { alarmTopicName, boxAlarmPrefix, buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } from './alarms'
 import { reconcileAwsBudget, reconcileNamedAwsBudgets } from './budget'
 import { awsErrorIs, awsResourceTags, projectResourceTags } from './provision'
 
@@ -236,6 +236,55 @@ export function s3ReadWriteStatements(bucket: string, prefix = ''): IamPolicySta
     list!,
     { Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts'], Resource: `arn:aws:s3:::${bucket}/${prefix}*` },
   ]
+}
+
+/**
+ * Everything a deploy calls when it converges this project's account-level
+ * declarations (buckets, box alarms and their topic, budgets), and nothing
+ * else: give it to the identity that deploys, so its rights follow the config.
+ * Identities are never part of it, so a deploy cannot widen its own rights.
+ */
+export function accountReconcileStatements(config: CloudConfig, environment = 'production', accountId = '*'): IamPolicyStatement[] {
+  const slug = config.project.slug
+  const region = config.project.region ?? 'us-east-1'
+  const statements: IamPolicyStatement[] = []
+  const buckets = s3StorageEntries(config, environment).map(entry => `arn:aws:s3:::${entry.bucket}`)
+  if (buckets.length) {
+    statements.push({
+      Sid: 'AccountBuckets',
+      Effect: 'Allow',
+      Action: [
+        's3:ListBucket', 's3:CreateBucket', 's3:PutBucketPublicAccessBlock', 's3:PutEncryptionConfiguration', 's3:PutBucketVersioning',
+        's3:PutLifecycleConfiguration', 's3:PutBucketTagging', 's3:GetBucketPolicy', 's3:PutBucketPolicy',
+      ],
+      Resource: buckets,
+    })
+  }
+  if (serverAlarms(config)) {
+    statements.push(
+      { Sid: 'AccountFindHost', Effect: 'Allow', Action: ['ec2:DescribeInstances', 'cloudwatch:DescribeAlarms'], Resource: '*' },
+      {
+        Sid: 'AccountAlarms',
+        Effect: 'Allow',
+        Action: ['cloudwatch:PutMetricAlarm', 'cloudwatch:DeleteAlarms', 'cloudwatch:TagResource'],
+        Resource: `arn:aws:cloudwatch:${region}:${accountId}:alarm:${boxAlarmPrefix(slug, environment)}*`,
+      },
+      {
+        Sid: 'AccountAlarmTopic',
+        Effect: 'Allow',
+        Action: ['sns:CreateTopic', 'sns:TagResource', 'sns:ListSubscriptionsByTopic', 'sns:Subscribe', 'sns:GetTopicAttributes', 'sns:SetTopicAttributes'],
+        Resource: `arn:aws:sns:${region}:${accountId}:${alarmTopicName(slug, environment)}`,
+      },
+    )
+  }
+  const infra = config.infrastructure
+  if (infra?.budget || Object.keys(infra?.budgets ?? {}).length) {
+    statements.push(
+      { Sid: 'AccountReadBudgets', Effect: 'Allow', Action: ['budgets:ViewBudget', 'ce:ListCostAllocationTags'], Resource: '*' },
+      { Sid: 'AccountBudgets', Effect: 'Allow', Action: ['budgets:ModifyBudget'], Resource: `arn:aws:budgets::${accountId}:budget/ts-cloud-${slug}*` },
+    )
+  }
+  return statements
 }
 
 /**

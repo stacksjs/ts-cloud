@@ -5,7 +5,7 @@ import { generateKeyPairSync, createSign } from 'node:crypto'
 import { accountApplyCommand } from '../../bin/commands/account'
 import { clearSnsCertificateCache, confirmSnsSubscription, snsStringToSign, verifySnsMessage } from '../../src/aws/sns-message'
 import { alarmTopicPolicy, ensureAlarmTopic } from '../../src/drivers/aws/alarms'
-import { applyAwsAccount, hasAccountDeclarations, identityPolicy, jobLauncherStatements, s3ReadStatements, s3ReadWriteStatements } from '../../src/drivers/aws/account'
+import { accountReconcileStatements, applyAwsAccount, hasAccountDeclarations, identityPolicy, jobLauncherStatements, s3ReadStatements, s3ReadWriteStatements } from '../../src/drivers/aws/account'
 import { awsNamedBudgetName, buildAwsBudget, reconcileNamedAwsBudgets } from '../../src/drivers/aws/budget'
 
 interface Call { service: string, method: string, args: any[] }
@@ -237,6 +237,22 @@ describe('account:apply identities', () => {
     await applyAwsAccount(same.api, config({ identities: { box } }), { environment: 'production', identities: true })
     expect(same.of('createPolicyVersion')).toEqual([])
     expect(same.of('detachUserPolicy')[0]!.args[0]).toEqual({ UserName: 'acme-box', PolicyArn: 'arn:aws:iam::aws:policy/AdministratorAccess' })
+  })
+
+  it('derives the deploy identity\'s rights from what the config declares', () => {
+    const statements = accountReconcileStatements(config({
+      storage: { backups: { bucket: 'acme-backups' }, artifacts: { bucket: 'acme-artifacts', region: 'us-west-2' } },
+      compute: { monitoring: { alarms: { cpu: { threshold: 85 } } } },
+      budget: { monthly: 50, notify: { emails: ['ops@acme.test'] } },
+    } as any), 'production', '123456789012')
+    const bySid = Object.fromEntries(statements.map(s => [s.Sid, s]))
+    expect(bySid.AccountBuckets!.Resource).toEqual(['arn:aws:s3:::acme-backups', 'arn:aws:s3:::acme-artifacts'])
+    expect(bySid.AccountAlarms!.Resource).toBe('arn:aws:cloudwatch:us-east-1:123456789012:alarm:acme-production-box-*')
+    expect(bySid.AccountAlarmTopic!.Resource).toBe('arn:aws:sns:us-east-1:123456789012:acme-production-alarms')
+    expect(bySid.AccountBudgets!.Resource).toBe('arn:aws:budgets::123456789012:budget/ts-cloud-acme*')
+    expect(statements.flatMap(s => [s.Action].flat()).some(a => a.startsWith('iam:'))).toBe(false)
+    expect(() => identityPolicy('deploy', { statements })).not.toThrow()
+    expect(accountReconcileStatements(config({}))).toEqual([])
   })
 
   it('validates policies', () => {

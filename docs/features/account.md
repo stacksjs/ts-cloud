@@ -78,12 +78,17 @@ deploy's own key); it never converges identities, so a deploy key cannot widen i
 ## Building least-privilege statements
 
 ```ts
-import { jobLauncherStatements, resolveJobMachine, s3ReadStatements, s3ReadWriteStatements } from '@stacksjs/ts-cloud/drivers'
+import { accountReconcileStatements, jobLauncherStatements, resolveJobMachine, s3ReadStatements, s3ReadWriteStatements } from '@stacksjs/ts-cloud/drivers'
 
+accountReconcileStatements(config)                  // what a deploy converges: these buckets, alarms, topic, budgets
 s3ReadStatements('acme-artifacts')                  // list + get
 s3ReadWriteStatements('acme-backups', 'postgres/')  // list the prefix, get/put/delete under it
 jobLauncherStatements(resolveJobMachine(config, 'index-build')) // job:run and job:reap, tag-scoped
 ```
+
+`accountReconcileStatements` is derived from the config itself, so declare it after the rest
+(`config.infrastructure.identities.deploy = { statements: accountReconcileStatements(config) }`): a
+bucket or budget added later is covered by the next `--identities` run, and nothing undeclared is.
 
 `jobLauncherStatements` covers every EC2 and SSM call a job machine launcher makes, limited to the
 job's region; whatever it creates must carry `Project=<slug>`, and it can only terminate, delete or
