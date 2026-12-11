@@ -1,3 +1,18 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.175...v0.16.176)
+
+## ✨ Features
+
+- **account**: derive a deploy identity's rights from the config with accountReconcileStatements ([237a95b](https://github.com/stacksjs/ts-cloud/commit/237a95b)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **alarms**: alarm on the bytes a box sends with monitoring.alarms.networkOut ([5a46f12](https://github.com/stacksjs/ts-cloud/commit/5a46f12)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.176 ([be90fec](https://github.com/stacksjs/ts-cloud/commit/be90fec)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.174...v0.16.175)
 
 ## ✨ Features
