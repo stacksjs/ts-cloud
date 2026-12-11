@@ -1,3 +1,22 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.170...v0.16.171)
+
+## ✨ Features
+
+- **jobs**: keep every run's whole log, failed runs included ([226517e](https://github.com/stacksjs/ts-cloud/commit/226517e)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **jobs**: make job:run --dry-run's last step read as a sentence ([fcdee89](https://github.com/stacksjs/ts-cloud/commit/fcdee89)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.171 ([a5e5483](https://github.com/stacksjs/ts-cloud/commit/a5e5483)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.169...v0.16.170)
 
 ## ✨ Features
