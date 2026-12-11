@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.176...v0.16.177)
+
+## 🐛 Bug Fixes
+
+- **account**: let the job launcher request spot instances ([8833acb](https://github.com/stacksjs/ts-cloud/commit/8833acb)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.177 ([430c011](https://github.com/stacksjs/ts-cloud/commit/430c011)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.175...v0.16.176)
 
 ## ✨ Features
