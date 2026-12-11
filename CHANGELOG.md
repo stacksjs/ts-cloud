@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.178...v0.16.179)
+
+## 🐛 Bug Fixes
+
+- **account**: keep keys a failed run made, check identities first, and make descriptions valid tags ([7e68549](https://github.com/stacksjs/ts-cloud/commit/7e68549)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.179 ([03d5753](https://github.com/stacksjs/ts-cloud/commit/03d5753)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.177...v0.16.178)
 
 ## 🐛 Bug Fixes
