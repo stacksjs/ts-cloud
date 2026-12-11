@@ -2444,9 +2444,50 @@ export interface DnsRecordConfig {
   comment?: string
 }
 
+export interface CloudTrailStackConfig {
+  /** Turn the trail and its resources on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Trail name. Defaults to `<slug>-<environment>-trail`. */
+  name?: string
+  /** Bucket name for CloudTrail logs. Defaults to `<slug>-<environment>-cloudtrail-logs`. */
+  bucketName?: string
+  /** Bucket name for S3 server access logs of the trail bucket. Defaults to `<slug>-<environment>-cloudtrail-access-logs`. */
+  accessLogsBucketName?: string
+  /** CloudWatch Logs log group name. Defaults to `/aws/cloudtrail/<slug>-<environment>`. */
+  logGroupName?: string
+  /** CloudWatch Logs retention in days (must be a valid AWS CloudWatch Logs retention value). Default `365`. */
+  logRetentionDays?: number
+  /** Deliver trail events to CloudWatch Logs. Default `true`. */
+  cloudWatchLogs?: boolean
+  /** Multi-region trail covering all AWS Regions. Default `true`. */
+  multiRegion?: boolean
+  /** Include global service events (IAM, STS, CloudFront). Default `true`. */
+  includeGlobalServiceEvents?: boolean
+  /** Enable CloudTrail log file integrity validation. Default `true`. */
+  logFileValidation?: boolean
+  /** Existing customer-managed KMS key ARN to encrypt trail logs; omit to create a dedicated rotating key. */
+  kmsKeyArn?: string
+  /** Retain trail bucket, access logs bucket, log group, and KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Create the 14 CIS AWS Foundations CloudWatch metric filters and alarms. Default `true`. */
+  cisAlarms?: boolean
+  /** Existing SNS topic ARN for CIS alarm notifications; omit to create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created CIS alarm SNS topic. */
+  alarmEmails?: string[]
+  /** CloudWatch metric namespace for CIS metric filters. Default `'LogMetrics'`. */
+  metricNamespace?: string
+}
+
 export interface SecurityConfig {
   waf?: WafConfig
   kms?: boolean
+  /**
+   * AWS CloudTrail trail to CloudWatch Logs with CIS AWS Foundations alarms
+   * (stacksjs/stacks#3619). Off by default; pass `true` or a config object to
+   * enable.
+   */
+  cloudtrail?: boolean | CloudTrailStackConfig
   /**
    * Pre-deployment secret scan.
    *
