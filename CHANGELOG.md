@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.173...v0.16.174)
+
+## ✨ Features
+
+- **account**: converge buckets, identities, budgets and alarms for SSH-deployed projects ([c7a71bc](https://github.com/stacksjs/ts-cloud/commit/c7a71bc)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.174 ([23c0476](https://github.com/stacksjs/ts-cloud/commit/23c0476)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.171...v0.16.172)
 
 ## ✨ Features
