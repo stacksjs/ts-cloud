@@ -343,6 +343,8 @@ export function buildDatabaseSetupScript(
       `for i in $(seq 1 30); do pg_isready -p ${pgPort} -q && break; sleep 2; done`,
       `${pgAdminCommand(database)}${database.requireLocalPasswordAuth ? ' -v ON_ERROR_STOP=1' : ''} <<'TS_CLOUD_PG_EOF'`,
       ...pgEnsureRole(user, pass),
+      // A restore test creates and drops its own scratch database.
+      ...(database.createDatabases === undefined ? [] : [`ALTER ROLE ${pgIdent(user)} ${database.createDatabases ? 'CREATEDB' : 'NOCREATEDB'};`]),
       `SELECT 'CREATE DATABASE ${pgIdent(name)} OWNER ${pgIdent(user)}' ` +
         `WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = ${pgLit(name)})\\gexec`,
       // Additional users (read-only / extra logins) with their own grants.

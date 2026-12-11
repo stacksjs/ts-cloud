@@ -2052,6 +2052,14 @@ export interface DatabaseConfig {
   password?: string
   /** Owned local PostgreSQL: require SCRAM passwords on loopback TCP, including replication. */
   requireLocalPasswordAuth?: boolean
+  /**
+   * Local PostgreSQL: let {@link username} create databases (`CREATEDB`), which
+   * a restore test needs for the scratch copy it restores into and drops
+   * (Stacks `db:restore-test`). Also applied to a tenant on a shared box,
+   * where the role is otherwise created without it. Setting it `false` takes
+   * the right away again; leaving it unset changes nothing.
+   */
+  createDatabases?: boolean
   /** Hostname for a managed/external database (default `127.0.0.1` on-box). */
   host?: string
   /** Port (defaults: mysql/mariadb/singlestore 3306, vitess 15306, postgres 5432). */

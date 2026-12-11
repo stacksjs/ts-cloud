@@ -159,6 +159,14 @@ describe('buildDatabaseSetupScript', () => {
     expect(script).toContain("CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED BY 'pw'")
   })
 
+  it('grants or revokes CREATEDB only when createDatabases is declared', () => {
+    const granted = buildDatabaseSetupScript({ name: 'app', username: 'app', password: 'pw', createDatabases: true }, { postgres: true }).join('\n')
+    expect(granted).toContain('ALTER ROLE "app" CREATEDB;')
+    expect(granted.indexOf('CREATEDB;')).toBeGreaterThan(granted.indexOf('CREATE ROLE "app"'))
+    expect(buildDatabaseSetupScript({ name: 'app', username: 'app', password: 'pw', createDatabases: false }, { postgres: true }).join('\n')).toContain('ALTER ROLE "app" NOCREATEDB;')
+    expect(buildDatabaseSetupScript({ name: 'app', username: 'app', password: 'pw' }, { postgres: true }).join('\n')).not.toContain('CREATEDB')
+  })
+
   it('creates a Postgres role + database with existence guards', () => {
     const script = buildDatabaseSetupScript({ name: 'app', username: 'app', password: 'pw' }, { postgres: true }).join(
       '\n',
