@@ -11,6 +11,8 @@ export interface AwsBudget {
   BudgetType: 'COST'
   /** e.g. `{ TagKeyValue: ['user:Project$acme'] }`. */
   CostFilters?: Record<string, string[]>
+  /** What counts as spend. AWS includes credits and refunds unless told not to. */
+  CostTypes?: { IncludeCredit?: boolean, IncludeRefund?: boolean }
 }
 
 export interface AwsBudgetNotification {

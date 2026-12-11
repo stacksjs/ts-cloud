@@ -654,7 +654,8 @@ describe('AWS Budget', () => {
 
   it('builds a monthly cost budget scoped to the project tag with actual and forecast thresholds', () => {
     const { budget, notifications } = buildAwsBudget('acme', { monthly: 400, notify: { emails: ['ops@acme.test'], topicArn: 'arn:aws:sns:us-east-1:1:acme-production-alarms' } }, true)
-    expect(budget).toEqual({ BudgetName: 'ts-cloud-acme', BudgetLimit: { Amount: '400', Unit: 'USD' }, TimeUnit: 'MONTHLY', BudgetType: 'COST', CostFilters: { TagKeyValue: ['user:Project$acme'] } })
+    expect(budget).toEqual({ BudgetName: 'ts-cloud-acme', BudgetLimit: { Amount: '400', Unit: 'USD' }, TimeUnit: 'MONTHLY', BudgetType: 'COST', CostFilters: { TagKeyValue: ['user:Project$acme'] }, CostTypes: { IncludeCredit: false, IncludeRefund: false } })
+    expect(buildAwsBudget('acme', { monthly: 400, includeCredits: true, notify: { emails: ['ops@acme.test'] } }, true).budget.CostTypes).toEqual({ IncludeCredit: true, IncludeRefund: true })
     expect(notifications.map(n => `${n.Notification.NotificationType} ${n.Notification.Threshold}`)).toEqual(['ACTUAL 80', 'ACTUAL 100', 'FORECASTED 100'])
     expect(notifications[0]!.Subscribers).toEqual([{ SubscriptionType: 'EMAIL', Address: 'ops@acme.test' }, { SubscriptionType: 'SNS', Address: 'arn:aws:sns:us-east-1:1:acme-production-alarms' }])
     expect(buildAwsBudget('acme', { monthly: 400, notify: { emails: ['ops@acme.test'] } }, false).budget.CostFilters).toBeUndefined()

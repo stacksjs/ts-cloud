@@ -4719,6 +4719,12 @@ export interface BudgetConfig {
    * machine runs in. @default every region
    */
   regions?: string[]
+  /**
+   * Count credits and refunds against the budget. Off by default: an account
+   * running on credits nets to zero, so a budget that counted them would
+   * never fire however much was used. @default false
+   */
+  includeCredits?: boolean
 }
 
 /** One IAM policy statement, as AWS writes it. */

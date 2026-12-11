@@ -98,6 +98,9 @@ export function buildAwsBudget(
       TimeUnit: 'MONTHLY',
       BudgetType: 'COST',
       ...(Object.keys(filters).length ? { CostFilters: filters } : {}),
+      // Usage, not the bill after credits: a credit-funded account would
+      // otherwise never reach any threshold.
+      CostTypes: { IncludeCredit: declaration.includeCredits === true, IncludeRefund: declaration.includeCredits === true },
     },
     notifications,
   }
