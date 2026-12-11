@@ -105,10 +105,12 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
 }
 
 /** Where a run's records live in the artifact bucket. */
-export function jobRunKeys(job: Pick<ResolvedJobMachine, 'artifact'>, runId: string): { status: string, preflight: string, artifacts: string } {
+export function jobRunKeys(job: Pick<ResolvedJobMachine, 'artifact'>, runId: string): { status: string, log: string, preflight: string, artifacts: string } {
   const base = job.artifact.prefix ? `${job.artifact.prefix}/` : ''
   return {
     status: `${base}_runs/${runId}/status.json`,
+    /** The whole log, uploaded when the run ends, failed or not. */
+    log: `${base}_runs/${runId}/job.log`,
     preflight: `${base}_runs/${runId}/preflight`,
     artifacts: `${base}${runId}/`,
   }
@@ -172,6 +174,9 @@ TS_CLOUD_JOB_STATUS
 
 finish() { # state [line]
   echo "$1" > STATUS
+  # The whole log, before the final status: a failed machine terminates, and
+  # the status keeps only its tail.
+  if [ -n "\${JOB_LOG_KEY:-}" ]; then put job.log "\${JOB_LOG_KEY}" 'text/plain; charset=utf-8' || true; fi
   for attempt in 1 2 3; do report "$1" "\${2:-}" && break; sleep 10; done
   # Reported; nothing left for this machine to do. A shutdown terminates it.
   shutdown -h +1 >/dev/null 2>&1 || true
@@ -404,6 +409,7 @@ export async function launchJobMachine(api: JobMachineApi, job: ResolvedJobMachi
       JOB_ACCESS_KEY_ID: accessKeyId,
       JOB_SECRET_ACCESS_KEY: secretAccessKey,
       JOB_STATUS_KEY: keys.status,
+      JOB_LOG_KEY: keys.log,
       JOB_PREFLIGHT_KEY: keys.preflight,
       JOB_ARTIFACT_PREFIX: keys.artifacts,
     }
@@ -572,6 +578,11 @@ export async function listJobRuns(store: JobStore, job: ResolvedJobMachine): Pro
 export async function readJobRun(store: JobStore, job: ResolvedJobMachine, runId?: string): Promise<JobStatus | null> {
   if (runId) return readStatus(store, jobRunKeys(job, runId).status)
   return (await listJobRuns(store, job))[0] ?? null
+}
+
+/** A run's whole log, once the run has ended (null while it runs). */
+export async function readJobLog(store: JobStore, job: ResolvedJobMachine, runId: string): Promise<string | null> {
+  return store.read(jobRunKeys(job, runId).log)
 }
 
 /** What a launch would do, without doing any of it. */

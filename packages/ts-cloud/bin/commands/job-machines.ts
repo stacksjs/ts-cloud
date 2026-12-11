@@ -14,7 +14,7 @@ import { writeFileSync } from 'node:fs'
 import process from 'node:process'
 import * as output from '../../src/utils/cli'
 import { awsJobSetupApi, planJobSetup, setupJobMachine } from '../../src/drivers/aws/job-machine-setup'
-import { awsJobMachineApi,launchJobMachine, listJobRuns, notifyJobReapEvent, planJobLaunch, readJobRun, reapJobMachines, resolveJobMachine, resolveJobMachines } from '../../src/drivers/aws/job-machine'
+import { awsJobMachineApi,launchJobMachine, listJobRuns, notifyJobReapEvent, planJobLaunch, readJobLog, readJobRun, reapJobMachines, resolveJobMachine, resolveJobMachines } from '../../src/drivers/aws/job-machine'
 import { loadValidatedConfig } from './shared'
 
 export type JobApiFactory = (job: ResolvedJobMachine) => Promise<JobMachineApi>
@@ -61,16 +61,26 @@ export async function jobStatusCommand(config: CloudConfig, name: string, option
   return runs[0] ?? null
 }
 
-/** Print a run's log tail (`run`, or the newest). */
-export async function jobLogsCommand(config: CloudConfig, name: string, options: JobCommandOptions & { run?: string } = {}): Promise<string[]> {
+/** Print a run's log tail (`run`, or the newest), or with `full` its whole log once it has ended. */
+export async function jobLogsCommand(config: CloudConfig, name: string, options: JobCommandOptions & { run?: string, full?: boolean } = {}): Promise<string[]> {
   const log = options.log ?? output.info
   const job = resolveJobMachine(config, name)
-  const status = await readJobRun((await (options.api ?? defaultFactory)(job)).store, job, options.run)
+  const { store } = await (options.api ?? defaultFactory)(job)
+  const status = await readJobRun(store, job, options.run)
   if (!status) {
     log(options.run ? `no record of run ${options.run}` : `job ${name} has no runs yet`)
     return []
   }
   log(describeRun(status))
+  if (options.full) {
+    const whole = await readJobLog(store, job, status.runId)
+    if (whole !== null) {
+      const lines = whole.replace(/\n$/, '').split('\n')
+      for (const line of lines) log(line)
+      return lines
+    }
+    log(status.state === 'RUNNING' ? 'the whole log is uploaded when the run ends; its tail so far:' : 'this run left no whole log (it ran before job.log uploads); its tail:')
+  }
   for (const line of status.tail ?? []) log(line)
   return status.tail ?? []
 }
@@ -179,10 +189,11 @@ export function registerJobMachineCommands(app: CLI): void {
     }))
 
   app
-    .command('job:logs <name>', 'Print the log tail a job machine last reported (newest run, or --run)')
+    .command('job:logs <name>', 'Print the log tail a job machine last reported (newest run, or --run); --full for an ended run\'s whole log')
     .option('--run <id>', 'One run id')
-    .action(async (name: string, options: { run?: string }) => run(async () => {
-      await jobLogsCommand(await loadValidatedConfig(), name, { run: options.run })
+    .option('--full', 'The whole log of a run that has ended')
+    .action(async (name: string, options: { run?: string, full?: boolean }) => run(async () => {
+      await jobLogsCommand(await loadValidatedConfig(), name, { run: options.run, full: options.full })
     }))
 
   app

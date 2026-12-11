@@ -70,7 +70,7 @@ destinations (`artifact.endpoint`) are set up with their provider.
 | `cloud job:setup <name> [--dry-run] [--rotate] [--credentials-out <file>]` | Create the artifact bucket and a writer key limited to it |
 | `cloud job:run <name> [--dry-run]` | Launch a run, or print what the launch would do |
 | `cloud job:status <name> [--run <id>]` | The job's recent runs, newest first, or one run |
-| `cloud job:logs <name> [--run <id>]` | The log tail the newest (or named) run last reported |
+| `cloud job:logs <name> [--run <id>] [--full]` | The log tail the newest (or named) run last reported; with `--full`, the whole log of a run that has ended (uploaded to `<prefix>/_runs/<run>/job.log`, failed runs included) |
 | `cloud job:reap [name]` | Terminate runs that are over, clean up leaks, notify outcomes |
 
 `job:run` returns as soon as the script has started; nothing waits on the

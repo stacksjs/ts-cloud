@@ -306,7 +306,7 @@ function runRunner(jobScript: string): { status: JobStatus, uploads: string[], s
     command('setsid', 'exit 0')
     writeFileSync(join(home, 'runner.sh'), buildJobRunnerScript({ maxAgeHours: 1, instanceStore: false }).replaceAll('/root/ts-cloud-job', home))
     writeFileSync(join(home, 'job.sh'), jobScript)
-    writeFileSync(join(home, 'job.env'), [`JOB_NAME='index-build'`, `JOB_RUN_ID='r1'`, `JOB_S3_ENDPOINT='https://s3.example'`, `JOB_S3_REGION='us-west-2'`, `JOB_BUCKET='b'`, `JOB_ACCESS_KEY_ID='AK'`, `JOB_SECRET_ACCESS_KEY='SK'`, `JOB_STATUS_KEY='p/_runs/r1/status.json'`, `JOB_PREFLIGHT_KEY='p/_runs/r1/preflight'`, `JOB_ARTIFACT_PREFIX='p/r1/'`].join('\n'))
+    writeFileSync(join(home, 'job.env'), [`JOB_NAME='index-build'`, `JOB_RUN_ID='r1'`, `JOB_S3_ENDPOINT='https://s3.example'`, `JOB_S3_REGION='us-west-2'`, `JOB_BUCKET='b'`, `JOB_ACCESS_KEY_ID='AK'`, `JOB_SECRET_ACCESS_KEY='SK'`, `JOB_STATUS_KEY='p/_runs/r1/status.json'`, `JOB_LOG_KEY='p/_runs/r1/job.log'`, `JOB_PREFLIGHT_KEY='p/_runs/r1/preflight'`, `JOB_ARTIFACT_PREFIX='p/r1/'`].join('\n'))
     const result = Bun.spawnSync(['bash', join(home, 'runner.sh')], { env: { PATH: `${bin}:/usr/bin:/bin` } })
     expect(result.exitCode).toBe(0)
     const lines = (file: string) => existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8').trim().split('\n') : []
@@ -324,6 +324,7 @@ describe('the runner, executed', () => {
       'https://s3.example/b/p/_runs/r1/status.json',
       'https://s3.example/b/p/_runs/r1/preflight',
       'https://s3.example/b/p/r1/index.bin',
+      'https://s3.example/b/p/_runs/r1/job.log',
       'https://s3.example/b/p/_runs/r1/status.json',
     ])
     expect(run.shutdowns).toEqual(['-P +60', '-h +1'])
@@ -335,6 +336,8 @@ describe('the runner, executed', () => {
     expect(run.status.line).toContain('failed in step job')
     expect(run.status.tail).toContain('about to fail')
     expect(run.uploads.some(url => url.includes('/p/r1/'))).toBe(false)
+    // The whole log goes up before the final status: the machine is about to go.
+    expect(run.uploads.slice(-2)).toEqual(['https://s3.example/b/p/_runs/r1/job.log', 'https://s3.example/b/p/_runs/r1/status.json'])
     expect(run.shutdowns.at(-1)).toBe('-h +1')
   })
 })
