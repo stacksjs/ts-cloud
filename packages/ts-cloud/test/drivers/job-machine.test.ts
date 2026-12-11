@@ -342,3 +342,11 @@ describe('the runner, executed', () => {
     expect(run.shutdowns.at(-1)).toBe('-h +1')
   })
 })
+
+describe('the drivers entry point', () => {
+  it('exports what an app needs to start, read and reap runs itself', async () => {
+    const drivers = await import('../../src/drivers')
+    for (const name of ['awsJobMachineApi', 'launchJobMachine', 'reapJobMachines', 'resolveJobMachine', 'resolveJobMachines', 'jobRunKeys', 'readJobRun', 'readJobLog', 'listJobRuns'])
+      expect(typeof (drivers as Record<string, unknown>)[name]).toBe('function')
+  })
+})
