@@ -22,6 +22,8 @@ infrastructure: {
     monitoring: {
       alarms: {
         cpu: { threshold: 85, periodSeconds: 300, evaluationPeriods: 2 },
+        // Bytes sent per hour, summed: a leak or a scrape before the bill.
+        networkOut: { gigabytes: 20 },
         notify: { endpoints: ['https://acme.example/api/ops/alarms'] },
       },
     },

@@ -612,6 +612,13 @@ describe('box CloudWatch alarms', () => {
     expect(system.Tags).toContainEqual({ Key: 'Project', Value: 'acme' })
   })
 
+  it('sums the bytes a box sends per hour for the network-out alarm', () => {
+    const alarms = buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { instanceStatusCheck: false, systemStatusCheck: false, networkOut: { gigabytes: 20 } } })
+    expect(alarms).toHaveLength(1)
+    expect(alarms[0]).toMatchObject({ AlarmName: 'acme-production-box-network-out', MetricName: 'NetworkOut', Statistic: 'Sum', Threshold: 20e9, Period: 3600, EvaluationPeriods: 1, TreatMissingData: 'notBreaching' })
+    expect(() => buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { networkOut: { gigabytes: 0 } } })).toThrow(/gigabytes/)
+  })
+
   it('can turn alarms and recovery off and rejects malformed periods', () => {
     const alarms = buildBoxAlarms({ slug: 'acme', environment: 'production', region: 'us-east-1', instanceId: 'i-1', alarms: { instanceStatusCheck: false, systemStatusCheck: { recover: false } } })
     expect(alarms.map(alarm => alarm.AlarmName)).toEqual(['acme-production-box-system-status-check'])

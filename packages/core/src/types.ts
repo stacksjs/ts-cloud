@@ -4680,9 +4680,9 @@ export interface ComputeMonitoringConfig {
 
 /** An alarm on a box metric. `false` turns it off. */
 export interface ServerAlarmThreshold {
-  /** Seconds per evaluation period. @default 60 (status checks), 300 (CPU) */
+  /** Seconds per evaluation period. @default 60 (status checks), 300 (CPU), 3600 (network out) */
   periodSeconds?: number
-  /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU) */
+  /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU), 1 (network out) */
   evaluationPeriods?: number
 }
 
@@ -4757,6 +4757,12 @@ export interface ServerAlarmsConfig {
   systemStatusCheck?: boolean | (ServerAlarmThreshold & { recover?: boolean })
   /** Sustained CPU utilization. Off unless set. */
   cpu?: false | (ServerAlarmThreshold & { /** Percent. @default 80 */ threshold?: number })
+  /**
+   * Bytes the instance sends, summed per period: a leak, a scrape or a runaway
+   * sync shows here before it shows on the bill, and it is the one bandwidth
+   * figure seen from outside the box. Off unless set.
+   */
+  networkOut?: false | (ServerAlarmThreshold & { /** Gigabytes (10^9 bytes) sent per period. */ gigabytes: number })
   /**
    * Where alarms notify: an existing SNS topic, and/or email addresses (ts-cloud
    * creates `<slug>-<environment>-alarms` and subscribes them; each address

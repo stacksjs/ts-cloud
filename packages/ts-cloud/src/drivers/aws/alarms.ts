@@ -115,6 +115,27 @@ export function buildBoxAlarms({ slug, environment, region, instanceId, alarms, 
     })
   }
 
+  if (alarms.networkOut) {
+    const out = threshold(alarms.networkOut, 3600, 1)!
+    const gigabytes = alarms.networkOut.gigabytes
+    if (!(gigabytes > 0)) throw new Error(`monitoring.alarms.networkOut.gigabytes must be a positive number, not ${gigabytes}`)
+    const hours = (out.periodSeconds ?? 3600) / 3600
+    result.push({
+      ...common,
+      AlarmName: `${prefix}network-out`,
+      AlarmDescription: `${slug}/${environment}: ${instanceId} sent ${gigabytes} GB or more in ${hours === 1 ? 'an hour' : `${hours} hours`}${(out.evaluationPeriods ?? 1) > 1 ? `, ${out.evaluationPeriods} periods running` : ''}`,
+      MetricName: 'NetworkOut',
+      Statistic: 'Sum',
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      Threshold: gigabytes * 1e9,
+      Period: out.periodSeconds!,
+      EvaluationPeriods: out.evaluationPeriods!,
+      TreatMissingData: 'notBreaching',
+      AlarmActions: notify,
+      OKActions: notify,
+    })
+  }
+
   for (const alarm of result) {
     if (alarm.Period < 10 || (alarm.Period > 10 && alarm.Period < 60) || alarm.Period % (alarm.Period >= 60 ? 60 : 10) !== 0)
       throw new Error(`${alarm.AlarmName}: periodSeconds must be 10, 30 or a multiple of 60`)
