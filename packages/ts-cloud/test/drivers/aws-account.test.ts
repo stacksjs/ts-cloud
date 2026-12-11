@@ -31,7 +31,10 @@ function fakeAccount(overrides: Record<string, (...args: any[]) => any> = {}): {
         case 'describeNotificationsForBudget': return []
         case 'isCostAllocationTagActive': return true
         case 'getUser': throw new Error('NoSuchEntity: no such user')
-        case 'listUserPolicies': return { PolicyNames: ['ts-cloud-identity'] }
+        case 'listUserPolicies': return { PolicyNames: [] }
+        case 'getPolicy': throw new Error('NoSuchEntity: no such policy')
+        case 'listAttachedUserPolicies': return { AttachedPolicies: [] }
+        case 'listPolicyVersions': return { Versions: [] }
         case 'listAccessKeys': return { AccessKeyMetadata: [] }
         case 'createAccessKey': return { AccessKey: { AccessKeyId: 'AKIANEW', SecretAccessKey: 'secret-new' } }
         case 'listUsers': return { Users: [] }
@@ -183,8 +186,11 @@ describe('account:apply identities', () => {
     const fake = fakeAccount()
     const result = await applyAwsAccount(fake.api, config({ identities: { box } }), { environment: 'production', identities: true, canStoreKeys: true })
     expect(fake.of('createUser')[0]!.args[0]).toMatchObject({ UserName: 'acme-box', Path: '/ts-cloud/acme/' })
-    const document = JSON.parse(fake.of('putUserPolicy')[0]!.args[0].PolicyDocument)
-    expect(document.Statement).toEqual(box.statements)
+    const created = fake.of('createPolicy')[0]!.args[0]
+    expect(created).toMatchObject({ PolicyName: 'ts-cloud-acme-box', Path: '/ts-cloud/acme/' })
+    expect(JSON.parse(created.PolicyDocument).Statement).toEqual(box.statements)
+    expect(fake.of('attachUserPolicy')[0]!.args[0]).toEqual({ UserName: 'acme-box', PolicyArn: 'arn:aws:iam::123456789012:policy/ts-cloud/acme/ts-cloud-acme-box' })
+    expect(fake.of('putUserPolicy')).toEqual([])
     expect(result.keys).toEqual([{ identity: 'box', user: 'acme-box', accessKeyId: 'AKIANEW', secretAccessKey: 'secret-new' }])
     expect(result.changes.join('\n')).not.toContain('secret-new')
   })
@@ -201,8 +207,36 @@ describe('account:apply identities', () => {
     })
     const result = await applyAwsAccount(fake.api, config({ identities: { box } }), { environment: 'production', identities: true })
     expect(fake.of('createAccessKey')).toEqual([])
-    expect(fake.of('deleteUserPolicy')[0]!.args[0]).toEqual({ UserName: 'acme-box', PolicyName: 'hand-made' })
+    expect(fake.of('deleteUserPolicy').map(c => c.args[0].PolicyName)).toEqual(['ts-cloud-identity', 'hand-made'])
     expect(result.warnings.join('\n')).toContain('acme-gone')
+  })
+
+  it('replaces a changed managed policy with a new default version, pruning the oldest, and leaves an unchanged one alone', async () => {
+    const arn = 'arn:aws:iam::123456789012:policy/ts-cloud/acme/ts-cloud-acme-box'
+    const versions = ['v1', 'v2', 'v3', 'v4', 'v5'].map((VersionId, i) => ({ VersionId, IsDefaultVersion: i === 4, CreateDate: `2026-0${i + 1}-01T00:00:00Z` }))
+    const changed = fakeAccount({
+      'iam.getUser': () => ({ UserName: 'acme-box' }),
+      'iam.listAccessKeys': () => ({ AccessKeyMetadata: [{ AccessKeyId: 'AKIAOLD' }] }),
+      'iam.getPolicy': () => ({ Arn: arn, DefaultVersionId: 'v5' }),
+      'iam.getPolicyVersion': () => ({ VersionId: 'v5', IsDefaultVersion: true, Document: encodeURIComponent(JSON.stringify({ Version: '2012-10-17', Statement: [] })) }),
+      'iam.listPolicyVersions': () => ({ Versions: versions }),
+      'iam.listAttachedUserPolicies': () => ({ AttachedPolicies: [{ PolicyName: 'ts-cloud-acme-box', PolicyArn: arn }] }),
+    })
+    await applyAwsAccount(changed.api, config({ identities: { box } }), { environment: 'production', identities: true })
+    expect(changed.of('deletePolicyVersion')[0]!.args[0]).toEqual({ PolicyArn: arn, VersionId: 'v1' })
+    expect(changed.of('createPolicyVersion')[0]!.args[0]).toMatchObject({ PolicyArn: arn, SetAsDefault: true })
+    expect(changed.of('attachUserPolicy')).toEqual([])
+
+    const same = fakeAccount({
+      'iam.getUser': () => ({ UserName: 'acme-box' }),
+      'iam.listAccessKeys': () => ({ AccessKeyMetadata: [{ AccessKeyId: 'AKIAOLD' }] }),
+      'iam.getPolicy': () => ({ Arn: arn, DefaultVersionId: 'v5' }),
+      'iam.getPolicyVersion': () => ({ VersionId: 'v5', IsDefaultVersion: true, Document: encodeURIComponent(JSON.stringify(identityPolicy('box', box), null, 2)) }),
+      'iam.listAttachedUserPolicies': () => ({ AttachedPolicies: [{ PolicyName: 'ts-cloud-acme-box', PolicyArn: arn }, { PolicyName: 'AdministratorAccess', PolicyArn: 'arn:aws:iam::aws:policy/AdministratorAccess' }] }),
+    })
+    await applyAwsAccount(same.api, config({ identities: { box } }), { environment: 'production', identities: true })
+    expect(same.of('createPolicyVersion')).toEqual([])
+    expect(same.of('detachUserPolicy')[0]!.args[0]).toEqual({ UserName: 'acme-box', PolicyArn: 'arn:aws:iam::aws:policy/AdministratorAccess' })
   })
 
   it('validates policies', () => {

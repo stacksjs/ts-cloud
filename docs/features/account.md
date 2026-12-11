@@ -61,8 +61,11 @@ cloud account:apply --identities --rotate box --credentials-out keys.json
   the alarm topic, whose policy then lets `budgets.amazonaws.com` publish. Budgets filter on the
   `Project` cost-allocation tag once it is active.
 - **Identities**, only with `--identities`: an IAM user `<slug>-<name>` under the path
-  `/ts-cloud/<slug>/` per entry, with one inline policy, `ts-cloud-identity`, holding exactly the
-  declared statements (any other inline policy is removed). A user without a key gets one; `--rotate`
+  `/ts-cloud/<slug>/` per entry, with one customer-managed policy, `ts-cloud-<slug>-<name>` (up to
+  6,144 characters; IAM allows a user only 2,048 inline), holding exactly the declared statements.
+  A changed declaration becomes the policy's new default version. Any other attached or inline
+  policy is removed from the user. Budgets also count usage before credits unless
+  `includeCredits: true`, so a credit-funded account still gets alerts. A user without a key gets one; `--rotate`
   replaces one. Keys are written only to `--credentials-out` (a new 0600 file, or `-` for stdout) as
   JSON by identity name. A user no longer declared is reported, not deleted. This run also activates
   the `Project` cost-allocation tag.

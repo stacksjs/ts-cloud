@@ -40,8 +40,16 @@ import { alarmTopicName, buildBoxAlarms, ensureAlarmTopic, reconcileBoxAlarms } 
 import { reconcileAwsBudget, reconcileNamedAwsBudgets } from './budget'
 import { awsErrorIs, awsResourceTags, projectResourceTags } from './provision'
 
-/** The inline policy every declared identity carries. */
+/**
+ * The inline policy name earlier ts-cloud versions gave identities. Identities
+ * now carry a customer-managed policy (IAM caps a user's inline policies at
+ * 2,048 characters in all, too little for a scoped launcher); a leftover
+ * inline policy of this name is removed.
+ */
 export const IDENTITY_POLICY = 'ts-cloud-identity'
+
+/** IAM's size limit for a customer-managed policy document. */
+const MANAGED_POLICY_LIMIT = 6144
 
 type S3Api = Pick<S3Client,
   | 'headBucket' | 'createBucket' | 'putPublicAccessBlock' | 'putBucketEncryption' | 'putBucketVersioning'
@@ -57,7 +65,10 @@ export interface AccountApi {
   budgets: Pick<BudgetsClient,
     | 'describeBudget' | 'describeBudgets' | 'createBudget' | 'updateBudget' | 'deleteBudget' | 'describeNotificationsForBudget'
     | 'describeSubscribersForNotification' | 'createNotification' | 'deleteNotification' | 'isCostAllocationTagActive' | 'activateCostAllocationTags'>
-  iam: Pick<IAMClient, 'getUser' | 'createUser' | 'putUserPolicy' | 'listUserPolicies' | 'deleteUserPolicy' | 'listAccessKeys' | 'createAccessKey' | 'deleteAccessKey' | 'listUsers'>
+  iam: Pick<IAMClient,
+    | 'getUser' | 'createUser' | 'listUserPolicies' | 'deleteUserPolicy' | 'listAccessKeys' | 'createAccessKey' | 'deleteAccessKey' | 'listUsers'
+    | 'createPolicy' | 'getPolicy' | 'getPolicyVersion' | 'listPolicyVersions' | 'createPolicyVersion' | 'deletePolicyVersion'
+    | 'attachUserPolicy' | 'detachUserPolicy' | 'listAttachedUserPolicies'>
 }
 
 export interface AccountApplyOptions {
@@ -141,9 +152,59 @@ export function identityPolicy(name: string, identity: IdentityConfig): { Versio
     if (![statement.Resource].flat().length) throw new Error(`${at}.Resource is empty`)
   }
   const document = { Version: '2012-10-17' as const, Statement: identity.statements }
-  if (JSON.stringify(document).length > 2048)
-    throw new Error(`infrastructure.identities.${name}: the policy is longer than the 2048 characters IAM allows inline for a user`)
+  if (JSON.stringify(document).length > MANAGED_POLICY_LIMIT)
+    throw new Error(`infrastructure.identities.${name}: the policy is longer than the ${MANAGED_POLICY_LIMIT} characters IAM allows a managed policy`)
   return document
+}
+
+/** The customer-managed policy of an identity: `ts-cloud-<slug>-<name>`. */
+export function identityPolicyName(slug: string, name: string): string {
+  const policy = `ts-cloud-${slug}-${name}`
+  if (policy.length > 128) throw new Error(`The IAM policy name ${policy} is longer than IAM's 128 characters`)
+  return policy
+}
+
+/** Two policy documents say the same thing (IAM returns its copy URL-encoded). */
+function samePolicy(stored: string | undefined, wanted: string): boolean {
+  if (!stored) return false
+  let text = stored
+  try { text = decodeURIComponent(stored) }
+  catch {}
+  try { return JSON.stringify(JSON.parse(text)) === JSON.stringify(JSON.parse(wanted)) }
+  catch { return false }
+}
+
+/**
+ * Converge an identity's managed policy to `document`, returning its ARN and
+ * whether it changed. A changed document becomes a new default version; IAM
+ * keeps five versions, so the oldest non-default one goes first when full.
+ */
+async function convergeManagedPolicy(
+  iam: AccountApi['iam'],
+  arn: string,
+  create: { PolicyName: string, Path: string, Description: string, Tags: Array<{ Key: string, Value: string }> },
+  document: string,
+): Promise<'created' | 'updated' | 'unchanged'> {
+  let policy
+  try { policy = await iam.getPolicy({ PolicyArn: arn }) }
+  catch (error) {
+    if (!awsErrorIs(error, 'NoSuchEntity')) throw error
+    await iam.createPolicy({ ...create, PolicyDocument: document })
+    return 'created'
+  }
+  if (policy.DefaultVersionId) {
+    const current = await iam.getPolicyVersion({ PolicyArn: arn, VersionId: policy.DefaultVersionId })
+    if (samePolicy(current.Document, document)) return 'unchanged'
+  }
+  const versions = (await iam.listPolicyVersions({ PolicyArn: arn })).Versions ?? []
+  if (versions.length >= 5) {
+    const oldest = versions
+      .filter(v => !v.IsDefaultVersion)
+      .sort((a, b) => String(a.CreateDate ?? '').localeCompare(String(b.CreateDate ?? '')))[0]
+    if (oldest) await iam.deletePolicyVersion({ PolicyArn: arn, VersionId: oldest.VersionId })
+  }
+  await iam.createPolicyVersion({ PolicyArn: arn, PolicyDocument: document, SetAsDefault: true })
+  return 'updated'
 }
 
 /** The S3 entries of `infrastructure.storage` (not EFS), with their bucket names and regions. */
@@ -371,14 +432,32 @@ async function applyIdentities(api: AccountApi, config: CloudConfig, options: Ac
       created = true
       result.changes.push(`created IAM user ${user}`)
     }
-    await api.iam.putUserPolicy({ UserName: user, PolicyName: IDENTITY_POLICY, PolicyDocument: policy })
-    // The declared statements are all it may do: any other inline policy goes.
+    const policyName = identityPolicyName(slug, name)
+    const policyArn = `arn:aws:iam::${await api.accountId()}:policy${path}${policyName}`
+    const outcome = await convergeManagedPolicy(api.iam, policyArn, {
+      PolicyName: policyName,
+      Path: path,
+      Description: `What ${user} may do, declared in infrastructure.identities.${name}`.slice(0, 1000),
+      Tags: [{ Key: 'Project', Value: slug }, { Key: 'ManagedBy', Value: 'ts-cloud' }, { Key: 'ts-cloud:identity', Value: name }],
+    }, policy)
+    if (outcome !== 'unchanged') result.changes.push(`${outcome} policy ${policyName} (${identity.statements.length} statement(s))`)
+
+    // The declared statements are all it may do: its own policy is the only
+    // one attached, and no inline policy is left.
+    const attached = (await api.iam.listAttachedUserPolicies({ UserName: user })).AttachedPolicies ?? []
+    if (!attached.some(p => p.PolicyArn === policyArn)) {
+      await api.iam.attachUserPolicy({ UserName: user, PolicyArn: policyArn })
+      result.changes.push(`attached ${policyName} to ${user}`)
+    }
+    for (const other of attached.filter(p => p.PolicyArn !== policyArn)) {
+      await api.iam.detachUserPolicy({ UserName: user, PolicyArn: other.PolicyArn })
+      result.changes.push(`detached ${other.PolicyName} from ${user}`)
+    }
     const inline = (await api.iam.listUserPolicies({ UserName: user })).PolicyNames ?? []
-    for (const other of inline.filter(p => p !== IDENTITY_POLICY)) {
+    for (const other of inline) {
       await api.iam.deleteUserPolicy({ UserName: user, PolicyName: other })
       result.changes.push(`removed inline policy ${other} from ${user}`)
     }
-    result.changes.push(`${user}: policy ${IDENTITY_POLICY} converged (${identity.statements.length} statement(s))`)
 
     const existing = (await api.iam.listAccessKeys({ UserName: user })).AccessKeyMetadata.map(k => k.AccessKeyId)
     if (created || !existing.length || rotate.has(name)) {
