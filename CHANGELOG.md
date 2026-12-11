@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.177...v0.16.178)
+
+## 🐛 Bug Fixes
+
+- **alarms**: resend the confirmation to an HTTPS endpoint that missed it ([884366f](https://github.com/stacksjs/ts-cloud/commit/884366f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.178 ([6ab1ea6](https://github.com/stacksjs/ts-cloud/commit/6ab1ea6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.176...v0.16.177)
 
 ## 🐛 Bug Fixes
