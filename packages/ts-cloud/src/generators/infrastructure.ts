@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildCloudTrailStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 /** What the app needs to reach a database the stack creates. */
 interface RelationalDatabase {
@@ -73,6 +73,9 @@ export class InfrastructureGenerator {
         email: { ...this.config.infrastructure?.email, ...envInfra.email },
         search: { ...this.config.infrastructure?.search, ...envInfra.search },
         ai: { ...this.config.infrastructure?.ai, ...envInfra.ai },
+        security: (this.config.infrastructure?.security || envInfra.security)
+          ? { ...this.config.infrastructure?.security, ...envInfra.security }
+          : undefined,
       },
     }
   }
@@ -2947,6 +2950,22 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
         })
 
         this.builder.addResource(logicalId, alarm)
+      }
+    }
+
+    // CloudTrail to CloudWatch Logs with CIS AWS Foundations alarms (stacksjs/stacks#3619)
+    const cloudtrailSetting = this.mergedConfig.infrastructure?.security?.cloudtrail
+    if (cloudtrailSetting && (cloudtrailSetting === true || cloudtrailSetting.enabled !== false)) {
+      const built = buildCloudTrailStack({
+        slug,
+        environment: env,
+        config: cloudtrailSetting === true ? {} : cloudtrailSetting,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
       }
     }
 
