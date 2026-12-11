@@ -1,3 +1,19 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.171...v0.16.172)
+
+## ✨ Features
+
+- **generator**: wire infrastructure.security.cloudtrail into generated stacks ([89289b4](https://github.com/stacksjs/ts-cloud/commit/89289b4)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3619](https://github.com/stacksjs/ts-cloud/issues/3619))
+- **aws**: CloudTrail module delivering to CloudWatch Logs with 14 CIS alarms ([63f9b3c](https://github.com/stacksjs/ts-cloud/commit/63f9b3c)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3619](https://github.com/stacksjs/ts-cloud/issues/3619))
+
+## 🐛 Bug Fixes
+
+- **jobs**: name a job env value that is not a string ([071cab9](https://github.com/stacksjs/ts-cloud/commit/071cab9)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _glennmichael123 <gtorregosa@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.170...v0.16.171)
 
 ## ✨ Features
