@@ -306,7 +306,8 @@ export function jobLauncherStatements(job: Pick<ResolvedJobMachine, 'project' | 
     // ...and are tagged as they are created, by no other call.
     { Sid: 'JobTagOnCreate', Effect: 'Allow', Action: 'ec2:CreateTags', Resource: [arn('instance'), arn('volume'), arn('security-group'), arn('key-pair')], Condition: { StringEquals: { 'ec2:CreateAction': ['RunInstances', 'CreateSecurityGroup', 'ImportKeyPair'] } } },
     // What a launch uses without creating: the image, the default VPC's subnet and its new interface.
-    { Sid: 'JobLaunchUses', Effect: 'Allow', Action: ['ec2:RunInstances', 'ec2:CreateSecurityGroup'], Resource: [`arn:aws:ec2:${job.region}::image/*`, arn('subnet'), arn('network-interface'), arn('vpc')] },
+    // A spot launch is also a spot-instances-request, which carries no tags of its own.
+    { Sid: 'JobLaunchUses', Effect: 'Allow', Action: ['ec2:RunInstances', 'ec2:CreateSecurityGroup'], Resource: [`arn:aws:ec2:${job.region}::image/*`, arn('subnet'), arn('network-interface'), arn('vpc'), arn('spot-instances-request')] },
     // A launch names the run's own (tagged) group and key pair.
     { Sid: 'JobLaunchTaggedInputs', Effect: 'Allow', Action: 'ec2:RunInstances', Resource: [arn('security-group'), arn('key-pair')], Condition: tagged },
     { Sid: 'JobManageTagged', Effect: 'Allow', Action: ['ec2:AuthorizeSecurityGroupIngress', 'ec2:DeleteSecurityGroup', 'ec2:TerminateInstances', 'ec2:DeleteKeyPair'], Resource: [arn('instance'), arn('security-group'), arn('key-pair')], Condition: tagged },

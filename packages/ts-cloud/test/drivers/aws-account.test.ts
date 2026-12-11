@@ -269,6 +269,7 @@ describe('account:apply identities', () => {
     const create = launcher.find(s => s.Sid === 'JobCreateTagged')!
     expect(create.Condition).toEqual({ StringEquals: { 'aws:RequestTag/Project': 'acme' } })
     expect([create.Resource].flat().every(r => r.startsWith('arn:aws:ec2:us-west-2:'))).toBe(true)
+    expect(launcher.find(s => s.Sid === 'JobLaunchUses')!.Resource).toContain('arn:aws:ec2:us-west-2:*:spot-instances-request/*')
     const manage = launcher.find(s => s.Sid === 'JobManageTagged')!
     expect(manage.Action).toContain('ec2:TerminateInstances')
     expect(manage.Condition).toEqual({ StringEquals: { 'aws:ResourceTag/Project': 'acme' } })
