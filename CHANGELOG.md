@@ -2,8 +2,8 @@
 
 ## ✨ Features
 
-- **generator**: wire infrastructure.security.cloudtrail into generated stacks ([89289b4](https://github.com/stacksjs/ts-cloud/commit/89289b4)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3619](https://github.com/stacksjs/ts-cloud/issues/3619))
-- **aws**: CloudTrail module delivering to CloudWatch Logs with 14 CIS alarms ([63f9b3c](https://github.com/stacksjs/ts-cloud/commit/63f9b3c)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3619](https://github.com/stacksjs/ts-cloud/issues/3619))
+- **generator**: wire infrastructure.security.cloudtrail into generated stacks ([89289b4](https://github.com/stacksjs/ts-cloud/commit/89289b4)) _(by glennmichael123)_ ([stacksjs/stacks#3619](https://github.com/stacksjs/stacks/issues/3619))
+- **aws**: CloudTrail module delivering to CloudWatch Logs with 14 CIS alarms ([63f9b3c](https://github.com/stacksjs/ts-cloud/commit/63f9b3c)) _(by glennmichael123)_ ([stacksjs/stacks#3619](https://github.com/stacksjs/stacks/issues/3619))
 
 ## 🐛 Bug Fixes
 
