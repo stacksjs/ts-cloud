@@ -582,7 +582,7 @@ export function planJobLaunch(job: ResolvedJobMachine): string[] {
     'create a temporary key pair and a security group admitting SSH from this machine only',
     `launch the first available of ${job.instanceTypes.join(', ')} (${job.market}) in ${job.region} with a ${job.diskGb} GB root disk, terminating on shutdown`,
     `hand over ${job.script} and the credentials over SSH, start it, and delete the key pair`,
-    `the machine reports every 5 min, uploads $JOB_ARTIFACT_DIR to ${destination}<run>/ and terminates itself; it shuts down after ${job.maxAgeHours} h regardless`,
+    `let the machine report every 5 min, upload $JOB_ARTIFACT_DIR to ${destination}<run>/ and terminate itself, with a shutdown after ${job.maxAgeHours} h regardless`,
   ]
 }
 
