@@ -27,6 +27,7 @@ async function drainedSitesAllowTeardown(
   if (discard) return true
 
   const slug = config.project.slug
+  const region = config.project.region
   let output: string | undefined
   try {
     const targets = await driver.findComputeTargets({
@@ -34,6 +35,7 @@ async function drainedSitesAllowTeardown(
       environment,
       role: 'app',
       stackName: resolveProjectStackName(config, environment),
+      region,
     })
     if (targets.length === 0) return true
 
@@ -42,6 +44,7 @@ async function drainedSitesAllowTeardown(
       commands: buildDrainedSiteScanScript(slug),
       comment: `ts-cloud scan drained sites ${slug}`,
       tags: { Project: slug, Environment: environment, Role: 'app' },
+      region,
     })
     if (!result.success) {
       cli.warn(`Could not check the server for moved-off site files: ${result.error || 'unknown error'}`)

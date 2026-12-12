@@ -24,7 +24,7 @@ describe('rollbackComputeSite', () => {
     const driver = mockDriver()
     const res = await rollbackComputeSite({ ...ctx(driver), attachTo: 'shared', stackName: 'acme-prod-v2' }, { siteName: 'main', dryRun: true })
     expect(res.success).toBe(true)
-    expect(driver.findComputeTargets).toHaveBeenCalledWith({ slug: 'acme', environment: 'production', role: 'app', attachTo: 'shared', stackName: 'acme-prod-v2' })
+    expect(driver.findComputeTargets).toHaveBeenCalledWith({ slug: 'acme', environment: 'production', role: 'app', attachTo: 'shared', stackName: 'acme-prod-v2', region: undefined })
     const cmd = (driver.runRemoteDeploy as any).mock.calls[0][0].commands.join('\n')
     expect(cmd).toContain('/var/www/acme-main/releases')
     expect(cmd).not.toContain('/var/www/shared-main/')
