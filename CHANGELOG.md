@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.179...v0.16.180)
+
+## 🐛 Bug Fixes
+
+- **database**: reach a distribution PostgreSQL as its postgres user, and fail a setup that did not run ([8b89b3e](https://github.com/stacksjs/ts-cloud/commit/8b89b3e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.180 ([96e731d](https://github.com/stacksjs/ts-cloud/commit/96e731d)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.178...v0.16.179)
 
 ## 🐛 Bug Fixes
