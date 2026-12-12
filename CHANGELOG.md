@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.180...v0.16.181)
+
+## 🐛 Bug Fixes
+
+- **jobs**: upload a failed job's artifacts before it reports FAILED ([e05222f](https://github.com/stacksjs/ts-cloud/commit/e05222f)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.181 ([8784ae6](https://github.com/stacksjs/ts-cloud/commit/8784ae6)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.179...v0.16.180)
 
 ## 🐛 Bug Fixes
