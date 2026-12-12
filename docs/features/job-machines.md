@@ -32,7 +32,9 @@ The script runs as root in `/root/ts-cloud-job` with:
 - `$WORKDIR`: the instance-store drives, striped and mounted at `/mnt/work`,
   or a directory on the root disk when the machine has none.
 - `$JOB_ARTIFACT_DIR`: everything left here is uploaded to
-  `<bucket>/<prefix>/<run id>/` when the script succeeds.
+  `<bucket>/<prefix>/<run id>/`, whether the script succeeds or fails. A
+  failed run's reports are often the ones worth reading; its status record
+  (`FAILED`) says the files are not a finished result.
 - the job's `env`.
 
 For an S3-compatible bucket such as Cloudflare R2, set `artifact.endpoint` to

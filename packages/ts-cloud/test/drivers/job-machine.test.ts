@@ -341,6 +341,17 @@ describe('the runner, executed', () => {
     expect(run.uploads.slice(-2)).toEqual(['https://s3.example/b/p/_runs/r1/job.log', 'https://s3.example/b/p/_runs/r1/status.json'])
     expect(run.shutdowns.at(-1)).toBe('-h +1')
   })
+
+  it('uploads what a failed job left in its artifact directory, before the log and the final status', () => {
+    const run = runRunner('echo "gate failed" > "$JOB_ARTIFACT_DIR/gate.md"\necho failing\nexit 3\n')
+    expect(run.status).toMatchObject({ state: 'FAILED', step: 'job' })
+    expect(run.uploads.slice(-3)).toEqual([
+      'https://s3.example/b/p/r1/gate.md',
+      'https://s3.example/b/p/_runs/r1/job.log',
+      'https://s3.example/b/p/_runs/r1/status.json',
+    ])
+    expect(run.shutdowns.at(-1)).toBe('-h +1')
+  })
 })
 
 describe('the drivers entry point', () => {

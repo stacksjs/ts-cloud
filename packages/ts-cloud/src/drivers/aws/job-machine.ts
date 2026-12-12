@@ -14,7 +14,7 @@
  *   the job's environment are written over that SSH session into a root-only
  *   file. The key pair is deleted before launch returns.
  * - **On the machine** a runner stripes the instance-store drives, proves the
- *   upload path, runs the script, uploads `$JOB_ARTIFACT_DIR`, and writes a
+ *   upload path, runs the script, uploads `$JOB_ARTIFACT_DIR` (on failure too), and writes a
  *   status record (state, step, log tail) to the bucket: every five minutes
  *   from a detached heartbeat, and once more with the final state before it
  *   shuts itself down. A twelve-hour (by default) shutdown is scheduled first
@@ -176,6 +176,12 @@ TS_CLOUD_JOB_STATUS
   put status.json "\${JOB_STATUS_KEY}" application/json
 }
 
+upload_artifacts() {
+  ( cd "$JOB_ARTIFACT_DIR" && find . -type f -print0 | while IFS= read -r -d '' file; do
+      put "$file" "\${JOB_ARTIFACT_PREFIX}\${file#./}" application/octet-stream
+    done )
+}
+
 finish() { # state [line]
   echo "$1" > STATUS
   # The whole log, before the final status: a failed machine terminates, and
@@ -203,7 +209,16 @@ echo $$ > runner.pid
 shutdown -P +${backstopMinutes} >/dev/null 2>&1 || true
 exec >> job.log 2>&1
 set -E
-trap 'finish FAILED "failed in step $(cat STEP 2>/dev/null) at line $LINENO"' ERR
+# A job that fails still uploads what it left in $JOB_ARTIFACT_DIR (its
+# reports, the reason it failed): the machine is about to go, and a failed run
+# is the one whose details are wanted. The status, FAILED, says what they are.
+fail() { # line
+  trap - ERR
+  set +e
+  if [ "$(cat STEP 2>/dev/null)" = job ] && [ -d "\${JOB_ARTIFACT_DIR:-}" ]; then upload_artifacts || true; fi
+  finish FAILED "$1"
+}
+trap 'fail "failed in step $(cat STEP 2>/dev/null) at line $LINENO"' ERR
 setsid nohup bash /root/ts-cloud-job/runner.sh heartbeat >/dev/null 2>&1 < /dev/null &
 report RUNNING "started" || true
 
@@ -237,9 +252,7 @@ step "job"
 bash /root/ts-cloud-job/job.sh
 
 step "upload"
-( cd "$JOB_ARTIFACT_DIR" && find . -type f -print0 | while IFS= read -r -d '' file; do
-    put "$file" "\${JOB_ARTIFACT_PREFIX}\${file#./}" application/octet-stream
-  done )
+upload_artifacts
 
 finish DONE "finished"
 `
