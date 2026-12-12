@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.181...v0.16.182)
+
+## 🐛 Bug Fixes
+
+- **provision**: link managed services' client tools onto the system PATH ([38a5e02](https://github.com/stacksjs/ts-cloud/commit/38a5e02)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#95](https://github.com/stacksjs/ts-cloud/issues/95))
+
+## 🔧 Chores
+
+- release v0.16.182 ([f862ccd](https://github.com/stacksjs/ts-cloud/commit/f862ccd)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.180...v0.16.181)
 
 ## 🐛 Bug Fixes
