@@ -48,6 +48,17 @@ describe('buildServiceClientLinksScript', () => {
     expect(script).toContain('/usr/local/bin/$ts_cloud_tool')
   })
 
+  it('links them on a box built before they were linked, when it is reused', async () => {
+    const { buildOwnedServicesReconcileScript } = await import('../../src/drivers/shared/compute-provision')
+    const config = { environments: {}, project: { name: 'owned', slug: 'owned', region: 'us-east-1' }, cloud: { provider: 'aws' as const }, infrastructure: { compute: { managedServices: { postgres: true, redis: true } } } } as any
+    const script = buildOwnedServicesReconcileScript(config, 'production').join('\n')
+    expect(script).toContain('for ts_cloud_tool in psql pg_dump pg_dumpall pg_restore pg_isready redis-cli; do')
+    expect(Bun.spawnSync(['bash', '-n'], { stdin: new TextEncoder().encode(script) }).exitCode).toBe(0)
+    // A host shared with another app is that app's: nothing is changed on it.
+    expect(buildOwnedServicesReconcileScript({ ...config, cloud: { ...config.cloud, attachTo: 'hq' } }, 'production')).toEqual([])
+    expect(buildOwnedServicesReconcileScript({ ...config, infrastructure: { compute: {} } }, 'production').join('\n')).not.toContain('ts_cloud_tool')
+  })
+
   it('links nothing for services with no client tools', () => {
     expect(buildServiceClientLinksScript(['meilisearch', 'memcached'])).toEqual([])
     expect(buildServicesProvisionScript({ meilisearch: true }).join('\n')).not.toContain('ts_cloud_tool')

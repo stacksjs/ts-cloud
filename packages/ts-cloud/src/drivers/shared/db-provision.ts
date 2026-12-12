@@ -251,6 +251,11 @@ export const SERVICE_CLIENT_TOOLS: Readonly<Record<string, readonly string[]>> =
   valkey: ['valkey-cli', 'redis-cli'],
 }
 
+/** The Pantry services `services` declares, by the name `pantry start` takes. */
+export function managedServiceNames(services: ComputeServicesConfig = {}): string[] {
+  return planServices(services).services
+}
+
 /**
  * Link each installed service's client tools into `/usr/local/bin`.
  *
