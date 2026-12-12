@@ -239,6 +239,55 @@ export function managedServicePackages(services: ComputeServicesConfig = {}): Pa
 }
 
 /**
+ * The client tools of each managed service that ts-cloud links onto the
+ * system PATH: what an app's own commands (`db:backup`, `db:restore-test`)
+ * and an operator's `sudo ./buddy db:restore` run.
+ */
+export const SERVICE_CLIENT_TOOLS: Readonly<Record<string, readonly string[]>> = {
+  postgres: ['psql', 'pg_dump', 'pg_dumpall', 'pg_restore', 'pg_isready'],
+  mysql: ['mysql', 'mysqldump'],
+  mariadb: ['mariadb', 'mariadb-dump', 'mysql', 'mysqldump'],
+  redis: ['redis-cli'],
+  valkey: ['valkey-cli', 'redis-cli'],
+}
+
+/**
+ * Link each installed service's client tools into `/usr/local/bin`.
+ *
+ * Pantry puts them only in `<project>/pantry/.bin`, which is on PATH after
+ * `pantry env`. The deploy evaluates that; the app's systemd units
+ * (`/usr/local/bin:/usr/bin:/bin`) and `sudo` (`secure_path`) do not. So on a
+ * box whose Postgres came from Pantry, the scheduled `db:backup` and
+ * `db:restore-test` could not find `pg_dump` or `psql`, and neither could the
+ * restore runbook's `sudo ./buddy db:restore`. Pantry's launchers resolve
+ * their own symlinks, so a link runs the same binary.
+ *
+ * Only these tools are linked: `.bin` also holds general ones (`openssl`,
+ * `tput`) that must not shadow the system's. A file already at the link's
+ * place that is not a link into Pantry (a distribution package's, an
+ * operator's) is left alone.
+ */
+export function buildServiceClientLinksScript(
+  services: readonly string[],
+  options: { binDir?: string, linkDir?: string } = {},
+): string[] {
+  const tools = [...new Set(services.flatMap(service => SERVICE_CLIENT_TOOLS[service] ?? []))]
+  if (tools.length === 0) return []
+  const binDir = options.binDir ?? `${PANTRY_PROJECT_DIR}/pantry/.bin`
+  const linkDir = options.linkDir ?? '/usr/local/bin'
+  return [
+    `mkdir -p ${linkDir}`,
+    `for ts_cloud_tool in ${tools.join(' ')}; do`
+    + ` ts_cloud_src="${binDir}/$ts_cloud_tool"; ts_cloud_dst="${linkDir}/$ts_cloud_tool";`
+    + ` [ -e "$ts_cloud_src" ] || continue;`
+    + ` if [ -L "$ts_cloud_dst" ]; then case "$(readlink "$ts_cloud_dst")" in "${binDir}"/*) ;; *) continue ;; esac;`
+    + ` elif [ -e "$ts_cloud_dst" ]; then continue; fi;`
+    + ` ln -sfn "$ts_cloud_src" "$ts_cloud_dst";`
+    + ' done',
+  ]
+}
+
+/**
  * Build pantry install + enable/start commands for each requested on-box
  * service. Idempotent (pantry install/enable/start are no-ops when satisfied).
  * `options.bindPrivate` is accepted for fleet compatibility; pantry's services
@@ -267,6 +316,7 @@ export function buildServicesProvisionScript(
     ...(enabled(services.postgres) ? buildPostgresMajorGuardScript(managedPostgresVersion(services)) : []),
     ...buildPantryInstallScript(plan.packages),
     ...buildPantryServiceScript(plan.services),
+    ...buildServiceClientLinksScript(plan.services),
     ...vitess,
     ...mail,
     ...typesense,

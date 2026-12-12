@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildDatabaseSetupScript,
   buildManagedDbEnv,
   buildPostgresMajorGuardScript,
+  buildServiceClientLinksScript,
   buildServicesProvisionScript,
   DEFAULT_POSTGRES_VERSION,
   DEFAULT_REDIS_VERSION,
@@ -36,6 +37,60 @@ describe('buildServicesProvisionScript', () => {
 
   it('emits nothing for an empty config', () => {
     expect(buildServicesProvisionScript({})).toEqual([])
+  })
+})
+
+describe('buildServiceClientLinksScript', () => {
+  it('links the client tools of the installed services onto the system PATH', () => {
+    const script = buildServicesProvisionScript({ postgres: true, redis: true }).join('\n')
+    expect(script).toContain('for ts_cloud_tool in psql pg_dump pg_dumpall pg_restore pg_isready redis-cli; do')
+    expect(script).toContain('/opt/pantry/pantry/.bin/$ts_cloud_tool')
+    expect(script).toContain('/usr/local/bin/$ts_cloud_tool')
+  })
+
+  it('links nothing for services with no client tools', () => {
+    expect(buildServiceClientLinksScript(['meilisearch', 'memcached'])).toEqual([])
+    expect(buildServicesProvisionScript({ meilisearch: true }).join('\n')).not.toContain('ts_cloud_tool')
+  })
+
+  it('links what pantry installed, and leaves anyone else\'s file alone', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ts-cloud-client-links-'))
+    try {
+      const binDir = join(root, 'pantry', '.bin')
+      const linkDir = join(root, 'usr-local-bin')
+      const other = join(root, 'elsewhere')
+      mkdirSync(binDir, { recursive: true })
+      mkdirSync(linkDir, { recursive: true })
+      mkdirSync(other, { recursive: true })
+      for (const tool of ['psql', 'pg_dump', 'pg_restore', 'redis-cli']) {
+        writeFileSync(join(binDir, tool), `#!/bin/sh\necho pantry-${tool}\n`)
+        chmodSync(join(binDir, tool), 0o755)
+      }
+      // A distribution's own pg_dump, and an operator's link elsewhere: kept.
+      writeFileSync(join(linkDir, 'pg_dump'), '#!/bin/sh\necho distro\n')
+      writeFileSync(join(other, 'redis-cli'), '#!/bin/sh\necho mine\n')
+      symlinkSync(join(other, 'redis-cli'), join(linkDir, 'redis-cli'))
+      // A link a previous provision made into pantry: refreshed.
+      symlinkSync(join(binDir, 'gone'), join(linkDir, 'pg_restore'))
+
+      const script = buildServiceClientLinksScript(['postgres', 'redis'], { binDir, linkDir }).join('\n')
+      const run = Bun.spawnSync(['sh', '-ec', script])
+      expect(run.exitCode).toBe(0)
+      // Running it again changes nothing and still succeeds.
+      expect(Bun.spawnSync(['sh', '-ec', script]).exitCode).toBe(0)
+
+      expect(readlinkSync(join(linkDir, 'psql'))).toBe(join(binDir, 'psql'))
+      expect(readlinkSync(join(linkDir, 'pg_restore'))).toBe(join(binDir, 'pg_restore'))
+      expect(lstatSync(join(linkDir, 'pg_dump')).isSymbolicLink()).toBe(false)
+      expect(readFileSync(join(linkDir, 'pg_dump'), 'utf8')).toContain('distro')
+      expect(readlinkSync(join(linkDir, 'redis-cli'))).toBe(join(other, 'redis-cli'))
+      // Tools pantry did not install are not linked.
+      expect(existsSync(join(linkDir, 'pg_isready'))).toBe(false)
+      expect(Bun.spawnSync([join(linkDir, 'psql')]).stdout.toString().trim()).toBe('pantry-psql')
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 
