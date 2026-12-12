@@ -55,22 +55,35 @@ export function isLocalDatabase(database: DatabaseConfig | undefined): boolean {
 }
 
 /**
+ * Runs what follows as the `postgres` OS user when the script runs as root on
+ * a box that has one, and as the current user otherwise.
+ *
+ * A distribution PostgreSQL (Ubuntu's, Debian's) authenticates the local
+ * socket by `peer`: the database role must match the OS user. Run from root,
+ * `psql -U postgres` is refused there, and every admin command failed: an
+ * attached tenant's role and database were never created or updated, its
+ * `createDatabases` was never granted, and the deploy still printed "ready".
+ * As the `postgres` OS user the same command passes `peer`, and on a Pantry
+ * engine, whose socket is `trust`, it connects exactly as before.
+ */
+export const PG_LOCAL_SUPERUSER_PREFIX = '$( [ "$(id -u)" = 0 ] && id -u postgres >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1 && echo runuser -u postgres -- )'
+
+/**
  * Build the connection prefix for a postgres admin command (`psql`/`pg_dump`)
  * run on the box.
  *
- * Pantry grants `trust` on the local unix socket. Password-enforced hosts
- * require SCRAM over TCP loopback, and the `postgres` superuser has no password,
- * so against the co-located engine admin clients MUST use
- * the socket: omit `-h` entirely and the pantry client uses its compiled-in
- * default socket dir, which matches the server's by construction (verified
- * on-box: `psql -U postgres` from root connects passwordless). Against an
- * external/managed host, use TCP with the configured credentials
- * (`PGPASSWORD` inline + `-w`, so a missing password fails fast instead of
- * prompting forever).
+ * Against the co-located engine, admin clients use the local socket as the
+ * `postgres` superuser ({@link PG_LOCAL_SUPERUSER_PREFIX}): Pantry grants
+ * `trust` there, a distribution engine `peer`, and password-enforced hosts
+ * require SCRAM over TCP loopback, where the superuser has no password. So
+ * omit `-h` entirely: the client uses its compiled-in default socket dir,
+ * which matches the server's by construction. Against an external/managed
+ * host, use TCP with the configured credentials (`PGPASSWORD` inline + `-w`,
+ * so a missing password fails fast instead of prompting forever).
  */
 export function pgAdminCommand(database: DatabaseConfig | undefined, tool: 'psql' | 'pg_dump' = 'psql'): string {
   const port = database?.port ?? 5432
-  if (isLocalDatabase(database)) return `${tool} -p ${port} -U postgres`
+  if (isLocalDatabase(database)) return `${PG_LOCAL_SUPERUSER_PREFIX} ${tool} -p ${port} -U postgres`
   const user = database?.username || 'postgres'
   const env = database?.password ? `PGPASSWORD='${database.password.replace(/'/g, `'\\''`)}' ` : ''
   return `${env}${tool} -h ${database!.host} -p ${port} -U ${user} -w`
@@ -341,7 +354,10 @@ export function buildDatabaseSetupScript(
       // (first boot runs initdb, which takes a few seconds) before setup. Probe
       // over the local socket (no -h), same trust path as the setup itself.
       `for i in $(seq 1 30); do pg_isready -p ${pgPort} -q && break; sleep 2; done`,
-      `${pgAdminCommand(database)}${database.requireLocalPasswordAuth ? ' -v ON_ERROR_STOP=1' : ''} <<'TS_CLOUD_PG_EOF'`,
+      // A failed statement fails the step: the role, its password, its
+      // CREATEDB and the database are what the app connects with, so a setup
+      // that half ran must not report the database ready.
+      `${pgAdminCommand(database)} -v ON_ERROR_STOP=1 <<'TS_CLOUD_PG_EOF' || exit 1`,
       ...pgEnsureRole(user, pass),
       // A restore test creates and drops its own scratch database.
       ...(database.createDatabases === undefined ? [] : [`ALTER ROLE ${pgIdent(user)} ${database.createDatabases ? 'CREATEDB' : 'NOCREATEDB'};`]),

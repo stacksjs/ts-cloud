@@ -14,6 +14,7 @@ import {
   isLocalDatabase,
   managedServicePackages,
   pgAdminCommand,
+  PG_LOCAL_SUPERUSER_PREFIX,
 } from '../../src/drivers/shared/db-provision'
 
 describe('buildServicesProvisionScript', () => {
@@ -186,7 +187,7 @@ describe('buildDatabaseSetupScript', () => {
     const script = buildDatabaseSetupScript({ name: 'app', username: 'app', password: 'pw' }, { postgres: true }).join(
       '\n',
     )
-    expect(script).toContain("psql -p 5432 -U postgres <<'TS_CLOUD_PG_EOF'")
+    expect(script).toContain(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5432 -U postgres -v ON_ERROR_STOP=1 <<'TS_CLOUD_PG_EOF' || exit 1`)
     expect(script).not.toContain('psql -h')
     expect(script).toContain('pg_isready -p 5432 -q')
     expect(script).not.toContain('pg_isready -h')
@@ -260,18 +261,36 @@ describe('pgAdminCommand', () => {
   // socket but requires md5 over TCP loopback — and the postgres superuser has
   // no password — so `-h 127.0.0.1` admin commands failed on the box.
   it('uses the default local socket (no -h) for a co-located engine', () => {
-    expect(pgAdminCommand({ name: 'app' })).toBe('psql -p 5432 -U postgres')
-    expect(pgAdminCommand({ name: 'app', host: '127.0.0.1' })).toBe('psql -p 5432 -U postgres')
-    expect(pgAdminCommand({ name: 'app', host: 'localhost' })).toBe('psql -p 5432 -U postgres')
-    expect(pgAdminCommand(undefined)).toBe('psql -p 5432 -U postgres')
+    expect(pgAdminCommand({ name: 'app' })).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5432 -U postgres`)
+    expect(pgAdminCommand({ name: 'app', host: '127.0.0.1' })).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5432 -U postgres`)
+    expect(pgAdminCommand({ name: 'app', host: 'localhost' })).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5432 -U postgres`)
+    expect(pgAdminCommand(undefined)).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5432 -U postgres`)
   })
 
   it('honors a custom local port', () => {
-    expect(pgAdminCommand({ name: 'app', port: 5433 })).toBe('psql -p 5433 -U postgres')
+    expect(pgAdminCommand({ name: 'app', port: 5433 })).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} psql -p 5433 -U postgres`)
   })
 
   it('supports pg_dump for dump commands', () => {
-    expect(pgAdminCommand({ name: 'app' }, 'pg_dump')).toBe('pg_dump -p 5432 -U postgres')
+    expect(pgAdminCommand({ name: 'app' }, 'pg_dump')).toBe(`${PG_LOCAL_SUPERUSER_PREFIX} pg_dump -p 5432 -U postgres`)
+  })
+
+  // A distribution engine authenticates the socket by `peer`, so from root the
+  // superuser connects only as the `postgres` OS user. Off root there is no
+  // one to switch to, and the prefix must leave the command as it was.
+  it('switches to the postgres OS user only when running as root', () => {
+    const run = Bun.spawnSync(['bash', '-c', `printf '[%s]' ${PG_LOCAL_SUPERUSER_PREFIX} psql`])
+    const out = run.stdout.toString()
+    if (process.getuid?.() === 0)
+      expect(out).toMatch(/^(\[runuser\]\[-u\]\[postgres\]\[--\])?\[psql\]$/)
+    else
+      expect(out).toBe('[psql]')
+  })
+
+  it('stops the setup at the first failed statement and fails the step', () => {
+    const script = buildDatabaseSetupScript({ engine: 'postgres', name: 'app', username: 'app', password: 'pw', createDatabases: true }, {}).join('\n')
+    expect(script).toContain("-v ON_ERROR_STOP=1 <<'TS_CLOUD_PG_EOF' || exit 1")
+    expect(script).toContain('ALTER ROLE "app" CREATEDB;')
   })
 
   it('keeps TCP with credentials for an external host', () => {
