@@ -63,7 +63,7 @@ function withProvisionFixture(run: (fixture: { root: string, execute: (config?: 
     mkdirSync(join(root, 'etc/systemd/system'), { recursive: true })
     mkdirSync(join(root, 'opt/pantry'), { recursive: true })
     mkdirSync(join(root, 'var/lock'), { recursive: true })
-    writeCommand('pantry', 'if [ "$1" = env ]; then printf \'export LD_LIBRARY_PATH=/fixture/libs\\n\'; fi')
+    writeCommand('pantry', 'if [ "$1" = env ]; then printf \'export LD_LIBRARY_PATH=%s\\n\' "$(cat "$FIXTURE_ROOT/libs" 2>/dev/null || echo /fixture/libs)"; fi')
     writeCommand('typesense-server', 'exit 0')
     // The fixture binary is already a regular file; the Linux resolver's
     // contract here is just to return its absolute executable path.
@@ -293,4 +293,20 @@ it('waits as long as readyTimeoutSeconds for a large index to load, and bounds i
   for (const readyTimeoutSeconds of [0, 5, 7201, 1.5])
     expect(() => buildTypesenseProvisionScript({ apiKey: key, readyTimeoutSeconds })).toThrow('readyTimeoutSeconds')
   expect(() => buildTypesenseProvisionScript({ apiKey: key }, { tenant: "x'; rm -rf /" })).toThrow('project slug')
+})
+
+it('keeps the engine as it is when unrelated packages change, and runs the pinned release', () => {
+  withProvisionFixture(({ root, execute, calls }) => {
+    const pinned = join(root, 'opt/pantry/pantry/typesense.org/v30.2/bin')
+    mkdirSync(pinned, { recursive: true })
+    writeFileSync(join(pinned, 'typesense-server'), '#!/bin/sh\n')
+    chmodSync(join(pinned, 'typesense-server'), 0o755)
+    expect(execute().exitCode).toBe(0)
+    expect(readFileSync(join(root, 'etc/ts-cloud/typesense.env'), 'utf8')).toBe(`TYPESENSE_API_KEY=${key}\n`)
+    expect(readFileSync(join(root, 'etc/systemd/system/ts-cloud-typesense.service'), 'utf8')).toContain(`ExecStart=${pinned}/typesense-server --data-dir`)
+    // Another package arrives on the box: its library path changes, Typesense does not.
+    writeFileSync(join(root, 'libs'), '/opt/pantry/pantry/sqlite.org/v3.56.0/lib')
+    expect(execute().exitCode).toBe(0)
+    expect(calls().match(/restart ts-cloud-typesense.service/g)).toHaveLength(1)
+  })
 })

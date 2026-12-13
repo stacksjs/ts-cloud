@@ -200,7 +200,10 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     'fi',
     'TS_CLOUD_TYPESENSE_RUNTIME=$(cd /opt/pantry && pantry env)',
     'eval "$TS_CLOUD_TYPESENSE_RUNTIME"',
-    'TS_CLOUD_TYPESENSE_BIN=$(readlink -f "$(command -v typesense-server)")',
+    // The pinned release's own directory, so a newer release Pantry installs
+    // for another reason never swaps the binary under a running index.
+    `TS_CLOUD_TYPESENSE_BIN=/opt/pantry/pantry/typesense.org/v${version}/bin/typesense-server`,
+    '[ -x "$TS_CLOUD_TYPESENSE_BIN" ] || TS_CLOUD_TYPESENSE_BIN=$(readlink -f "$(command -v typesense-server)")',
     '[ -x "$TS_CLOUD_TYPESENSE_BIN" ]',
     'id -u ts-cloud-typesense >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/ts-cloud-typesense --no-create-home --shell /usr/sbin/nologin ts-cloud-typesense',
     ...(customDir ? ['install -d -m 0700 -o ts-cloud-typesense -g ts-cloud-typesense "$TS_CLOUD_TYPESENSE_DATA"', 'chown ts-cloud-typesense:ts-cloud-typesense "$TS_CLOUD_TYPESENSE_DATA"'] : []),
@@ -208,7 +211,11 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     'TS_CLOUD_TYPESENSE_ENV=$(mktemp /etc/ts-cloud/typesense-env.XXXXXX)',
     'TS_CLOUD_TYPESENSE_NEW_UNIT=$(mktemp /etc/systemd/system/typesense-unit.XXXXXX)',
     'trap \'rm -f "$TS_CLOUD_TYPESENSE_ENV" "$TS_CLOUD_TYPESENSE_NEW_UNIT"\' EXIT HUP INT TERM',
-    `printf '%s\\n' 'TYPESENSE_API_KEY=${apiKey}' "LD_LIBRARY_PATH=\${LD_LIBRARY_PATH:-}" > "$TS_CLOUD_TYPESENSE_ENV"`,
+    // Only the key. The engine links against libc alone, and the box-wide
+    // library path Pantry reports lists every package on the box: carrying it
+    // here restarted Typesense, and reloaded its whole index, whenever any
+    // unrelated package changed.
+    `printf '%s\\n' 'TYPESENSE_API_KEY=${apiKey}' > "$TS_CLOUD_TYPESENSE_ENV"`,
     'cat > "$TS_CLOUD_TYPESENSE_NEW_UNIT" <<TS_CLOUD_TYPESENSE_UNIT_EOF',
     '# Managed by ts-cloud Typesense',
     '[Unit]', 'Description=ts-cloud managed Typesense', 'After=network-online.target', 'Wants=network-online.target',
