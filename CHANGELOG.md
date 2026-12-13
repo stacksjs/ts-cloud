@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.183...v0.16.184)
+
+## ✨ Features
+
+- **typesense**: let an attached project own and reconcile its Typesense on the shared host ([f3f536f](https://github.com/stacksjs/ts-cloud/commit/f3f536f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.184 ([e56801a](https://github.com/stacksjs/ts-cloud/commit/e56801a)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.182...v0.16.183)
 
 ## 🐛 Bug Fixes
