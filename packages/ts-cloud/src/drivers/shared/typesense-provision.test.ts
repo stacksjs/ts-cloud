@@ -226,3 +226,71 @@ it('refuses, or at first boot defers, a dataDir on a declared volume that is not
     expect(execute({ apiKey: key, dataDir: '/data/typesense' }, { volumeMounts: ['/data'] }).exitCode).toBe(0)
   })
 })
+
+/** The unit a host was given by hand before ts-cloud recorded ownership: ts-cloud's description and data directory, no marker. */
+const handWrittenUnit = (dataDir: string): string => `[Unit]
+Description=ts-cloud managed Typesense
+After=network-online.target
+
+[Service]
+Type=simple
+User=ts-cloud-typesense
+EnvironmentFile=/etc/ts-cloud/typesense.env
+ExecStart=/usr/local/bin/typesense-server --data-dir ${dataDir} --api-address 127.0.0.1 --api-port 8108 --api-key \${TYPESENSE_API_KEY}
+Restart=always
+`
+
+it('lets the attached project that owns it take over a hand-written Typesense and records it as owner', () => {
+  withProvisionFixture(({ root, execute, calls }) => {
+    const unitPath = join(root, 'etc/systemd/system/ts-cloud-typesense.service')
+    writeFileSync(unitPath, handWrittenUnit(`${root}/data/typesense`))
+    writeFileSync(join(root, 'active'), '')
+    writeFileSync(join(root, 'listeners'), 'LISTEN 0 128 127.0.0.1:8108 0.0.0.0:* users:(("typesense-serve",pid=111,fd=1))\n')
+    const config = { apiKey: key, dataDir: '/data/typesense', memoryHigh: '3300M', memoryMax: '3800M' }
+    const result = execute(config, { tenant: 'mapshq' })
+    expect(Buffer.from(result.stderr).toString()).toBe('')
+    expect(result.exitCode).toBe(0)
+    const unit = readFileSync(unitPath, 'utf8')
+    expect(unit).toContain('# Managed by ts-cloud Typesense')
+    expect(unit).toContain('LimitNOFILE=65536')
+    expect(unit).toContain(`ReadWritePaths=${root}/data/typesense`)
+    expect(unit).toContain('MemoryHigh=3300M')
+    expect(unit).not.toContain('--api-key')
+    expect(readFileSync(join(root, 'etc/ts-cloud/typesense.owner'), 'utf8').trim()).toBe('mapshq')
+    expect(calls().match(/restart ts-cloud-typesense.service/g)).toHaveLength(1)
+    // The next deploy finds it current and leaves the running index alone.
+    expect(execute(config, { tenant: 'mapshq' }).exitCode).toBe(0)
+    expect(calls().match(/restart ts-cloud-typesense.service/g)).toHaveLength(1)
+  })
+})
+
+it('refuses a Typesense that the host owner or another project runs, in both directions', () => {
+  withProvisionFixture(({ root, execute, calls }) => {
+    const unitPath = join(root, 'etc/systemd/system/ts-cloud-typesense.service')
+    // A hand-written unit over different data is not this project's.
+    writeFileSync(unitPath, handWrittenUnit(`${root}/data/other`))
+    expect(execute({ apiKey: key, dataDir: '/data/typesense' }, { tenant: 'mapshq' }).exitCode).not.toBe(0)
+    rmSync(unitPath)
+    // The host owner's own Typesense: marked, with no tenant recorded.
+    expect(execute().exitCode).toBe(0)
+    const owners = execute({ apiKey: key }, { tenant: 'mapshq' })
+    expect(owners.exitCode).not.toBe(0)
+    expect(Buffer.from(owners.stderr).toString()).toContain('belongs to the host owner')
+    // Another tenant's, and the host owner's reconcile over a tenant's.
+    writeFileSync(join(root, 'etc/ts-cloud/typesense.owner'), 'bughq\n')
+    const other = execute({ apiKey: key }, { tenant: 'mapshq' })
+    expect(Buffer.from(other.stderr).toString()).toContain('belongs to bughq, not mapshq')
+    const owner = execute()
+    expect(owner.exitCode).not.toBe(0)
+    expect(Buffer.from(owner.stderr).toString()).toContain('belongs to bughq, which attaches to it')
+    expect(calls().match(/restart/g)).toHaveLength(1)
+  })
+})
+
+it('waits as long as readyTimeoutSeconds for a large index to load, and bounds it', () => {
+  expect(buildTypesenseProvisionScript({ apiKey: key }).join('\n')).toContain('$(seq 1 60)')
+  expect(buildTypesenseProvisionScript({ apiKey: key, readyTimeoutSeconds: 1200 }).join('\n')).toContain('$(seq 1 1200)')
+  for (const readyTimeoutSeconds of [0, 5, 7201, 1.5])
+    expect(() => buildTypesenseProvisionScript({ apiKey: key, readyTimeoutSeconds })).toThrow('readyTimeoutSeconds')
+  expect(() => buildTypesenseProvisionScript({ apiKey: key }, { tenant: "x'; rm -rf /" })).toThrow('project slug')
+})

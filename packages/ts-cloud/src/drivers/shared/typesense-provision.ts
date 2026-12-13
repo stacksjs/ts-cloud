@@ -11,6 +11,7 @@ interface ResolvedTypesense {
   memoryMax?: string
   memoryHigh?: string
   cpuQuota?: string
+  readyTimeoutSeconds: number
   /** Extra server arguments, already validated. */
   args: string[]
 }
@@ -52,6 +53,9 @@ function resolveTypesense(config: false | TypesenseServiceConfig | undefined): R
   for (const [name, value] of [['memoryMax', config.memoryMax], ['memoryHigh', config.memoryHigh]] as const) {
     if (value !== undefined && !memory.test(value)) throw new Error(`managedServices.typesense.${name} must be a systemd size such as '9G' or '60%', not ${value}`)
   }
+  const readyTimeoutSeconds = config.readyTimeoutSeconds ?? 60
+  if (!Number.isInteger(readyTimeoutSeconds) || readyTimeoutSeconds < 10 || readyTimeoutSeconds > 7200)
+    throw new Error('managedServices.typesense.readyTimeoutSeconds must be a whole number of seconds from 10 to 7200')
   if (config.cpuQuota !== undefined && !/^\d{1,5}%$/.test(config.cpuQuota))
     throw new Error(`managedServices.typesense.cpuQuota must be a percentage such as '200%', not ${config.cpuQuota}`)
   const args: string[] = []
@@ -74,7 +78,7 @@ function resolveTypesense(config: false | TypesenseServiceConfig | undefined): R
     if (!/^[\w.,:/@-]+$/.test(text)) throw new Error(`managedServices.typesense.flags.${flag}: unsafe value ${text}`)
     args.push(`--${flag} ${text}`)
   }
-  return { version, apiKey: config.apiKey, bindAddress, port, dataDir, memoryMax: config.memoryMax, memoryHigh: config.memoryHigh, cpuQuota: config.cpuQuota, args }
+  return { version, apiKey: config.apiKey, bindAddress, port, dataDir, memoryMax: config.memoryMax, memoryHigh: config.memoryHigh, cpuQuota: config.cpuQuota, readyTimeoutSeconds, args }
 }
 
 /** Where a declared Typesense answers and keeps its data, for backups. Null when none is declared. */
@@ -96,6 +100,23 @@ export interface TypesenseProvisionOptions {
    * fail, so a deploy never starts Typesense on the root disk underneath.
    */
   unmountedVolume?: 'defer' | 'refuse'
+  /**
+   * The slug of a project that attaches to this host and owns its Typesense
+   * (`tenantOwned`). The host records it in {@link TYPESENSE_OWNER_FILE}; a
+   * Typesense the host owner or another project runs is refused. A unit
+   * written by hand in ts-cloud's shape before ownership was recorded (its
+   * description and data directory match) is taken over.
+   */
+  tenant?: string
+}
+
+/** Which attached project owns a host's Typesense, when one does. */
+export const TYPESENSE_OWNER_FILE = '/etc/ts-cloud/typesense.owner'
+
+/** How long a deploy may spend reconciling a declared Typesense, readiness wait included. */
+export function typesenseReconcileTimeoutSeconds(config: false | TypesenseServiceConfig | undefined): number {
+  // Installing the package and waiting for the lock come on top of readiness.
+  return (resolveTypesense(config)?.readyTimeoutSeconds ?? 60) + 900
 }
 
 /** Applications receive the same key and port; explicit site.env values still win. */
@@ -116,7 +137,9 @@ export function buildTypesenseEnv(config: false | TypesenseServiceConfig | undef
 export function buildTypesenseProvisionScript(config: false | TypesenseServiceConfig | undefined, options: TypesenseProvisionOptions = {}): string[] {
   const value = resolveTypesense(config)
   if (!value) return []
-  const { version, apiKey, bindAddress, port, dataDir } = value
+  const { version, apiKey, bindAddress, port, dataDir, readyTimeoutSeconds } = value
+  const tenant = options.tenant
+  if (tenant !== undefined && !/^[a-z0-9][\w-]{0,62}$/i.test(tenant)) throw new Error(`Typesense tenant must be a project slug, not ${tenant}`)
   const customDir = dataDir !== TYPESENSE_DEFAULT_DATA_DIR
   const volume = (options.volumeMounts ?? []).map(path => path.replace(/\/+$/, '')).filter(path => dataDir === path || dataDir.startsWith(`${path}/`)).sort((a, b) => b.length - a.length)[0]
   const limits = [
@@ -150,7 +173,24 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     '  exit 1',
     'fi',
     'TS_CLOUD_TYPESENSE_UNIT=/etc/systemd/system/ts-cloud-typesense.service',
-    'if [ -f "$TS_CLOUD_TYPESENSE_UNIT" ] && ! grep -qFx \'# Managed by ts-cloud Typesense\' "$TS_CLOUD_TYPESENSE_UNIT"; then echo \'Typesense unit belongs to another service\' >&2; exit 1; fi',
+    `TS_CLOUD_TYPESENSE_OWNER=$(cat '${TYPESENSE_OWNER_FILE}' 2>/dev/null || true)`,
+    ...(tenant
+      ? [
+          `if [ -n "$TS_CLOUD_TYPESENSE_OWNER" ] && [ "$TS_CLOUD_TYPESENSE_OWNER" != '${tenant}' ]; then echo "Typesense on this host belongs to $TS_CLOUD_TYPESENSE_OWNER, not ${tenant}" >&2; exit 1; fi`,
+          'if [ -f "$TS_CLOUD_TYPESENSE_UNIT" ]; then',
+          '  if grep -qFx \'# Managed by ts-cloud Typesense\' "$TS_CLOUD_TYPESENSE_UNIT"; then',
+          `    [ "$TS_CLOUD_TYPESENSE_OWNER" = '${tenant}' ] || { echo 'Typesense on this host belongs to the host owner; only its deploy manages it' >&2; exit 1; }`,
+          // Written by hand in ts-cloud's shape before ownership was recorded:
+          // the same service over the same data, so this deploy takes it over.
+          `  elif ! { grep -qFx 'Description=ts-cloud managed Typesense' "$TS_CLOUD_TYPESENSE_UNIT" && grep -qF -- '--data-dir ${dataDir} ' "$TS_CLOUD_TYPESENSE_UNIT"; }; then`,
+          '    echo \'Typesense unit belongs to another service\' >&2; exit 1',
+          '  fi',
+          'fi',
+        ]
+      : [
+          'if [ -n "$TS_CLOUD_TYPESENSE_OWNER" ]; then echo "Typesense on this host belongs to $TS_CLOUD_TYPESENSE_OWNER, which attaches to it; only its deploy manages it" >&2; exit 1; fi',
+          'if [ -f "$TS_CLOUD_TYPESENSE_UNIT" ] && ! grep -qFx \'# Managed by ts-cloud Typesense\' "$TS_CLOUD_TYPESENSE_UNIT"; then echo \'Typesense unit belongs to another service\' >&2; exit 1; fi',
+        ]),
     'TS_CLOUD_TYPESENSE_LISTENERS=$(ss -ltnpH)',
     `TS_CLOUD_TYPESENSE_PORTS=$(printf '%s\\n' "$TS_CLOUD_TYPESENSE_LISTENERS" | awk '$4 ~ /[:.](${port}|${port - 1})$/')`,
     'if [ -n "$TS_CLOUD_TYPESENSE_PORTS" ]; then',
@@ -193,12 +233,13 @@ export function buildTypesenseProvisionScript(config: false | TypesenseServiceCo
     'if ! cmp -s "$TS_CLOUD_TYPESENSE_ENV" /etc/ts-cloud/typesense.applied || ! systemctl is-active --quiet ts-cloud-typesense.service; then systemctl restart ts-cloud-typesense.service; fi',
     'TS_CLOUD_TYPESENSE_READY=0',
     'TS_CLOUD_TYPESENSE_KEY=$(sed -n \'s/^TYPESENSE_API_KEY=//p\' /etc/ts-cloud/typesense.env)',
-    'for TS_CLOUD_TYPESENSE_ATTEMPT in $(seq 1 60); do',
+    `for TS_CLOUD_TYPESENSE_ATTEMPT in $(seq 1 ${readyTimeoutSeconds}); do`,
     `  if systemctl is-active --quiet ts-cloud-typesense.service && curl --noproxy '*' -fsS --max-time 2 '${origin}/health' | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' && printf 'header = "X-TYPESENSE-API-KEY: %s"\\n' "$TS_CLOUD_TYPESENSE_KEY" | curl --noproxy '*' --config - -fsS --max-time 2 '${origin}/collections' >/dev/null; then TS_CLOUD_TYPESENSE_READY=1; break; fi`,
     '  sleep 1', 'done',
     '[ "$TS_CLOUD_TYPESENSE_READY" = 1 ] || { echo \'Authenticated Typesense readiness failed\' >&2; exit 1; }',
     'if ! cmp -s "$TS_CLOUD_TYPESENSE_ENV" /etc/ts-cloud/typesense.applied; then install -m 600 "$TS_CLOUD_TYPESENSE_ENV" /etc/ts-cloud/typesense.applied; fi',
     'printf \'%s\\n\' "$TS_CLOUD_TYPESENSE_DATA" > /etc/ts-cloud/typesense.data-dir',
+    ...(tenant ? [`printf '%s\\n' '${tenant}' > '${TYPESENSE_OWNER_FILE}'`] : []),
     ')',
   ]
 }

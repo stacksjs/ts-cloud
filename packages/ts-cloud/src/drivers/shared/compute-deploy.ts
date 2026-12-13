@@ -24,7 +24,7 @@ import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
 import type { WildcardDnsCredentials } from './rpx-gateway'
 import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
-import { buildTypesenseEnv } from './typesense-provision'
+import { buildTypesenseEnv, buildTypesenseProvisionScript, typesenseReconcileTimeoutSeconds } from './typesense-provision'
 
 export interface ComputeDeployLogger {
   info(message: string): void
@@ -699,6 +699,47 @@ async function reportAttachCredentialReach(
 }
 
 /**
+ * Attach mode: install and reconcile the on-box services this project owns on
+ * the shared host (`tenantOwned`). Everything else on the host is its owner's;
+ * a service only this project uses is this project's to keep current, or no
+ * deploy ever would. Runs before the preflight, which then finds it running.
+ *
+ * Returns `false` when the reconcile failed or the host refused it.
+ */
+async function reconcileTenantOwnedServices(
+  driver: CloudDriver,
+  options: DeployAllSitesOptions,
+  logger: ComputeDeployLogger,
+): Promise<boolean> {
+  const { config, environment } = options
+  const ownerSlug = config.cloud?.attachTo
+  const typesense = config.infrastructure?.compute?.managedServices?.typesense
+  if (!ownerSlug || !typesense || !typesense.tenantOwned) return true
+
+  const slug = config.project.slug
+  const stackName = resolveProjectStackName(config, environment)
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName, region: config.project.region })
+  // No targets: the site deploy itself reports that error authoritatively.
+  if (targets.length === 0) return true
+
+  logger.step(`Reconciling Typesense, which ${slug} owns on '${ownerSlug}'...`)
+  const result = await driver.runRemoteDeploy({
+    region: config.project.region,
+    targets,
+    commands: ['set -e', ...buildTypesenseProvisionScript(typesense, { tenant: slug })],
+    comment: `ts-cloud reconcile tenant Typesense ${slug}`,
+    timeoutSeconds: typesenseReconcileTimeoutSeconds(typesense),
+    tags: { Project: slug, Environment: environment, Role: 'app' },
+  })
+  if (!result.success) {
+    logger.error(`Reconciling Typesense on '${ownerSlug}' failed: ${result.error || 'unknown error'}`)
+    return false
+  }
+  logger.success(`Typesense is current on ${result.instanceCount} target(s)`)
+  return true
+}
+
+/**
  * Attach mode preflight: does the owner's box actually provide the on-box
  * services this project declares?
  *
@@ -933,6 +974,10 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
 
   // Attach mode (`cloud.attachTo`): before anything is built ON the owner's
   // services, confirm the owner's box actually runs them.
+  // Attach mode (`cloud.attachTo`): services this project alone uses on the
+  // shared host are its own to install and keep current.
+  if (!(await reconcileTenantOwnedServices(driver, options, logger))) return false
+
   if (!(await preflightAttachedHostServices(driver, options, logger))) return false
 
   // Attach mode (`cloud.attachTo`): the shared box was provisioned by its OWNER,

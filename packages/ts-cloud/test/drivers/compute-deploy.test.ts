@@ -1362,6 +1362,51 @@ describe('deployAllComputeSites attach-mode service preflight', () => {
     expect(driver.uploadRelease).not.toHaveBeenCalled()
   })
 
+  it('installs a Typesense the project owns on the host before checking for it, and stops when the host refuses', async () => {
+    const commands: string[][] = []
+    const options: Record<string, unknown>[] = []
+    const refuse = { value: false }
+    const driver = createMockDriver({
+      name: 'hetzner',
+      usesCloudFormation: false,
+      runRemoteDeploy: mock(async (run: { commands: string[], comment?: string }) => {
+        commands.push(run.commands)
+        options.push(run as Record<string, unknown>)
+        const reconcile = run.comment?.startsWith('ts-cloud reconcile tenant Typesense')
+        return {
+          success: !(reconcile && refuse.value),
+          error: reconcile && refuse.value ? 'Typesense on this host belongs to the host owner' : undefined,
+          instanceCount: 1,
+          perInstance: [{ instanceId: 'i-abc123', status: 'Success', output: 'ts-cloud-service:postgres:present\nts-cloud-service:typesense:present' }],
+        }
+      }),
+    })
+    const config = attachedConfig()
+    config.infrastructure!.compute!.managedServices = { postgres: true, typesense: { apiKey: 'fixture-typesense-administrator-key-0123456789', dataDir: '/data/typesense', readyTimeoutSeconds: 1200, tenantOwned: true } }
+    const errors: string[] = []
+    expect(await run(driver, config, errors)).toBe(true)
+    const reconcileAt = options.findIndex(run => String(run.comment).startsWith('ts-cloud reconcile tenant Typesense loghq'))
+    const probeAt = commands.findIndex(run => run.join('\n').includes('ts_cloud_probe typesense'))
+    expect(reconcileAt).toBeGreaterThanOrEqual(0)
+    expect(reconcileAt).toBeLessThan(probeAt)
+    expect(commands[reconcileAt].join('\n')).toContain("printf '%s\\n' 'loghq' > '/etc/ts-cloud/typesense.owner'")
+    expect(options[reconcileAt].timeoutSeconds).toBe(2100)
+
+    refuse.value = true
+    const refused: string[] = []
+    expect(await run(driver, config, refused)).toBe(false)
+    expect(refused.join('\n')).toContain("Reconciling Typesense on 'uptime-status' failed")
+    expect(refused.join('\n')).toContain('belongs to the host owner')
+
+    // Declared without tenantOwned, the host's Typesense stays the owner's business.
+    commands.length = 0
+    options.length = 0
+    refuse.value = false
+    delete (config.infrastructure!.compute!.managedServices!.typesense as { tenantOwned?: boolean }).tenantOwned
+    expect(await run(driver, config, [])).toBe(true)
+    expect(options.some(run => String(run.comment).startsWith('ts-cloud reconcile tenant Typesense'))).toBe(false)
+  })
+
   it('proceeds when the host provides what was declared', async () => {
     const driver = createMockDriver({
       name: 'hetzner',

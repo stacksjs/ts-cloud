@@ -5152,6 +5152,20 @@ export interface TypesenseServiceConfig {
    * data directory) cannot be overridden here.
    */
   flags?: Record<string, string | number | boolean>
+  /**
+   * Seconds a deploy waits for Typesense to answer healthy after a restart.
+   * A restart reloads the whole index from disk, which takes minutes for
+   * millions of documents. Defaults to 60.
+   */
+  readyTimeoutSeconds?: number
+  /**
+   * On a host this project attaches to (`cloud.attachTo`): this project alone
+   * uses this Typesense, so its deploy installs it and keeps it current, as an
+   * owned box's deploy does. The host records the project as its owner, and
+   * the deploy refuses when the host's owner or another project already runs
+   * Typesense there. Has no effect on a box this project owns.
+   */
+  tenantOwned?: boolean
 }
 
 /**
