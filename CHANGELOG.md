@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.184...v0.16.185)
+
+## 🐛 Bug Fixes
+
+- **typesense**: restart only when Typesense's own settings change ([81a8bf2](https://github.com/stacksjs/ts-cloud/commit/81a8bf2)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.185 ([2b204c0](https://github.com/stacksjs/ts-cloud/commit/2b204c0)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.183...v0.16.184)
 
 ## ✨ Features
