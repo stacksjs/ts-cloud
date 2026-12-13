@@ -485,9 +485,12 @@ async function readStatus(store: JobStore, key: string): Promise<JobStatus | nul
 
 /**
  * Terminate runs that are over, clean up what runs leaked, and report every
- * run whose outcome has not been reported yet.
+ * run whose outcome has not been reported yet. With `dryRun` it only reads:
+ * the report lists what a reap would terminate, report and delete, and
+ * nothing is terminated, written, notified or deleted.
  */
-export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachine[], notify: (event: JobReapEvent) => Promise<void>): Promise<JobReapReport> {
+export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachine[], notify: (event: JobReapEvent) => Promise<void>, options: { dryRun?: boolean } = {}): Promise<JobReapReport> {
+  const dryRun = options.dryRun === true
   const report: JobReapReport = { terminated: [], reported: [], deletedSecurityGroups: [], deletedKeyPairs: [] }
   const byName = new Map(jobs.map(job => [job.name, job]))
   const project = jobs[0]?.project
@@ -515,11 +518,11 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
       liveRuns.add(runId)
       continue
     }
-    await api.ec2.terminateInstances([machine.InstanceId])
+    if (!dryRun) await api.ec2.terminateInstances([machine.InstanceId])
     report.terminated.push({ instanceId: machine.InstanceId, job: job.name, runId, reason: judgement.reason! })
     // A run the reaper ended never wrote a final state; write it, so the
     // reporting pass below (and anyone reading the bucket) sees a failure.
-    if (judgement.reason === 'silent' || judgement.reason === 'too old') {
+    if (!dryRun && (judgement.reason === 'silent' || judgement.reason === 'too old')) {
       const failed: JobStatus = { ...(status ?? { job: job.name, runId, tail: [] }), state: 'FAILED', line: `terminated by the reaper: ${judgement.reason}`, updatedAt: new Date(now).toISOString() }
       delete failed.reportedAt
       await api.store.write(key, JSON.stringify(failed), 'application/json')
@@ -543,8 +546,9 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
         status.line = event.reason
       }
       if (!event) continue
-      await notify(event)
       report.reported.push(event)
+      if (dryRun) continue
+      await notify(event)
       await api.store.write(key, JSON.stringify({ ...status, reportedAt: new Date(now).toISOString() }), 'application/json')
     }
   }
@@ -554,6 +558,10 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
   for (const group of groups) {
     const runId = tagValue(group.Tags, JOB_RUN_TAG)
     if (!group.GroupId || (runId && liveRuns.has(runId)) || report.terminated.some(entry => entry.runId === runId)) continue
+    if (dryRun) {
+      report.deletedSecurityGroups.push(group.GroupId)
+      continue
+    }
     try {
       await api.ec2.deleteSecurityGroup(group.GroupId)
       report.deletedSecurityGroups.push(group.GroupId)
@@ -567,7 +575,7 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
     // A launch deletes its key within minutes; one older than an hour leaked.
     const created = Date.parse(pair.CreateTime ?? '')
     if (!pair.KeyName || (Number.isFinite(created) && now - created < 3_600_000)) continue
-    await api.ec2.deleteKeyPair(pair.KeyName)
+    if (!dryRun) await api.ec2.deleteKeyPair(pair.KeyName)
     report.deletedKeyPairs.push(pair.KeyName)
   }
   return report

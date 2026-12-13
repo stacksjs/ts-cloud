@@ -274,6 +274,28 @@ describe('reaping', () => {
     expect(report.deletedSecurityGroups).toEqual(['sg-old'])
     expect(report.deletedKeyPairs).toEqual(['leaked'])
   })
+
+  it('with dryRun lists what it would do and changes nothing', async () => {
+    const tagged = (runId: string) => [{ Key: JOB_TAG, Value: 'index-build' }, { Key: JOB_RUN_TAG, Value: runId }]
+    const store = memoryStore(Object.fromEntries([record('done', 'DONE', 2)]))
+    const f = fake({
+      store,
+      instances: [machine('done', 1)],
+      groups: [{ GroupId: 'sg-old', Tags: tagged('old') }],
+      keyPairs: [{ KeyName: 'leaked', CreateTime: new Date(NOW - 2 * 3_600_000).toISOString() }],
+    })
+    const notified: unknown[] = []
+    const report = await reapJobMachines(f.api, [job()], async (event) => { notified.push(event) }, { dryRun: true })
+    expect(report.terminated.map(entry => entry.runId)).toEqual(['done'])
+    expect(report.reported.map(event => event.outcome)).toEqual(['succeeded'])
+    expect(report.deletedSecurityGroups).toEqual(['sg-old'])
+    expect(report.deletedKeyPairs).toEqual(['leaked'])
+    expect(f.of('terminateInstances')).toHaveLength(0)
+    expect(f.of('deleteSecurityGroup')).toHaveLength(0)
+    expect(f.of('deleteKeyPair')).toHaveLength(0)
+    expect(notified).toHaveLength(0)
+    expect(store.writes).toHaveLength(0)
+  })
 })
 
 describe('the runner', () => {

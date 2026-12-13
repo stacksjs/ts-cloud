@@ -90,7 +90,7 @@ export async function jobLogsCommand(config: CloudConfig, name: string, options:
  * channels, and say whether anything failed. Jobs are grouped by region, one
  * reap per region, since a reap scans that region's machines.
  */
-export async function jobReapCommand(config: CloudConfig, name: string | undefined, options: JobCommandOptions = {}): Promise<{ ok: boolean, reports: JobReapReport[] }> {
+export async function jobReapCommand(config: CloudConfig, name: string | undefined, options: JobCommandOptions & { dryRun?: boolean } = {}): Promise<{ ok: boolean, reports: JobReapReport[] }> {
   const log = options.log ?? output.info
   const jobs = resolveJobMachines(config, name)
   if (!jobs.length) {
@@ -105,14 +105,15 @@ export async function jobReapCommand(config: CloudConfig, name: string | undefin
     const report = await reapJobMachines(await (options.api ?? defaultFactory)(group[0]!), group, async (event) => {
       const channels = await notifyJobReapEvent(config.notifications, config.project.slug, event, options.notify)
       log(`${event.job} ${event.runId}: ${event.outcome}${event.outcome === 'failed' ? ` (${event.reason})` : ''}${channels.length ? `, notified ${channels.join(', ')}` : ''}`)
-    })
-    for (const entry of report.terminated) log(`terminated ${entry.instanceId} (${entry.job} ${entry.runId}): ${entry.reason}`)
-    for (const group of report.deletedSecurityGroups) log(`deleted leaked security group ${group}`)
-    for (const key of report.deletedKeyPairs) log(`deleted leaked key pair ${key}`)
+    }, { dryRun: options.dryRun })
+    if (options.dryRun) for (const event of report.reported) log(`would report ${event.job} ${event.runId}: ${event.outcome}${event.outcome === 'failed' ? ` (${event.reason})` : ''}`)
+    for (const entry of report.terminated) log(`${options.dryRun ? 'would terminate' : 'terminated'} ${entry.instanceId} (${entry.job} ${entry.runId}): ${entry.reason}`)
+    for (const group of report.deletedSecurityGroups) log(`${options.dryRun ? 'would delete' : 'deleted'} leaked security group ${group}`)
+    for (const key of report.deletedKeyPairs) log(`${options.dryRun ? 'would delete' : 'deleted'} leaked key pair ${key}`)
     if (report.reported.some(event => event.outcome === 'failed')) ok = false
     reports.push(report)
   }
-  if (reports.every(report => !report.terminated.length && !report.reported.length)) log('nothing to reap')
+  if (reports.every(report => !report.terminated.length && !report.reported.length && !report.deletedSecurityGroups.length && !report.deletedKeyPairs.length)) log('nothing to reap')
   return { ok, reports }
 }
 
@@ -198,5 +199,6 @@ export function registerJobMachineCommands(app: CLI): void {
 
   app
     .command('job:reap [name]', 'Terminate finished, failed, silent or too-old job machines, clean up leaks, and notify outcomes')
-    .action(async (name: string | undefined) => run(async () => (await jobReapCommand(await loadValidatedConfig(), name)).ok))
+    .option('--dry-run', 'List what the reap would terminate, report and delete, changing nothing')
+    .action(async (name: string | undefined, options: { dryRun?: boolean }) => run(async () => (await jobReapCommand(await loadValidatedConfig(), name, { dryRun: options.dryRun })).ok))
 }
