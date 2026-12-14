@@ -1,3 +1,23 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.185...v0.16.186)
+
+## ✨ Features
+
+- **generator**: wire infrastructure.security.guardDuty and awsConfig into stacks ([b9c0979](https://github.com/stacksjs/ts-cloud/commit/b9c0979)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3620](https://github.com/stacksjs/ts-cloud/issues/3620))
+- **aws**: add GuardDuty and AWS Config CloudFormation modules with alert routing ([f458006](https://github.com/stacksjs/ts-cloud/commit/f458006)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3620](https://github.com/stacksjs/ts-cloud/issues/3620))
+
+## 🐛 Bug Fixes
+
+- **jobs**: make job:reap --dry-run change nothing ([10a3d1b](https://github.com/stacksjs/ts-cloud/commit/10a3d1b)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.186 ([9618df0](https://github.com/stacksjs/ts-cloud/commit/9618df0)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+- _glennmichael123 <gtorregosa@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.184...v0.16.185)
 
 ## 🐛 Bug Fixes
