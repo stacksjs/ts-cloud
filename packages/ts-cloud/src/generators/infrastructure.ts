@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildCloudTrailStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 /** What the app needs to reach a database the stack creates. */
 interface RelationalDatabase {
@@ -2953,13 +2953,107 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       }
     }
 
-    // CloudTrail to CloudWatch Logs with CIS AWS Foundations alarms (stacksjs/stacks#3619)
-    const cloudtrailSetting = this.mergedConfig.infrastructure?.security?.cloudtrail
-    if (cloudtrailSetting && (cloudtrailSetting === true || cloudtrailSetting.enabled !== false)) {
+    // CloudTrail, GuardDuty, and AWS Config security stacks (stacksjs/stacks#3619, #3620)
+    const securityConfig = this.mergedConfig.infrastructure?.security
+    const cloudtrailSetting = securityConfig?.cloudtrail
+    const guardDutySetting = securityConfig?.guardDuty
+    const awsConfigSetting = securityConfig?.awsConfig
+
+    const cloudtrailConfig = cloudtrailSetting === true
+      ? {}
+      : (typeof cloudtrailSetting === 'object' && cloudtrailSetting !== null && cloudtrailSetting.enabled !== false)
+          ? cloudtrailSetting
+          : undefined
+    const guardDutyConfig = guardDutySetting === true
+      ? {}
+      : (typeof guardDutySetting === 'object' && guardDutySetting !== null && guardDutySetting.enabled !== false)
+          ? guardDutySetting
+          : undefined
+    const awsConfigConfig = awsConfigSetting === true
+      ? {}
+      : (typeof awsConfigSetting === 'object' && awsConfigSetting !== null && awsConfigSetting.enabled !== false)
+          ? awsConfigSetting
+          : undefined
+
+    const cloudtrailEnabled = cloudtrailConfig !== undefined
+    const guardDutyEnabled = guardDutyConfig !== undefined
+    const awsConfigEnabled = awsConfigConfig !== undefined
+
+    const guardDutyUsesSharedTopic = Boolean(guardDutyEnabled && !guardDutyConfig?.alarmTopicArn)
+    const awsConfigUsesSharedTopic = Boolean(awsConfigEnabled && !awsConfigConfig?.alarmTopicArn)
+    const awsConfigUsesSharedKms = Boolean(awsConfigEnabled && !awsConfigConfig?.kmsKeyArn)
+
+    let sharedKmsKeyRef: string | Record<string, unknown> | undefined
+    let sharedAlarmTopicRef: string | Record<string, unknown> | undefined
+    let sharedAlarmTopicId: string | undefined
+    let topicPolicyAlreadyCreated = false
+
+    if (cloudtrailEnabled && cloudtrailConfig) {
+      const extraAlarmEmails: string[] = []
+      if (guardDutyUsesSharedTopic && guardDutyConfig?.alarmEmails)
+        extraAlarmEmails.push(...guardDutyConfig.alarmEmails)
+      if (awsConfigUsesSharedTopic && awsConfigConfig?.alarmEmails)
+        extraAlarmEmails.push(...awsConfigConfig.alarmEmails)
+
       const built = buildCloudTrailStack({
         slug,
         environment: env,
-        config: cloudtrailSetting === true ? {} : cloudtrailSetting,
+        config: cloudtrailConfig,
+        allowEventBridgeKms: Boolean((guardDutyUsesSharedTopic || awsConfigUsesSharedTopic) && !cloudtrailConfig.alarmTopicArn),
+        allowAwsConfigKms: Boolean(awsConfigUsesSharedKms && !cloudtrailConfig.kmsKeyArn),
+        extraAlarmEmails,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      sharedKmsKeyRef = built.kmsKeyRef
+      sharedAlarmTopicRef = built.alarmTopicRef
+      sharedAlarmTopicId = built.logicalIds.alarmTopic
+    }
+
+    if (guardDutyEnabled && guardDutyConfig) {
+      const extraAlarmEmails = (!sharedAlarmTopicRef && awsConfigUsesSharedTopic && awsConfigConfig?.alarmEmails)
+        ? awsConfigConfig.alarmEmails
+        : undefined
+      const built = buildGuardDutyStack({
+        slug,
+        environment: env,
+        config: guardDutyConfig,
+        sharedKmsKeyRef,
+        sharedAlarmTopicRef,
+        sharedAlarmTopicId,
+        topicPolicyAlreadyCreated,
+        allowAwsConfigKms: Boolean(!sharedKmsKeyRef && awsConfigUsesSharedKms),
+        extraAlarmEmails,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      if (!sharedKmsKeyRef && built.kmsKeyRef)
+        sharedKmsKeyRef = built.kmsKeyRef
+      if (!sharedAlarmTopicRef && built.logicalIds.alarmTopic) {
+        sharedAlarmTopicRef = built.alarmTopicRef
+        sharedAlarmTopicId = built.logicalIds.alarmTopic
+      }
+      if (built.logicalIds.alarmTopicPolicy)
+        topicPolicyAlreadyCreated = true
+    }
+
+    if (awsConfigEnabled && awsConfigConfig) {
+      const built = buildAwsConfigStack({
+        slug,
+        environment: env,
+        config: awsConfigConfig,
+        sharedKmsKeyRef,
+        sharedAlarmTopicRef,
+        sharedAlarmTopicId,
+        topicPolicyAlreadyCreated,
       })
       for (const [logicalId, resource] of Object.entries(built.resources)) {
         this.builder.addResource(logicalId, resource)
