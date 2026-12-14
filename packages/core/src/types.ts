@@ -2522,6 +2522,71 @@ export interface CloudTrailStackConfig {
   metricNamespace?: string
 }
 
+export interface GuardDutyDetectorFeaturesConfig {
+  /** Monitor S3 data events for suspicious access. Default `true`. */
+  s3DataEvents?: boolean
+  /** Scan EBS volumes attached to EC2 instances with findings. Default `true`. */
+  ebsMalwareProtection?: boolean
+  /** Monitor RDS login events for anomalous database access. Default `true`. */
+  rdsLoginEvents?: boolean
+  /** Monitor Lambda VPC network activity logs. Default `true`. */
+  lambdaNetworkLogs?: boolean
+  /** Monitor EKS audit logs. Default `false` (opt-in for clusters). */
+  eksAuditLogs?: boolean
+}
+
+export interface GuardDutyStackConfig {
+  /** Turn the GuardDuty detector and finding alert rule on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** How often updated findings are published to EventBridge. Default `'FIFTEEN_MINUTES'`. */
+  findingPublishingFrequency?: 'FIFTEEN_MINUTES' | 'ONE_HOUR' | 'SIX_HOURS'
+  /** GuardDuty protection features enabled on the detector. */
+  features?: GuardDutyDetectorFeaturesConfig
+  /** Minimum finding severity (0 to 10) routed to alerts via EventBridge. Default `4` (Medium and above). */
+  minSeverity?: number
+  /** Existing customer-managed KMS key ARN for a generated SNS alert topic; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain any generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Existing SNS topic ARN for GuardDuty finding alerts; omit to reuse the stack's security alert topic or create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created alert SNS topic. */
+  alarmEmails?: string[]
+}
+
+export interface AwsConfigStackConfig {
+  /** Turn the AWS Config recorder, delivery channel, and alert rule on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Configuration recorder name. Defaults to `<slug>-<environment>-config-recorder`. */
+  recorderName?: string
+  /** Delivery channel name. Defaults to `<slug>-<environment>-config-delivery`. */
+  deliveryChannelName?: string
+  /** S3 bucket name for AWS Config snapshots and history. Defaults to `<slug>-<environment>-aws-config-logs`. */
+  bucketName?: string
+  /** S3 bucket name for server access logs of the Config bucket (SSE-S3). Defaults to `<slug>-<environment>-aws-config-access-logs`. */
+  accessLogsBucketName?: string
+  /** Optional S3 key prefix for delivered AWS Config files. */
+  s3KeyPrefix?: string
+  /** Record all supported resource types. Default `true`. */
+  allSupported?: boolean
+  /** Include global resource types such as IAM. Default `true`. */
+  includeGlobalResourceTypes?: boolean
+  /** Recording frequency for configuration changes. Default `'CONTINUOUS'`. */
+  recordingFrequency?: 'CONTINUOUS' | 'DAILY'
+  /** Snapshot delivery frequency. Default `'TwentyFour_Hours'`. */
+  deliveryFrequency?: 'One_Hour' | 'Three_Hours' | 'Six_Hours' | 'Twelve_Hours' | 'TwentyFour_Hours'
+  /** Existing customer-managed KMS key ARN to encrypt Config S3 delivery and alert SNS topic; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain the Config bucket, access logs bucket, and generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Optional SNS topic ARN for raw AWS Config delivery stream notifications (`DeliveryChannel.SnsTopicARN`). */
+  deliverySnsTopicArn?: string
+  /** Existing SNS topic ARN for non-compliant Config finding alerts routed via EventBridge; omit to reuse the stack's security alert topic or create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created alert SNS topic. */
+  alarmEmails?: string[]
+}
+
 export interface SecurityConfig {
   waf?: WafConfig
   kms?: boolean
@@ -2531,6 +2596,18 @@ export interface SecurityConfig {
    * enable.
    */
   cloudtrail?: boolean | CloudTrailStackConfig
+  /**
+   * AWS GuardDuty detector with finding alerts routed via EventBridge to SNS
+   * (stacksjs/stacks#3620). Off by default; pass `true` or a config object to
+   * enable.
+   */
+  guardDuty?: boolean | GuardDutyStackConfig
+  /**
+   * AWS Config recorder with hardened delivery channel and non-compliant
+   * finding alerts (stacksjs/stacks#3620). Off by default; pass `true` or a
+   * config object to enable.
+   */
+  awsConfig?: boolean | AwsConfigStackConfig
   /**
    * Pre-deployment secret scan.
    *

@@ -160,6 +160,12 @@ export interface BuildCloudTrailOptions {
   slug: string
   environment: EnvironmentType
   config: CloudTrailStackConfig
+  /** Grant EventBridge (`events.amazonaws.com`) KMS access when GuardDuty or AWS Config shares this key for SNS encryption. */
+  allowEventBridgeKms?: boolean
+  /** Grant AWS Config (`config.amazonaws.com`) KMS access when AWS Config shares this key for S3 delivery encryption. */
+  allowAwsConfigKms?: boolean
+  /** Additional email addresses from sibling security modules (GuardDuty, AWS Config) subscribed to the shared alert topic. */
+  extraAlarmEmails?: string[]
 }
 
 export interface BuiltCloudTrailStack {
@@ -176,6 +182,10 @@ export interface BuiltCloudTrailStack {
     trail: string
     alarmTopic?: string
   }
+  /** CloudFormation reference or ARN for the KMS key encrypting CloudTrail resources. */
+  kmsKeyRef: string | Record<string, unknown>
+  /** CloudFormation reference or ARN for the SNS alert topic, when CIS alarms are enabled. */
+  alarmTopicRef?: string | Record<string, unknown>
   outputs: Record<string, { Value: unknown, Description: string }>
 }
 
@@ -300,6 +310,31 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
         Principal: { Service: 'cloudwatch.amazonaws.com' },
         Action: ['kms:Decrypt', 'kms:GenerateDataKey*'],
         Resource: '*',
+      })
+    }
+
+    if (options.allowEventBridgeKms) {
+      keyStatements.push({
+        Sid: 'AllowEventBridgePublishToSns',
+        Effect: 'Allow',
+        Principal: { Service: 'events.amazonaws.com' },
+        Action: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+        Resource: '*',
+      })
+    }
+
+    if (options.allowAwsConfigKms) {
+      keyStatements.push({
+        Sid: 'AllowAwsConfigUseKey',
+        Effect: 'Allow',
+        Principal: { Service: 'config.amazonaws.com' },
+        Action: ['kms:Decrypt', 'kms:GenerateDataKey*', 'kms:DescribeKey'],
+        Resource: '*',
+        Condition: {
+          StringEquals: {
+            'aws:SourceAccount': { Ref: 'AWS::AccountId' },
+          },
+        },
       })
     }
 
@@ -537,6 +572,7 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
 
   // 6. Alert channel (SNS topic) + CIS metric filters & alarms
   let alarmTopicId: string | undefined
+  let alarmTopicRef: string | Record<string, unknown> | undefined
 
   if (cisAlarms && logGroupId) {
     let alarmActionTarget: string | Record<string, unknown>
@@ -557,7 +593,10 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
         },
       }
 
-      const uniqueEmails = [...new Set((config.alarmEmails ?? []).map(email => email.trim()).filter(Boolean))]
+      const uniqueEmails = [...new Set([
+        ...(config.alarmEmails ?? []),
+        ...(options.extraAlarmEmails ?? []),
+      ].map(email => email.trim()).filter(Boolean))]
       for (const [index, email] of uniqueEmails.entries()) {
         const subId = generateLogicalId(`${slug}-${environment}-security-alarm-email-${index + 1}`)
         resources[subId] = {
@@ -570,6 +609,8 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
         }
       }
     }
+
+    alarmTopicRef = alarmActionTarget
 
     for (const def of CIS_CLOUDTRAIL_ALARMS) {
       const filterId = generateLogicalId(`${slug}-${environment}-cis-filter-${def.id}`)
@@ -650,6 +691,8 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
       trail: trailId,
       alarmTopic: alarmTopicId,
     },
+    kmsKeyRef,
+    alarmTopicRef,
     outputs,
   }
 }
