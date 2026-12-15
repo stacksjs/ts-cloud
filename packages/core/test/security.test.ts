@@ -309,6 +309,7 @@ describe('Security Module', () => {
       expect(updated.Properties.Rules?.[0].Statement.ManagedRuleGroupStatement?.Name).toBe(
         'AWSManagedRulesCommonRuleSet',
       )
+      expect(updated.Properties.Rules?.[0].OverrideAction).toEqual({ None: {} })
     })
 
     it('should support excluding rules from managed rule group', () => {

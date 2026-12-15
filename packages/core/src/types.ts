@@ -2697,9 +2697,20 @@ export interface WafConfig {
   rateLimit?: number
   /**
    * WAF rules to enable
-   * @example ['rateLimit', 'sqlInjection', 'xss']
+   * @example ['common', 'knownBadInputs', 'sqlInjection', 'rateLimit']
    */
   rules?: string[]
+  /**
+   * Rule action mode for managed rule groups: `'block'` enforces each group's
+   * default action (`OverrideAction: { None: {} }`); `'count'` logs matches
+   * without blocking (`OverrideAction: { Count: {} }`).
+   * @default 'block'
+   */
+  mode?: 'block' | 'count'
+  /**
+   * Sub-rules to exclude from `AWSManagedRulesCommonRuleSet`.
+   */
+  excludedRules?: string[]
 }
 
 export interface MonitoringConfig {
@@ -7839,12 +7850,30 @@ export interface LoadBalancerConfig {
   idleTimeout?: number
 
   /**
-   * Enable access logs
+   * Prevent accidental deletion of the load balancer (`deletion_protection.enabled`).
+   * @default false
    */
-  accessLogs?: {
+  deletionProtection?: boolean
+
+  /**
+   * Attach a regional AWS WAFv2 Web ACL directly to the Application Load Balancer
+   * (with `AWSManagedRulesCommonRuleSet` enabled by default).
+   * Pass `true` for the managed core rule set, `false` to opt out, or a config object.
+   */
+  waf?: boolean | WafConfig
+
+  /**
+   * Enable ALB access logs delivered to an S3 bucket (must use SSE-S3, because
+   * Elastic Load Balancing delivers access logs to SSE-S3 buckets only).
+   * Pass `true` to deliver to the stack's `logs` bucket (or a dedicated retained
+   * SSE-S3 bucket if no `storage.logs` bucket is declared), `false` to opt out,
+   * or an object to customize `bucket`, `prefix`, or `retain`.
+   */
+  accessLogs?: boolean | {
     enabled?: boolean
     bucket?: string
     prefix?: string
+    retain?: boolean
   }
 }
 

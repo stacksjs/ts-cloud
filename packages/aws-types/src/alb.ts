@@ -9,6 +9,10 @@ export interface ApplicationLoadBalancer extends CloudFormationResource {
     IpAddressType?: 'ipv4' | 'dualstack'
     Subnets?: string[]
     SecurityGroups?: string[]
+    LoadBalancerAttributes?: Array<{
+      Key: string
+      Value: string | Record<string, unknown>
+    }>
     Tags?: Array<{
       Key: string
       Value: string
