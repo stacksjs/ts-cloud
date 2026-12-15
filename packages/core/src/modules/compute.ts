@@ -3272,6 +3272,8 @@ ufw --force enable
     domain?: string
     userData?: string
     allowedPorts?: number[]
+    /** CIDR ranges allowed to reach SSH (port 22). When non-empty, port 22 opens strictly to these CIDRs instead of 0.0.0.0/0. */
+    sshCidrs?: string[]
     volumeSize?: number
     volumeType?: 'gp2' | 'gp3' | 'io1' | 'io2'
     /**
@@ -3314,6 +3316,7 @@ ufw --force enable
       domain,
       userData,
       allowedPorts = [22, 80, 443],
+      sshCidrs,
       volumeSize = 20,
       volumeType = 'gp3',
       permissions,
@@ -3325,19 +3328,43 @@ ufw --force enable
     const sgResourceName = generateResourceName({ slug, environment, resourceType: 'server-sg' })
     const securityGroupLogicalId = generateLogicalId(sgResourceName)
 
+    const ingressRules: Array<Record<string, unknown>> = []
+    for (const port of allowedPorts) {
+      if (port === 22 && sshCidrs && sshCidrs.length > 0)
+        continue
+      ingressRules.push({
+        IpProtocol: 'tcp',
+        FromPort: port,
+        ToPort: port,
+        CidrIp: '0.0.0.0/0',
+        Description: `Port ${port}`,
+      })
+    }
+    if (sshCidrs && sshCidrs.length > 0) {
+      const uniqueCidrs = [...new Set(sshCidrs.map(c => c.trim()).filter(Boolean))]
+      for (const cidr of uniqueCidrs) {
+        const isIpv4 = /^(?:\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/.test(cidr)
+        const isIpv6 = /^[\da-f:]+\/\d{1,3}$/i.test(cidr) && cidr.includes(':')
+        if (!isIpv4 && !isIpv6) {
+          throw new Error(`Invalid SSH CIDR ${JSON.stringify(cidr)}: expected an IPv4 or IPv6 CIDR range (e.g. 203.0.113.0/24).`)
+        }
+        ingressRules.push({
+          IpProtocol: 'tcp',
+          FromPort: 22,
+          ToPort: 22,
+          ...(isIpv6 ? { CidrIpv6: cidr } : { CidrIp: cidr }),
+          Description: `SSH from ${cidr}`,
+        })
+      }
+    }
+
     const securityGroup: EC2SecurityGroup = {
       Type: 'AWS::EC2::SecurityGroup',
       Properties: {
         GroupName: sgResourceName,
         GroupDescription: `Security group for ${slug} server`,
         VpcId: vpcId,
-        SecurityGroupIngress: allowedPorts.map((port) => ({
-          IpProtocol: 'tcp',
-          FromPort: port,
-          ToPort: port,
-          CidrIp: '0.0.0.0/0',
-          Description: `Port ${port}`,
-        })),
+        SecurityGroupIngress: ingressRules as any,
         SecurityGroupEgress: [
           {
             IpProtocol: '-1',

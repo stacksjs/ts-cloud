@@ -457,6 +457,23 @@ export interface EnvironmentConfig {
   app?: ServerlessAppConfig
 }
 
+export interface VpcFlowLogsConfig {
+  /** Enable VPC Flow Logs on the generated VPC. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Traffic to capture. Default `'ALL'` (CIS 3.9 / Security Hub EC2.6 accepts `'REJECT'` or `'ALL'`). */
+  trafficType?: 'ALL' | 'ACCEPT' | 'REJECT'
+  /** CloudWatch Logs log group name. Defaults to `/aws/vpc/flow-logs/<slug>-<environment>`. */
+  logGroupName?: string
+  /** CloudWatch Logs retention in days (valid AWS Logs retention value). Default `365`. */
+  logRetentionDays?: number
+  /** Existing customer-managed KMS key ARN encrypting the flow log group; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain the flow log group and any generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Maximum aggregation interval in seconds (`60` or `600`). Default `600`. */
+  maxAggregationInterval?: 60 | 600
+}
+
 /**
  * Network/VPC configuration
  */
@@ -468,6 +485,17 @@ export interface NetworkConfig {
     private?: number
   }
   natGateway?: boolean | 'single' | 'perAz'
+  /**
+   * VPC Flow Logs delivering to KMS-encrypted CloudWatch Logs (stacksjs/stacks#3621).
+   * Off by default; pass `true` or a config object to enable.
+   */
+  flowLogs?: boolean | VpcFlowLogsConfig
+  /**
+   * Create private subnets (with NAT egress by default) and place the app tier
+   * (ECS Fargate services, realtime, cache, search) and databases in them with
+   * `AssignPublicIp: 'DISABLED'` (stacksjs/stacks#3621).
+   */
+  privateSubnets?: boolean
 }
 
 /**
@@ -3499,6 +3527,10 @@ export interface ServerItemConfig {
    * @example 'us-east-1'
    */
   region?: string
+  /** Open port 22 (SSH) to 0.0.0.0/0. Default `false` (use SSM Session Manager or `sshCidrs`). */
+  allowSsh?: boolean
+  /** CIDR ranges allowed to reach SSH (port 22) on this server (stacksjs/stacks#3621). */
+  sshCidrs?: string[]
 
   /**
    * Server role type
@@ -4211,6 +4243,16 @@ export interface ComputeConfig {
    * Set to `true` only if you need traditional SSH access.
    */
   allowSsh?: boolean
+
+  /**
+   * CIDR ranges allowed to reach SSH (port 22) (stacksjs/stacks#3621).
+   *
+   * - On AWS, SSH stays closed by default (SSM is used). When `sshCidrs` is
+   *   set, port 22 opens strictly to these CIDRs instead of `0.0.0.0/0`.
+   * - On Hetzner, SSH rules on app, load balancer, and services firewalls
+   *   restrict port 22 strictly to these CIDRs instead of `0.0.0.0/0` and `::/0`.
+   */
+  sshCidrs?: string[]
 
   /**
    * What the server's role may reach in AWS: by default the app's own

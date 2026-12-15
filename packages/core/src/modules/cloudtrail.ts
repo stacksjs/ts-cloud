@@ -166,6 +166,8 @@ export interface BuildCloudTrailOptions {
   allowAwsConfigKms?: boolean
   /** Additional email addresses from sibling security modules (GuardDuty, AWS Config) subscribed to the shared alert topic. */
   extraAlarmEmails?: string[]
+  /** Additional CloudWatch Logs group ARNs (e.g. VPC Flow Logs) permitted to encrypt under this KMS key. */
+  extraLogGroupArns?: Array<Record<string, unknown>>
 }
 
 export interface BuiltCloudTrailStack {
@@ -282,7 +284,11 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
       },
     ]
 
-    if (cloudWatchLogs) {
+    if (cloudWatchLogs || (options.extraLogGroupArns && options.extraLogGroupArns.length > 0)) {
+      const logArns: Array<Record<string, unknown>> = [
+        ...(cloudWatchLogs ? [logGroupArnSub] : []),
+        ...(options.extraLogGroupArns ?? []),
+      ]
       keyStatements.push({
         Sid: 'AllowCloudWatchLogsUseKey',
         Effect: 'Allow',
@@ -297,7 +303,7 @@ export function buildCloudTrailStack(options: BuildCloudTrailOptions): BuiltClou
         Resource: '*',
         Condition: {
           ArnEquals: {
-            'kms:EncryptionContext:aws:logs:arn': logGroupArnSub,
+            'kms:EncryptionContext:aws:logs:arn': logArns.length === 1 ? logArns[0] : logArns,
           },
         },
       })
