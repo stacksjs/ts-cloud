@@ -1,3 +1,18 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.187...v0.16.188)
+
+## ✨ Features
+
+- **generator**: wire ALB WAFv2, access logs and deletion protection into stacks ([e214637](https://github.com/stacksjs/ts-cloud/commit/e214637)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3622](https://github.com/stacksjs/ts-cloud/issues/3622))
+- **aws**: add ALB hardening module for regional WAFv2 and ELB access logs ([f2dbdbd](https://github.com/stacksjs/ts-cloud/commit/f2dbdbd)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3622](https://github.com/stacksjs/ts-cloud/issues/3622))
+
+## 🔧 Chores
+
+- release v0.16.188 ([0fe1ba1](https://github.com/stacksjs/ts-cloud/commit/0fe1ba1)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _glennmichael123 <gtorregosa@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.186...v0.16.187)
 
 ## ✨ Features
