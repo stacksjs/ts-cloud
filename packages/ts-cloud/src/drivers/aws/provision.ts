@@ -82,7 +82,17 @@ export function awsComputeIngressRules(config: CloudConfig, environment?: string
   }
   open(80)
   open(443)
-  if (compute.allowSsh === true) open(22)
+  if (Array.isArray(compute.sshCidrs) && compute.sshCidrs.length > 0) {
+    const cidrs = [...new Set(compute.sshCidrs.map(c => c.trim()).filter(Boolean))]
+    for (const cidr of cidrs) {
+      if (!/^[\d.]+\/\d{1,2}$/.test(cidr) && !/^[\da-f:]+\/\d{1,3}$/i.test(cidr))
+        throw new Error(`compute.sshCidrs: ${cidr} is not a CIDR`)
+    }
+    if (cidrs.length > 0) open(22, cidrs)
+  }
+  else if (compute.allowSsh === true) {
+    open(22)
+  }
   if (!usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })) {
     for (const site of Object.values(config.sites || {})) {
       if (site && typeof site.port === 'number' && site.port !== 22) open(site.port)

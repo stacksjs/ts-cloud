@@ -401,10 +401,15 @@ describe('instance size and root disk', () => {
 describe('network access: ingress and Elastic IP', () => {
   const tsConfig = (compute: NonNullable<CloudConfig['infrastructure']>['compute'], sites?: CloudConfig['sites']): CloudConfig => ({ ...config(compute), sites })
 
-  it('opens only 80 and 443 by default, and SSH when asked', () => {
+  it('opens only 80 and 443 by default, SSH to world when allowSsh is true, or strictly to sshCidrs (stacksjs/stacks#3621)', () => {
     const ports = (rules: { port: number }[]) => rules.map(rule => rule.port).sort((a, b) => a - b)
     expect(ports(awsComputeIngressRules(tsConfig({})))).toEqual([80, 443])
     expect(awsComputeIngressRules(tsConfig({ allowSsh: true }))).toContainEqual({ port: 22, protocol: 'tcp', cidr: '0.0.0.0/0' })
+
+    const scoped = awsComputeIngressRules(tsConfig({ sshCidrs: ['198.51.100.7/32', '203.0.113.0/24'] }))
+    expect(scoped.filter(r => r.port === 22).map(r => r.cidr)).toEqual(['198.51.100.7/32', '203.0.113.0/24'])
+    expect(scoped.some(r => r.port === 22 && r.cidr === '0.0.0.0/0')).toBe(false)
+    expect(() => awsComputeIngressRules(tsConfig({ sshCidrs: ['not-a-cidr'] }))).toThrow(/not a CIDR/)
   })
 
   it('uses declared source ranges per port', () => {

@@ -28,7 +28,7 @@ import { ensureSshKey as registerSshKey } from './provision'
 import { planServerReverseDns } from './reverse-dns'
 import { generateUbuntuAppCloudInit, wrapCloudInitUserData } from './cloud-init'
 import { resolveHetznerApiToken, resolveHetznerImage, resolveHetznerSettings } from './config'
-import { buildHetznerFirewallRules } from './firewall-rules'
+import { buildHetznerFirewallRules, buildHetznerSshRule } from './firewall-rules'
 import { matchesTsCloudLabels, matchesTsCloudProject, resolveHetznerServerType, TS_CLOUD_LABEL_PREFIX, tsCloudLabels } from './instance-sizes'
 import { executeHetznerServerResize, planHetznerServerResize } from './resize'
 import { prepareHetznerResize, verifyHetznerResize } from './resize-remote'
@@ -270,8 +270,10 @@ export class HetznerDriver implements CloudDriver {
       labels,
       buildHetznerFirewallRules({
         // ts-cloud deploys over SSH (SCP + remote systemd setup), so SSH must be
-        // reachable. Only close it when the caller explicitly opts out.
+        // reachable. Restrict to `compute.sshCidrs` when provided, or close with
+        // `allowSsh: false`.
         allowSsh: compute.allowSsh !== false,
+        sshCidrs: compute.sshCidrs,
         sitePorts,
         // An SFTP server on the box is only reachable if its port is open.
         allowedPorts: [
@@ -463,16 +465,22 @@ export class HetznerDriver implements CloudDriver {
 
     // 2. Firewalls. App servers: SSH + 80/443. Services box: SSH + DB/cache/
     //    search reachable only from the private network range.
+    const fleetSshRule = buildHetznerSshRule({ allowSsh: compute.allowSsh !== false, sshCidrs: compute.sshCidrs })
     const { firewall: appFw } = await this.ensureFirewall(
       `${slug}-${environment}-app-fw`,
       tsCloudLabels(slug, environment, 'app'),
-      buildHetznerFirewallRules({ allowSsh: true, sitePorts: [], allowedPorts: compute.firewall?.allowedPorts }),
+      buildHetznerFirewallRules({
+        allowSsh: compute.allowSsh !== false,
+        sshCidrs: compute.sshCidrs,
+        sitePorts: [],
+        allowedPorts: compute.firewall?.allowedPorts,
+      }),
     )
     const { firewall: svcFw } = await this.ensureFirewall(
       `${slug}-${environment}-services-fw`,
       tsCloudLabels(slug, environment, 'services'),
       [
-        { direction: 'in', protocol: 'tcp', port: '22', source_ips: ['0.0.0.0/0', '::/0'] },
+        ...(fleetSshRule ? [fleetSshRule] : []),
         { direction: 'in', protocol: 'tcp', port: '3306', source_ips: [network.ip_range] },
         { direction: 'in', protocol: 'tcp', port: '5432', source_ips: [network.ip_range] },
         { direction: 'in', protocol: 'tcp', port: '6379', source_ips: [network.ip_range] },
@@ -711,11 +719,12 @@ export class HetznerDriver implements CloudDriver {
     //    anywhere (it's the public entry point). Services box (edge case):
     //    SSH + DB/cache/search reachable only from the private network.
     const sitePorts = this.collectUpstreamPorts(sites)
+    const bunFleetSshRule = buildHetznerSshRule({ allowSsh: compute.allowSsh !== false, sshCidrs: compute.sshCidrs })
     const { firewall: appFw } = await this.ensureFirewall(
       `${slug}-${environment}-app-fw`,
       tsCloudLabels(slug, environment, 'app'),
       [
-        { direction: 'in', protocol: 'tcp', port: '22', source_ips: ['0.0.0.0/0', '::/0'] },
+        ...(bunFleetSshRule ? [bunFleetSshRule] : []),
         ...sitePorts.map((port) => ({
           direction: 'in' as const,
           protocol: 'tcp' as const,
@@ -728,7 +737,12 @@ export class HetznerDriver implements CloudDriver {
     const { firewall: lbFw } = await this.ensureFirewall(
       `${slug}-${environment}-lb-fw`,
       tsCloudLabels(slug, environment, 'lb'),
-      buildHetznerFirewallRules({ allowSsh: true, sitePorts: [], allowedPorts: compute.firewall?.allowedPorts }),
+      buildHetznerFirewallRules({
+        allowSsh: compute.allowSsh !== false,
+        sshCidrs: compute.sshCidrs,
+        sitePorts: [],
+        allowedPorts: compute.firewall?.allowedPorts,
+      }),
     )
 
     // 3. Dedicated services box — edge case for a bun app that wants a shared
@@ -753,7 +767,7 @@ export class HetznerDriver implements CloudDriver {
         `${slug}-${environment}-services-fw`,
         tsCloudLabels(slug, environment, 'services'),
         [
-          { direction: 'in', protocol: 'tcp', port: '22', source_ips: ['0.0.0.0/0', '::/0'] },
+          ...(bunFleetSshRule ? [bunFleetSshRule] : []),
           { direction: 'in', protocol: 'tcp', port: '3306', source_ips: [network.ip_range] },
           { direction: 'in', protocol: 'tcp', port: '5432', source_ips: [network.ip_range] },
           { direction: 'in', protocol: 'tcp', port: '6379', source_ips: [network.ip_range] },
