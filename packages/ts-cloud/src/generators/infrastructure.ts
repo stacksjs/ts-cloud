@@ -2,9 +2,9 @@
  * Infrastructure Generator
  * Generates CloudFormation templates from cloud.config.ts using all Phase 2 modules
  */
-import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
+import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets, WafConfig } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, buildVpcFlowLogsStack, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, resolveVpcFlowLogGroupName, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, albAccessLogPolicyStatements, ApiGateway, assertOriginGroupMethods, backupStatements, buildAlbWafResources, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, buildVpcFlowLogsStack, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, normalizeAlbLogPrefix, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, resolveVpcFlowLogGroupName, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 /** What the app needs to reach a database the stack creates. */
 interface RelationalDatabase {
@@ -78,6 +78,9 @@ export class InfrastructureGenerator {
           : undefined,
         security: (this.config.infrastructure?.security || envInfra.security)
           ? { ...this.config.infrastructure?.security, ...envInfra.security }
+          : undefined,
+        loadBalancer: (this.config.infrastructure?.loadBalancer || envInfra.loadBalancer)
+          ? { ...this.config.infrastructure?.loadBalancer, ...envInfra.loadBalancer }
           : undefined,
       },
     }
@@ -476,6 +479,13 @@ export class InfrastructureGenerator {
       addBucketPolicyStatements(this.builder.getResources(), bucketLogicalId, storageConfig.policy ?? [], storagePolicyIds.get(bucketLogicalId))
     }
 
+    // ALB hardening (stacksjs/stacks#3622): deletion protection, access logs to
+    // an SSE-S3 bucket (reusing `storage.logs` when declared), and a regional
+    // AWS WAFv2 Web ACL with AWSManagedRulesCommonRuleSet. Runs before
+    // `requireTlsOnBuckets` so any logs bucket policy it writes gets the
+    // TLS-only statement merged into the same CloudFormation resource.
+    this.applyAlbHardening(slug, env, storagePolicyIds)
+
     // Every bucket in the stack refuses a request made without TLS. It runs
     // last, over whatever the steps above emitted, so a bucket added by any
     // of them is covered without its author having to remember.
@@ -507,6 +517,185 @@ export class InfrastructureGenerator {
    */
   getStorageFailoverReplicas(): StorageFailoverReplica[] {
     return [...this.storageFailoverReplicas]
+  }
+
+  /**
+   * Apply ALB deletion protection, access logs (SSE-S3 bucket + ELB delivery
+   * policy), and regional WAFv2 Web ACL association (stacksjs/stacks#3622) to
+   * any Application Load Balancer emitted by this stack.
+   */
+  private applyAlbHardening(
+    slug: string,
+    env: typeof this.environment,
+    storagePolicyIds: Map<string, string>,
+  ): void {
+    const resources = this.builder.getResources()
+    const albs = Object.entries(resources).filter(([, res]) => {
+      if (res.Type !== 'AWS::ElasticLoadBalancingV2::LoadBalancer') return false
+      const lbType = (res.Properties as { Type?: unknown } | undefined)?.Type
+      return lbType === undefined || lbType === 'application'
+    })
+    if (albs.length === 0) return
+
+    const lbConfig = this.mergedConfig.infrastructure?.loadBalancer
+    const securityWaf = this.mergedConfig.infrastructure?.security?.waf
+    const region = this.config.environments[this.environment]?.region || this.config.project.region || 'us-east-1'
+
+    const addAlbAttribute = (alb: any, key: string, value: unknown): void => {
+      const props = (alb.Properties ??= {})
+      const attrs: Array<{ Key: string, Value: unknown }> = Array.isArray(props.LoadBalancerAttributes)
+        ? props.LoadBalancerAttributes
+        : (props.LoadBalancerAttributes = [])
+      const existingIdx = attrs.findIndex(attr => attr.Key === key)
+      if (existingIdx >= 0) {
+        attrs[existingIdx] = { Key: key, Value: value }
+      } else {
+        attrs.push({ Key: key, Value: value })
+      }
+    }
+
+    const addAlbDependsOn = (alb: any, dep: string): void => {
+      if (!alb.DependsOn) {
+        alb.DependsOn = [dep]
+      } else if (typeof alb.DependsOn === 'string') {
+        if (alb.DependsOn !== dep) alb.DependsOn = [alb.DependsOn, dep]
+      } else if (Array.isArray(alb.DependsOn) && !alb.DependsOn.includes(dep)) {
+        alb.DependsOn.push(dep)
+      }
+    }
+
+    // 1. Deletion protection
+    if (lbConfig?.deletionProtection === true) {
+      for (const [, alb] of albs) {
+        addAlbAttribute(alb, 'deletion_protection.enabled', 'true')
+      }
+    }
+
+    // 2. Access logs to an SSE-S3 bucket
+    const accessLogsSetting = lbConfig?.accessLogs
+    const accessLogsEnabled = accessLogsSetting === true
+      || (typeof accessLogsSetting === 'object' && accessLogsSetting !== null && accessLogsSetting.enabled !== false)
+
+    if (accessLogsEnabled) {
+      const accessLogsObj = typeof accessLogsSetting === 'object' && accessLogsSetting !== null ? accessLogsSetting : {}
+      const prefix = normalizeAlbLogPrefix(accessLogsObj.prefix)
+      const storageEntries = Object.entries(this.mergedConfig.infrastructure?.storage ?? {})
+
+      let bucketRef: string | Record<string, unknown>
+      let dependsOnPolicyId: string | undefined
+
+      const matchingStorage = accessLogsObj.bucket
+        ? storageEntries.find(([name]) => name === accessLogsObj.bucket || this.storageBucketName(slug, env, name) === accessLogsObj.bucket)
+        : storageEntries.find(([name]) => name === 'logs')
+
+      if (matchingStorage) {
+        const [storageName, storageCfg] = matchingStorage
+        if (storageCfg.encryption === 'kms') {
+          throw new Error(
+            `infrastructure.loadBalancer.accessLogs: bucket "${storageName}" uses encryption: 'kms', but Elastic Load Balancing delivers access logs to SSE-S3 buckets only. Keep SSE-S3 (encryption: true) on the logs bucket.`,
+          )
+        }
+        const bucketLogicalId = this.storageBucketLogicalId(slug, env, storageName)
+        if (resources[bucketLogicalId]?.Type === 'AWS::S3::Bucket') {
+          const policyLogicalId = storagePolicyIds.get(bucketLogicalId) ?? this.storageBucketPolicyLogicalId(bucketLogicalId)
+          storagePolicyIds.set(bucketLogicalId, policyLogicalId)
+          addBucketPolicyStatements(
+            resources,
+            bucketLogicalId,
+            albAccessLogPolicyStatements({
+              bucketArn: { 'Fn::GetAtt': [bucketLogicalId, 'Arn'] },
+              region,
+              prefix,
+            }),
+            policyLogicalId,
+          )
+          bucketRef = { Ref: bucketLogicalId }
+          dependsOnPolicyId = policyLogicalId
+        } else {
+          bucketRef = this.storageBucketName(slug, env, storageName)
+        }
+      } else if (accessLogsObj.bucket) {
+        // External pre-existing S3 bucket name
+        bucketRef = accessLogsObj.bucket
+      } else {
+        // No `storage.logs` bucket declared: create a dedicated retained SSE-S3 bucket.
+        const { bucket, logicalId: albLogsBucketId } = Storage.createBucket({
+          slug,
+          name: 'alb-logs',
+          environment: env,
+          bucketName: `${slug}-${env}-alb-logs`,
+          encryption: true,
+          versioning: false,
+          retain: accessLogsObj.retain !== false,
+          public: false,
+        })
+        this.builder.addResource(albLogsBucketId, bucket)
+        const albLogsPolicyId = `${albLogsBucketId}Policy`
+        addBucketPolicyStatements(
+          resources,
+          albLogsBucketId,
+          albAccessLogPolicyStatements({
+            bucketArn: { 'Fn::GetAtt': [albLogsBucketId, 'Arn'] },
+            region,
+            prefix,
+          }),
+          albLogsPolicyId,
+        )
+        bucketRef = { Ref: albLogsBucketId }
+        dependsOnPolicyId = albLogsPolicyId
+      }
+
+      for (const [, alb] of albs) {
+        addAlbAttribute(alb, 'access_logs.s3.enabled', 'true')
+        addAlbAttribute(alb, 'access_logs.s3.bucket', bucketRef)
+        if (prefix) {
+          addAlbAttribute(alb, 'access_logs.s3.prefix', prefix)
+        }
+        if (dependsOnPolicyId) {
+          addAlbDependsOn(alb, dependsOnPolicyId)
+        }
+      }
+    }
+
+    // 3. Regional WAFv2 Web ACL attached directly to the ALB
+    const lbWaf = lbConfig?.waf
+    let resolvedWaf: WafConfig | undefined
+    if (lbWaf === false || (typeof lbWaf === 'object' && lbWaf !== null && lbWaf.enabled === false)) {
+      resolvedWaf = undefined
+    } else if (lbWaf === true) {
+      resolvedWaf = {}
+    } else if (typeof lbWaf === 'object' && lbWaf !== null) {
+      resolvedWaf = lbWaf
+    } else if (securityWaf?.enabled === true) {
+      resolvedWaf = securityWaf
+    }
+
+    if (resolvedWaf) {
+      const [primaryAlbId] = albs[0]!
+      const built = buildAlbWafResources({
+        slug,
+        environment: env,
+        albLogicalId: primaryAlbId,
+        config: resolvedWaf,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      for (let i = 1; i < albs.length; i++) {
+        const [extraAlbId] = albs[i]!
+        this.builder.addResource(`${built.logicalIds.webAcl}Association${i + 1}`, {
+          Type: 'AWS::WAFv2::WebACLAssociation',
+          Properties: {
+            ResourceArn: { Ref: extraAlbId },
+            WebACLArn: { 'Fn::GetAtt': [built.logicalIds.webAcl, 'Arn'] },
+          },
+          DependsOn: [built.logicalIds.webAcl, extraAlbId],
+        } as any)
+      }
+    }
   }
 
   /**
