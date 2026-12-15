@@ -4,7 +4,7 @@
  */
 import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, ApiGateway, assertOriginGroupMethods, backupStatements, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, buildVpcFlowLogsStack, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, resolveVpcFlowLogGroupName, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
 
 /** What the app needs to reach a database the stack creates. */
 interface RelationalDatabase {
@@ -73,6 +73,9 @@ export class InfrastructureGenerator {
         email: { ...this.config.infrastructure?.email, ...envInfra.email },
         search: { ...this.config.infrastructure?.search, ...envInfra.search },
         ai: { ...this.config.infrastructure?.ai, ...envInfra.ai },
+        network: (this.config.infrastructure?.network || envInfra.network)
+          ? { ...this.config.infrastructure?.network, ...envInfra.network }
+          : undefined,
         security: (this.config.infrastructure?.security || envInfra.security)
           ? { ...this.config.infrastructure?.security, ...envInfra.security }
           : undefined,
@@ -609,32 +612,43 @@ export class InfrastructureGenerator {
         },
       } as any)
     }
+
+    if (this.usesPrivateAppSubnets()) {
+      const natMode = networkConfig?.natGateway ?? 'single'
+      this.ensurePrivateSubnets(slug, env, natMode, attachId)
+    }
+  }
+
+  /** Whether app-tier workloads (ECS, realtime, cache, EFS) should run in private subnets. */
+  private usesPrivateAppSubnets(): boolean {
+    return this.mergedConfig.infrastructure?.network?.privateSubnets === true
+  }
+
+  /** Subnets for app-tier workloads (private when `network.privateSubnets` is enabled, else public). */
+  private appTierSubnets(): Array<{ Ref: string }> {
+    return this.usesPrivateAppSubnets()
+      ? [{ Ref: 'PrivateSubnet1' }, { Ref: 'PrivateSubnet2' }]
+      : [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }]
   }
 
   /**
-   * Two private subnets in two availability zones for the stack's databases,
-   * and the RDS subnet group over them. Their route table holds only the
-   * VPC's own route, so nothing in them reaches the internet or is reached
-   * from it. Made once and shared by every database of the stack.
+   * Ensure two private subnets (`PrivateSubnet1`, `PrivateSubnet2`) exist in
+   * two availability zones, optionally routed to the internet through a single
+   * or per-AZ NAT Gateway for outbound app-tier traffic (ECR, AWS APIs, etc.).
+   * Idempotent: shared cleanly between app-tier workloads and RDS databases.
    */
-  private generateDatabaseSubnetGroup(slug: string, env: typeof this.environment): string {
-    const groupId = `${slug}${env}DatabaseSubnetGroup`.replace(/[^a-zA-Z0-9]/g, '')
-    if (this.builder.hasResource(groupId)) return groupId
+  private ensurePrivateSubnets(
+    slug: string,
+    env: typeof this.environment,
+    natMode: boolean | 'single' | 'perAz',
+    igwAttachId?: string,
+  ): void {
+    if (this.builder.hasResource('PrivateSubnet1')) return
 
     const region = this.mergedConfig.environments[env]?.region || this.mergedConfig.project.region || 'us-east-1'
-    const routeTableId = `${slug}${env}PrivateRT`.replace(/[^a-zA-Z0-9]/g, '')
-    this.builder.addResource(routeTableId, {
-      Type: 'AWS::EC2::RouteTable',
-      Properties: {
-        VpcId: { Ref: 'VPC' },
-        Tags: [
-          { Key: 'Name', Value: `${slug}-${env}-private-rt` },
-          { Key: 'Environment', Value: env },
-        ],
-      },
-    } as any)
-
     const azSuffixes = ['a', 'b']
+    const resolvedAttachId = igwAttachId || `${slug}${env}IGWAttach`.replace(/[^a-zA-Z0-9]/g, '')
+
     for (let i = 0; i < 2; i++) {
       const subnetLogicalId = `PrivateSubnet${i + 1}`
       this.builder.addResource(subnetLogicalId, {
@@ -651,7 +665,126 @@ export class InfrastructureGenerator {
           ],
         },
       } as any)
+    }
 
+    if (natMode === 'perAz') {
+      for (let i = 0; i < 2; i++) {
+        const idx = i + 1
+        const eipId = `${slug}${env}NatEIP${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const natId = `${slug}${env}NatGateway${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const rtId = `${slug}${env}PrivateRT${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const routeId = `${slug}${env}PrivateRoute${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+
+        this.builder.addResource(eipId, {
+          Type: 'AWS::EC2::EIP',
+          DependsOn: resolvedAttachId,
+          Properties: {
+            Domain: 'vpc',
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-nat-eip-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(natId, {
+          Type: 'AWS::EC2::NatGateway',
+          DependsOn: resolvedAttachId,
+          Properties: {
+            AllocationId: { 'Fn::GetAtt': [eipId, 'AllocationId'] },
+            SubnetId: { Ref: `PublicSubnet${idx}` },
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-nat-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(rtId, {
+          Type: 'AWS::EC2::RouteTable',
+          Properties: {
+            VpcId: { Ref: 'VPC' },
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-private-rt-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(routeId, {
+          Type: 'AWS::EC2::Route',
+          Properties: {
+            RouteTableId: { Ref: rtId },
+            DestinationCidrBlock: '0.0.0.0/0',
+            NatGatewayId: { Ref: natId },
+          },
+        } as any)
+
+        this.builder.addResource(`PrivateSubnet${idx}RTAssoc`, {
+          Type: 'AWS::EC2::SubnetRouteTableAssociation',
+          Properties: {
+            SubnetId: { Ref: `PrivateSubnet${idx}` },
+            RouteTableId: { Ref: rtId },
+          },
+        } as any)
+      }
+      return
+    }
+
+    const routeTableId = `${slug}${env}PrivateRT`.replace(/[^a-zA-Z0-9]/g, '')
+    this.builder.addResource(routeTableId, {
+      Type: 'AWS::EC2::RouteTable',
+      Properties: {
+        VpcId: { Ref: 'VPC' },
+        Tags: [
+          { Key: 'Name', Value: `${slug}-${env}-private-rt` },
+          { Key: 'Environment', Value: env },
+        ],
+      },
+    } as any)
+
+    if (natMode === true || natMode === 'single') {
+      const eipId = `${slug}${env}NatEIP`.replace(/[^a-zA-Z0-9]/g, '')
+      const natId = `${slug}${env}NatGateway`.replace(/[^a-zA-Z0-9]/g, '')
+      const routeId = `${slug}${env}PrivateRoute`.replace(/[^a-zA-Z0-9]/g, '')
+
+      this.builder.addResource(eipId, {
+        Type: 'AWS::EC2::EIP',
+        DependsOn: resolvedAttachId,
+        Properties: {
+          Domain: 'vpc',
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-nat-eip` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+
+      this.builder.addResource(natId, {
+        Type: 'AWS::EC2::NatGateway',
+        DependsOn: resolvedAttachId,
+        Properties: {
+          AllocationId: { 'Fn::GetAtt': [eipId, 'AllocationId'] },
+          SubnetId: { Ref: 'PublicSubnet1' },
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-nat` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+
+      this.builder.addResource(routeId, {
+        Type: 'AWS::EC2::Route',
+        Properties: {
+          RouteTableId: { Ref: routeTableId },
+          DestinationCidrBlock: '0.0.0.0/0',
+          NatGatewayId: { Ref: natId },
+        },
+      } as any)
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const subnetLogicalId = `PrivateSubnet${i + 1}`
       this.builder.addResource(`${subnetLogicalId}RTAssoc`, {
         Type: 'AWS::EC2::SubnetRouteTableAssociation',
         Properties: {
@@ -660,6 +793,19 @@ export class InfrastructureGenerator {
         },
       } as any)
     }
+  }
+
+  /**
+   * Two private subnets in two availability zones for the stack's databases,
+   * and the RDS subnet group over them. Reuses `PrivateSubnet1` and
+   * `PrivateSubnet2` when already created for private app-tier networking;
+   * otherwise creates isolated private subnets with no internet route.
+   */
+  private generateDatabaseSubnetGroup(slug: string, env: typeof this.environment): string {
+    const groupId = `${slug}${env}DatabaseSubnetGroup`.replace(/[^a-zA-Z0-9]/g, '')
+    if (this.builder.hasResource(groupId)) return groupId
+
+    this.ensurePrivateSubnets(slug, env, false)
 
     this.builder.addResource(groupId, {
       Type: 'AWS::RDS::DBSubnetGroup',
@@ -1282,9 +1428,9 @@ export class InfrastructureGenerator {
             LaunchType: 'FARGATE',
             NetworkConfiguration: {
               AwsvpcConfiguration: {
-                AssignPublicIp: 'ENABLED',
+                AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
                 SecurityGroups: [{ Ref: ecsSgId }],
-                Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+                Subnets: this.appTierSubnets(),
               },
             },
             LoadBalancers: [
@@ -1415,9 +1561,9 @@ export class InfrastructureGenerator {
             LaunchType: 'FARGATE',
             NetworkConfiguration: {
               AwsvpcConfiguration: {
-                AssignPublicIp: 'ENABLED',
+                AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
                 SecurityGroups: [{ Ref: ecsSgId }],
-                Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+                Subnets: this.appTierSubnets(),
               },
             },
             Tags: [
@@ -1542,10 +1688,15 @@ export class InfrastructureGenerator {
 
       const subnetId = serverConfig.subnet || ({ Ref: 'PublicSubnet1' } as unknown as string)
 
-      // Determine allowed ports — add SMTP/IMAP ports when email server is enabled
+      // Determine allowed ports — add SMTP/IMAP ports when email server is enabled.
+      // SSH (port 22) is closed by default (SSM Session Manager is used); open only
+      // to explicit `sshCidrs`, or to 0.0.0.0/0 when `allowSsh: true` is opted in.
       const emailConfig = this.mergedConfig.infrastructure?.email
       const emailServerEnabled = !!emailConfig?.server?.enabled
-      const ports = [22, 80, 443, this.resolveApiOriginPort()]
+      const serverSshCidrs = serverConfig.sshCidrs ?? this.mergedConfig.infrastructure?.compute?.sshCidrs
+      const hasSshCidrs = Array.isArray(serverSshCidrs) && serverSshCidrs.length > 0
+      const openWorldSsh = serverConfig.allowSsh === true && !hasSshCidrs
+      const ports = [...(openWorldSsh ? [22] : []), 80, 443, this.resolveApiOriginPort()]
       if (emailServerEnabled) {
         ports.push(25, 465, 587, 143, 993)
       }
@@ -1557,12 +1708,13 @@ export class InfrastructureGenerator {
         vpcId,
         subnetId,
         instanceType: resolvedInstanceType,
-        keyName: serverConfig.keyName || `${slug}-${env}`,
+        keyName: serverConfig.keyName || ((hasSshCidrs || openWorldSsh) ? `${slug}-${env}` : undefined),
         domain: serverConfig.domain,
         userData,
         volumeSize: serverConfig.diskSize || 20,
         imageId: serverConfig.image,
         allowedPorts: ports,
+        sshCidrs: hasSshCidrs ? serverSshCidrs : undefined,
         permissions: this.appPermissions(slug, env, serverConfig.permissions, `infrastructure.servers.${name}.permissions`),
       })
 
@@ -1691,6 +1843,9 @@ export class InfrastructureGenerator {
 
     const permissions = this.appPermissions(slug, env, compute.permissions, 'infrastructure.compute.permissions')
 
+    const hasComputeSshCidrs = Array.isArray(compute.sshCidrs) && compute.sshCidrs.length > 0
+    const openComputeWorldSsh = compute.allowSsh === true && !hasComputeSshCidrs
+
     // Create EC2 + IAM + SG + EIP via the existing helper
     const stack = Compute.createServerModeStack({
       slug: `${slug}-app`,
@@ -1701,14 +1856,16 @@ export class InfrastructureGenerator {
       // Only attach a key pair when SSH is opted in — otherwise CloudFormation
       // rejects the launch because the named key pair doesn't exist (and
       // wouldn't be reachable anyway with port 22 closed).
-      keyName: compute.allowSsh ? `${slug}-${env}` : undefined,
+      keyName: (hasComputeSshCidrs || openComputeWorldSsh) ? `${slug}-${env}` : undefined,
       domain,
       userData,
       volumeSize: compute.disk?.size || 20,
       imageId: compute.image,
       // SSH (port 22) is closed by default — deploys go through SSM Run Command
-      // and shell access is via SSM Session Manager. Opt in with `compute.allowSsh: true`.
-      allowedPorts: [...(compute.allowSsh ? [22] : []), 80, 443, apiOriginPort, ...sitePorts],
+      // and shell access is via SSM Session Manager. Use `compute.sshCidrs` to
+      // allow specific CIDRs, or `compute.allowSsh: true` for world access.
+      allowedPorts: [...(openComputeWorldSsh ? [22] : []), 80, 443, apiOriginPort, ...sitePorts],
+      sshCidrs: hasComputeSshCidrs ? compute.sshCidrs : undefined,
       permissions: {
         ...permissions,
         // Scheduled backups that use the server's own credentials write
@@ -2953,11 +3110,13 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       }
     }
 
-    // CloudTrail, GuardDuty, and AWS Config security stacks (stacksjs/stacks#3619, #3620)
+    // CloudTrail, GuardDuty, AWS Config, and VPC Flow Logs security stacks (stacksjs/stacks#3619, #3620, #3621)
     const securityConfig = this.mergedConfig.infrastructure?.security
+    const networkConfig = this.mergedConfig.infrastructure?.network
     const cloudtrailSetting = securityConfig?.cloudtrail
     const guardDutySetting = securityConfig?.guardDuty
     const awsConfigSetting = securityConfig?.awsConfig
+    const flowLogsSetting = networkConfig?.flowLogs
 
     const cloudtrailConfig = cloudtrailSetting === true
       ? {}
@@ -2974,14 +3133,31 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       : (typeof awsConfigSetting === 'object' && awsConfigSetting !== null && awsConfigSetting.enabled !== false)
           ? awsConfigSetting
           : undefined
+    const flowLogsConfig = flowLogsSetting === true
+      ? {}
+      : (typeof flowLogsSetting === 'object' && flowLogsSetting !== null && flowLogsSetting.enabled !== false)
+          ? flowLogsSetting
+          : undefined
+
+    const hasOrWillHaveVpc = Boolean(
+      this.builder.hasResource('VPC')
+      || this.mergedConfig.infrastructure?.cache
+      || this.mergedConfig.infrastructure?.fileSystem
+      || this.mergedConfig.infrastructure?.search,
+    )
+    if (flowLogsConfig && hasOrWillHaveVpc) {
+      this.generateNetworkInfrastructure(slug, env)
+    }
 
     const cloudtrailEnabled = cloudtrailConfig !== undefined
     const guardDutyEnabled = guardDutyConfig !== undefined
     const awsConfigEnabled = awsConfigConfig !== undefined
+    const flowLogsEnabled = Boolean(flowLogsConfig && this.builder.hasResource('VPC'))
 
     const guardDutyUsesSharedTopic = Boolean(guardDutyEnabled && !guardDutyConfig?.alarmTopicArn)
     const awsConfigUsesSharedTopic = Boolean(awsConfigEnabled && !awsConfigConfig?.alarmTopicArn)
     const awsConfigUsesSharedKms = Boolean(awsConfigEnabled && !awsConfigConfig?.kmsKeyArn)
+    const flowLogsUsesSharedKms = Boolean(flowLogsEnabled && !flowLogsConfig?.kmsKeyArn)
 
     let sharedKmsKeyRef: string | Record<string, unknown> | undefined
     let sharedAlarmTopicRef: string | Record<string, unknown> | undefined
@@ -2995,6 +3171,14 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       if (awsConfigUsesSharedTopic && awsConfigConfig?.alarmEmails)
         extraAlarmEmails.push(...awsConfigConfig.alarmEmails)
 
+      const extraLogGroupArns: Array<Record<string, unknown>> = []
+      if (flowLogsUsesSharedKms && flowLogsConfig && !cloudtrailConfig.kmsKeyArn) {
+        const flowLogGroupName = resolveVpcFlowLogGroupName(slug, env, flowLogsConfig)
+        extraLogGroupArns.push({
+          'Fn::Sub': `arn:\${AWS::Partition}:logs:\${AWS::Region}:\${AWS::AccountId}:log-group:${flowLogGroupName}`,
+        })
+      }
+
       const built = buildCloudTrailStack({
         slug,
         environment: env,
@@ -3002,6 +3186,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
         allowEventBridgeKms: Boolean((guardDutyUsesSharedTopic || awsConfigUsesSharedTopic) && !cloudtrailConfig.alarmTopicArn),
         allowAwsConfigKms: Boolean(awsConfigUsesSharedKms && !cloudtrailConfig.kmsKeyArn),
         extraAlarmEmails,
+        extraLogGroupArns,
       })
       for (const [logicalId, resource] of Object.entries(built.resources)) {
         this.builder.addResource(logicalId, resource)
@@ -3063,6 +3248,22 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       }
     }
 
+    if (flowLogsEnabled && flowLogsConfig) {
+      const built = buildVpcFlowLogsStack({
+        slug,
+        environment: env,
+        vpcLogicalId: 'VPC',
+        config: flowLogsConfig,
+        sharedKmsKeyRef: cloudtrailEnabled ? sharedKmsKeyRef : undefined,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+    }
+
     // Cache (ElastiCache Redis/Memcached)
     const cacheConfig = this.mergedConfig.infrastructure?.cache
     if (cacheConfig) {
@@ -3085,7 +3286,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           transitEncryption: true,
           snapshotRetentionDays: redisConfig.snapshotRetentionLimit || 7,
           snapshotWindow: redisConfig.snapshotWindow,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
         })
 
         this.builder.addResource(logicalId, replicationGroup)
@@ -3111,7 +3312,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           nodeType: mcConfig.nodeType || cacheConfig.nodeType || 'cache.t3.micro',
           engineVersion: mcConfig.engineVersion || '1.6.22',
           numCacheNodes: mcConfig.numCacheNodes || 2,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
         })
 
         this.builder.addResource(logicalId, cluster)
@@ -3351,7 +3552,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
         const { mountTargets, logicalIds: mtLogicalIds } = FileSystem.createMultiAzMountTargets(fsLogicalId, {
           slug: `${slug}-${name}`,
           environment: env,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
           securityGroupId: { Ref: sgLogicalId } as unknown as string,
         })
 
@@ -4298,9 +4499,9 @@ catch (error) {
         LaunchType: 'FARGATE',
         NetworkConfiguration: {
           AwsvpcConfiguration: {
-            AssignPublicIp: 'ENABLED',
+            AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
             SecurityGroups: [{ Ref: sgId }],
-            Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+            Subnets: this.appTierSubnets(),
           },
         },
         HealthCheckGracePeriodSeconds: 60,
