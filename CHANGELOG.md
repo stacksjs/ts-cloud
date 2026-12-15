@@ -1,3 +1,19 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.186...v0.16.187)
+
+## ✨ Features
+
+- **drivers**: restrict Hetzner and AWS SSH firewall rules to configured sshCidrs ([37102f1](https://github.com/stacksjs/ts-cloud/commit/37102f1)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+- **generator**: add private app subnets, VPC flow logs, and closed/CIDR SSH ([5612dfe](https://github.com/stacksjs/ts-cloud/commit/5612dfe)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+- **aws**: add VPC flow logs module and CIDR-scoped SSH support ([b9e4f6c](https://github.com/stacksjs/ts-cloud/commit/b9e4f6c)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+
+## 🔧 Chores
+
+- release v0.16.187 ([bb207c3](https://github.com/stacksjs/ts-cloud/commit/bb207c3)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _glennmichael123 <gtorregosa@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.185...v0.16.186)
 
 ## ✨ Features
