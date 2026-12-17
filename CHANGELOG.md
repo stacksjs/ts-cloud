@@ -1,3 +1,13 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.1...v0.17.2)
+
+## ✨ Features
+
+- **zig-search**: add kernel/NVMe tuning, multi-cloud BYOC profiles, replica sync, idle-IO snapshots, firewall and IAM generator ([e8062e0](https://github.com/stacksjs/ts-cloud/commit/e8062e0)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.0...v0.17.1)
 
 ## ✨ Features
