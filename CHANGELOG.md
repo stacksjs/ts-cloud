@@ -1,3 +1,13 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.2...v0.17.3)
+
+## 🐛 Bug Fixes
+
+- **pantry**: register zigSearch in PANTRY_PACKAGES as github.com/zig-utils/zig-search ([33cc252](https://github.com/stacksjs/ts-cloud/commit/33cc252)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.1...v0.17.2)
 
 ## ✨ Features
