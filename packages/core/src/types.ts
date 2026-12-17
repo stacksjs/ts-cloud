@@ -5298,6 +5298,41 @@ export interface TypesenseServiceConfig {
   tenantOwned?: boolean
 }
 
+export interface ZigSearchServiceConfig {
+  /** Pinned zig-search release installed via Pantry. Defaults to '1.0.0'. */
+  version?: string
+  /** Private admin key: 32-256 URL-safe characters. Kept in root-only EnvironmentFile (`ZIG_SEARCH_ADMIN_KEY`). */
+  apiKey: string
+  /** Loopback by default; a dedicated or services node binds to its private/cluster IP. */
+  bindAddress?: string
+  /** HTTP port. Defaults to 8108. */
+  port?: number
+  /** Absolute data directory. Defaults to `/var/lib/ts-cloud-zig-search`. */
+  dataDir?: string
+  /** Worker threads (`--threads`). */
+  threads?: number
+  /** Result cache size in MiB (`--cache-mb`). Defaults to 64. */
+  cacheMb?: number
+  /** Default search timeout in ms (`--timeout-ms`). Defaults to 1000. */
+  timeoutMs?: number
+  /** Disable fsync on writes (`--no-sync`). Default false (durable). */
+  noSync?: boolean
+  /** systemd `MemoryMax` ceiling (e.g. `'4G'`). */
+  memoryMax?: string
+  /** systemd `MemoryHigh` reclaim threshold (e.g. `'3G'`). */
+  memoryHigh?: string
+  /** systemd `CPUQuota` (e.g. `'400%'`). */
+  cpuQuota?: string
+  /** Seconds to wait for authenticated `/health` + `/v1/collections` readiness. Defaults to 30. */
+  readyTimeoutSeconds?: number
+  /** Optional TLS hostname for dedicated clusters (e.g. `c-abc123.clusters.searchhq.org`). */
+  tlsDomain?: string
+  /** Optional primary node URL when running as a read replica. */
+  replicaOf?: string
+  /** Attached tenant ownership flag (mirrors Typesense `tenantOwned`). */
+  tenantOwned?: boolean
+}
+
 /**
  * On-box Guardian anti-malware daemon (`zavd`). See {@link ComputeServicesConfig.guardian}.
  */
@@ -5354,6 +5389,8 @@ export interface ComputeServicesConfig {
   meilisearch?: boolean | { version?: string }
   /** Persistent authenticated search, with no development/default administrator key. */
   typesense?: false | TypesenseServiceConfig
+  /** Persistent on-disk full-text & vector search engine (`zig-search`). */
+  zigSearch?: false | ZigSearchServiceConfig
   /**
    * Provision the **Guardian** anti-malware daemon (`zavd`) on this box with a
    * small `MemoryMax` ceiling, an out-of-process signature update timer, and a

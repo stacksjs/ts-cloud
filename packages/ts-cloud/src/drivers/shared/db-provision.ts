@@ -17,6 +17,7 @@ import { buildMailProvisionScript } from './mail-provision'
 import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
 import { buildVitessProvisionScript } from './vitess-provision'
 import { buildTypesenseProvisionScript } from './typesense-provision'
+import { buildZigSearchProvisionScript } from './zigsearch-provision'
 import { buildGuardianProvisionScript } from './guardian-provision'
 
 /**
@@ -315,8 +316,9 @@ export function buildServicesProvisionScript(
   // in production and in a preview — see `resolveMailService`.
   const mail = options.mail ? buildMailProvisionScript(options.mail) : []
   const typesense = buildTypesenseProvisionScript(services.typesense, options)
+  const zigSearch = buildZigSearchProvisionScript(services.zigSearch, options)
   const guardian = buildGuardianProvisionScript(services.guardian)
-  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense, ...guardian]
+  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense, ...zigSearch, ...guardian]
   return [
     ...(enabled(services.postgres) ? buildPostgresMajorGuardScript(managedPostgresVersion(services)) : []),
     ...buildPantryInstallScript(plan.packages),
@@ -325,6 +327,7 @@ export function buildServicesProvisionScript(
     ...vitess,
     ...mail,
     ...typesense,
+    ...zigSearch,
     ...guardian,
   ]
 }
