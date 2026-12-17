@@ -1,3 +1,13 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.0...v0.17.1)
+
+## ✨ Features
+
+- **managed-services**: add zigSearch systemd provisioning and dedicated cluster lifecycle plans ([7c3832a](https://github.com/stacksjs/ts-cloud/commit/7c3832a)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.188...v0.17.0)
 
 ## ✨ Features
