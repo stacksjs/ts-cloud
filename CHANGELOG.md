@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.188...v0.17.0)
+
+## ✨ Features
+
+- **gcp,monitoring,storage,cdn**: add native GCP clients, multi-cloud monitor, unified storage adapter, and CDN purge ([ad2f140](https://github.com/stacksjs/ts-cloud/commit/ad2f140)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.0 ([aad505d](https://github.com/stacksjs/ts-cloud/commit/aad505d)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.187...v0.16.188)
 
 ## ✨ Features
