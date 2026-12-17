@@ -5298,6 +5298,30 @@ export interface TypesenseServiceConfig {
   tenantOwned?: boolean
 }
 
+export interface ZigSearchBackupConfig {
+  /** S3 / GCS / Spaces / R2 bucket name holding content-addressed segment snapshots. */
+  bucket: string
+  /** Key prefix inside the bucket (e.g. `clusters/prod-eu`). */
+  prefix?: string
+  /** Optional custom S3-compatible endpoint (Hetzner Object Storage, R2, DO Spaces). */
+  endpoint?: string
+  /** Cloud region for the snapshot bucket. */
+  region?: string
+  /** systemd OnCalendar schedule (e.g. `'*-*-* 03:00:00'` or `'hourly'`). Defaults to `'hourly'`. */
+  schedule?: string
+  /** Days to retain daily snapshots. Defaults to 14. */
+  retentionDays?: number
+}
+
+export interface ZigSearchFirewallConfig {
+  /** Private VPC / WireGuard CIDR allowed to reach replication (8108) and metrics. Defaults to `'10.0.0.0/8'`. */
+  privateCidr?: string
+  /** Restrict SSH (22/tcp) to a bastion/control-plane CIDR; omit or `'none'` to disable public SSH (e.g. AWS SSM). */
+  sshCidr?: string
+  /** Open 80/tcp + 443/tcp+udp publicly for TLS search traffic. Defaults to true. */
+  allowPublicHttp?: boolean
+}
+
 export interface ZigSearchServiceConfig {
   /** Pinned zig-search release installed via Pantry. Defaults to '1.0.0'. */
   version?: string
@@ -5327,8 +5351,22 @@ export interface ZigSearchServiceConfig {
   readyTimeoutSeconds?: number
   /** Optional TLS hostname for dedicated clusters (e.g. `c-abc123.clusters.searchhq.org`). */
   tlsDomain?: string
-  /** Optional primary node URL when running as a read replica. */
+  /** Reverse proxy terminating TLS on dedicated nodes (`'rpx'` or `'caddy'`). Defaults to `'caddy'`. */
+  proxyEngine?: 'rpx' | 'caddy'
+  /** Optional primary node URL (over private VPC/WireGuard) when running as a read replica. */
   replicaOf?: string
+  /** Segment-shipping poll interval in seconds when `replicaOf` is set. Defaults to 5. */
+  replicaSyncIntervalSeconds?: number
+  /** Apply Linux kernel, mmap, THP, NVMe and BBR TCP tuning (`/etc/sysctl.d/99-zig-search.conf`). */
+  tuneKernel?: boolean
+  /** Optional raw NVMe/EBS block device (e.g. `/dev/nvme1n1`) to format XFS (`noatime`) and mount at `dataDir`. */
+  nvmeDevice?: string
+  /** Private VPC / WireGuard CIDR allowed to scrape `/metrics` and pull segment manifests. */
+  privateCidr?: string
+  /** Configure default-deny host firewall rules (UFW/nftables). */
+  firewall?: boolean | ZigSearchFirewallConfig
+  /** Automated zero-copy hard-link snapshots uploaded at idle I/O priority to object storage. */
+  backup?: ZigSearchBackupConfig
   /** Attached tenant ownership flag (mirrors Typesense `tenantOwned`). */
   tenantOwned?: boolean
 }

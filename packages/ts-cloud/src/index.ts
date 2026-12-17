@@ -640,3 +640,34 @@ export * from './gcp'
 export * from './monitoring'
 export * from './object-storage'
 export * from './cdn'
+
+// zig-search optimized node provisioning, multi-cloud BYOC cluster lifecycle, kernel/NVMe tuning & IAM
+export {
+  ZIG_SEARCH_CLOUD_CATALOG,
+  ZIG_SEARCH_DEFAULT_DATA_DIR,
+  ZIG_SEARCH_OWNER_FILE,
+  ZIG_SEARCH_SYSCTL_PROFILE,
+  buildZigSearchBackupScript,
+  buildZigSearchEnv,
+  buildZigSearchFirewallScript,
+  buildZigSearchKernelTuningScript,
+  buildZigSearchProvisionScript,
+  buildZigSearchProxyScript,
+  buildZigSearchReplicaSyncScript,
+  generateZigSearchIamPolicy,
+  planZigSearchCluster,
+  resolveZigSearch,
+  resolveZigSearchBackupTarget,
+} from './drivers/shared/zigsearch-provision'
+export type {
+  ResolvedZigSearch,
+  ZigSearchCloudProvider,
+  ZigSearchClusterNodePlan,
+  ZigSearchClusterPlan,
+  ZigSearchClusterSize,
+  ZigSearchClusterSpec,
+  ZigSearchIamPolicy,
+  ZigSearchProviderCatalog,
+  ZigSearchProviderInstanceProfile,
+  ZigSearchProvisionOptions,
+} from './drivers/shared/zigsearch-provision'
