@@ -53,6 +53,9 @@ describe('managedServices.zigSearch provisioning', () => {
     }, { bindPrivate: true, volumeMounts: ['/mnt/data'] }).join('\n')
 
     expect(script).toContain('github.com/zig-utils/zig-search@1.0.0')
+    expect(script).toContain('caddyserver.com')
+    expect(script).toContain('aws.amazon.com/cli')
+    expect(script).toContain('export PATH="/opt/pantry/pantry/.bin:$PATH"')
     expect(script).toContain('ZIG_SEARCH_ADMIN_KEY=')
     expect(script).toContain('EnvironmentFile=/etc/ts-cloud/zig-search.env')
     expect(script).toContain('mountpoint -q \'/mnt/data\'')

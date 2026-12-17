@@ -4,6 +4,7 @@ import type {
   ZigSearchServiceConfig,
 } from '@ts-cloud/core'
 import { isIP } from 'node:net'
+import type { PantrySpec } from './package-manager'
 import { buildPantryInstallScript, PANTRY_PACKAGES } from './package-manager'
 
 export const ZIG_SEARCH_DEFAULT_DATA_DIR = '/var/lib/ts-cloud-zig-search'
@@ -446,6 +447,7 @@ export function buildZigSearchBackupScript(options: {
     '#!/usr/bin/env sh',
     'set -eu',
     'umask 077',
+    'export PATH="/opt/pantry/pantry/.bin:$PATH"',
     'TS_CLOUD_ZS_KEY=$(sed -n \'s/^ZIG_SEARCH_ADMIN_KEY=//p\' /etc/ts-cloud/zig-search.env)',
     `SNAP_ID="snap-$(date -u +%Y%m%dT%H%M%SZ)"`,
     `SNAP_DIR='${dataDir}/snapshots'/"$SNAP_ID"`,
@@ -500,6 +502,7 @@ export function buildZigSearchReplicaSyncScript(options: {
     'cat > /usr/local/bin/ts-cloud-zig-search-replica-sync.sh <<\'TS_CLOUD_ZS_REPL_BIN_EOF\'',
     '#!/usr/bin/env sh',
     'set -eu',
+    'export PATH="/opt/pantry/pantry/.bin:$PATH"',
     'TS_CLOUD_ZS_KEY=$(sed -n \'s/^ZIG_SEARCH_ADMIN_KEY=//p\' /etc/ts-cloud/zig-search.env)',
     `printf 'header = "Authorization: Bearer %s"\\n' "$TS_CLOUD_ZS_KEY" | curl --noproxy '*' --config - -fsS --max-time 15 -X POST -H 'Content-Type: application/json' -d '{"primary":"${replicaOf}"}' '${origin}/v1/replica/sync' >/dev/null || true`,
     'TS_CLOUD_ZS_REPL_BIN_EOF',
@@ -596,8 +599,14 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
   const healthHost = bindAddress === '0.0.0.0' ? '127.0.0.1' : bindAddress === '::' ? '::1' : bindAddress
   const origin = `http://${isIP(healthHost) === 6 ? `[${healthHost}]` : healthHost}:${port}`
 
+  const pantrySpecs: PantrySpec[] = [
+    `${PANTRY_PACKAGES.zigSearch}@${version}`,
+    ...(tlsDomain && proxyEngine === 'caddy' ? [PANTRY_PACKAGES.caddy] : []),
+    ...(backup ? [PANTRY_PACKAGES.awsCli] : []),
+  ]
+
   const lines: string[] = [
-    ...buildPantryInstallScript([`${PANTRY_PACKAGES.zigSearch}@${version}`]),
+    ...buildPantryInstallScript(pantrySpecs),
     '(',
     'set -eu',
     'umask 077',
