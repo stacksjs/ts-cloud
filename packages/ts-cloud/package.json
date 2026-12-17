@@ -34,6 +34,22 @@
       "types": "./dist/aws/index.d.ts",
       "import": "./dist/aws/index.js"
     },
+    "./gcp": {
+      "types": "./dist/gcp/index.d.ts",
+      "import": "./dist/gcp/index.js"
+    },
+    "./monitoring": {
+      "types": "./dist/monitoring/index.d.ts",
+      "import": "./dist/monitoring/index.js"
+    },
+    "./object-storage": {
+      "types": "./dist/object-storage/index.d.ts",
+      "import": "./dist/object-storage/index.js"
+    },
+    "./cdn": {
+      "types": "./dist/cdn/index.d.ts",
+      "import": "./dist/cdn/index.js"
+    },
     "./deploy": {
       "types": "./dist/deploy/index.d.ts",
       "import": "./dist/deploy/index.js"

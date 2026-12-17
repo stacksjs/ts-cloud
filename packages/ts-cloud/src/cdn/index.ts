@@ -28,3 +28,11 @@ export type { CloudflareHstsSettings, CloudflareZoneSettings } from './cloudflar
 export { STATIC_SITE_ZONE_SETTINGS, toCloudflareZoneSettings } from './cloudflare-settings'
 export type { OriginTlsProbeResult, ProbeOriginTlsOptions } from './origin-tls'
 export { probeOriginTls } from './origin-tls'
+export type {
+  CdnPurgeAdapter,
+  CdnPurgeConfig,
+  CdnPurgeProvider,
+  CdnPurgeRequest,
+  CdnPurgeResult,
+} from './purge'
+export { createCdnPurgeAdapter } from './purge'

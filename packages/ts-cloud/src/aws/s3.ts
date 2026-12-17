@@ -578,7 +578,7 @@ export class S3Client {
   async getObjectBytes(
     bucket: string,
     key: string,
-  ): Promise<{ body: Uint8Array; contentType?: string; contentLength?: number }> {
+  ): Promise<{ body: Uint8Array; contentType?: string; contentLength?: number; etag?: string }> {
     const { accessKeyId, secretAccessKey, sessionToken } = this.getCredentials()
     const host = this.s3VirtualHost(bucket)
     // In path-style mode the bucket lives in the path; in virtual-hosted mode the
@@ -648,6 +648,96 @@ export class S3Client {
       body: new Uint8Array(buffer),
       contentType: response.headers.get('content-type') ?? undefined,
       contentLength: contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : undefined,
+      etag: response.headers.get('etag') ?? undefined,
+    }
+  }
+
+  /**
+   * Fetch a byte range of an object via SigV4-signed HTTP Range request.
+   * Ideal for streaming media playback and container header/moov inspection.
+   */
+  async getObjectRange(
+    bucket: string,
+    key: string,
+    start: number,
+    end: number,
+  ): Promise<{ body: Uint8Array; contentType?: string; contentRange?: string; totalSize?: number; etag?: string }> {
+    const { accessKeyId, secretAccessKey, sessionToken } = this.getCredentials()
+    const host = this.s3VirtualHost(bucket)
+    const encodedKey = key
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/')
+    const canonicalUri = this.objectPath(bucket, encodedKey)
+    const url = this.objectUrl(bucket, encodedKey)
+    const rangeHeader = `bytes=${Math.max(0, Math.floor(start))}-${Math.max(0, Math.floor(end))}`
+
+    const now = new Date()
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '')
+    const dateStamp = now.toISOString().slice(0, 10).replace(/-/g, '')
+    const payloadHash = crypto.createHash('sha256').update('').digest('hex')
+
+    const requestHeaders: Record<string, string> = {
+      host,
+      range: rangeHeader,
+      'x-amz-date': amzDate,
+      'x-amz-content-sha256': payloadHash,
+    }
+    if (sessionToken) {
+      requestHeaders['x-amz-security-token'] = sessionToken
+    }
+
+    const canonicalHeaders = Object.keys(requestHeaders)
+      .sort()
+      .map((k) => `${k.toLowerCase()}:${requestHeaders[k].trim()}\n`)
+      .join('')
+    const signedHeaders = Object.keys(requestHeaders)
+      .sort()
+      .map((k) => k.toLowerCase())
+      .join(';')
+
+    const canonicalRequest = ['GET', canonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n')
+    const algorithm = 'AWS4-HMAC-SHA256'
+    const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`
+    const stringToSign = [
+      algorithm,
+      amzDate,
+      credentialScope,
+      crypto.createHash('sha256').update(canonicalRequest).digest('hex'),
+    ].join('\n')
+
+    const kDate = crypto.createHmac('sha256', `AWS4${secretAccessKey}`).update(dateStamp).digest()
+    const kRegion = crypto.createHmac('sha256', kDate).update(this.region).digest()
+    const kService = crypto.createHmac('sha256', kRegion).update('s3').digest()
+    const kSigning = crypto.createHmac('sha256', kService).update('aws4_request').digest()
+    const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex')
+
+    const authorizationHeader = `${algorithm} Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { ...requestHeaders, Authorization: authorizationHeader },
+    })
+
+    if (!response.ok && response.status !== 206) {
+      const errorText = await response.text()
+      throw new Error(`S3 Range GET failed: ${response.status} ${errorText}`)
+    }
+
+    const buffer = await response.arrayBuffer()
+    const contentRange = response.headers.get('content-range') ?? undefined
+    let totalSize: number | undefined
+    if (contentRange) {
+      const match = contentRange.match(/\/(\d+)$/)
+      if (match) totalSize = Number.parseInt(match[1], 10)
+    }
+
+    return {
+      body: new Uint8Array(buffer),
+      contentType: response.headers.get('content-type') ?? undefined,
+      contentRange,
+      totalSize,
+      etag: response.headers.get('etag') ?? undefined,
     }
   }
 

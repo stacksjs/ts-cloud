@@ -14,6 +14,10 @@ async function build() {
     entrypoints: [
       join(__dirname, 'src/index.ts'),
       join(__dirname, 'src/aws/index.ts'),
+      join(__dirname, 'src/gcp/index.ts'),
+      join(__dirname, 'src/monitoring/index.ts'),
+      join(__dirname, 'src/object-storage/index.ts'),
+      join(__dirname, 'src/cdn/index.ts'),
       join(__dirname, 'src/deploy/index.ts'),
       join(__dirname, 'src/dns/index.ts'),
       join(__dirname, 'src/drivers/index.ts'),

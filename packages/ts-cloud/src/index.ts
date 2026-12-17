@@ -634,3 +634,9 @@ export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey }
 // Verifying SNS messages an app's HTTPS endpoint receives (alarms, budgets)
 export { clearSnsCertificateCache, confirmSnsSubscription, isSnsUrl, parseSnsMessage, SnsMessageError, snsStringToSign, verifySnsMessage } from './aws/sns-message'
 export type { SnsMessage, SnsMessageType, VerifySnsMessageOptions } from './aws/sns-message'
+
+// Google Cloud (GCP) native clients, unified multi-cloud monitoring, object storage adapter, and CDN purge
+export * from './gcp'
+export * from './monitoring'
+export * from './object-storage'
+export * from './cdn'
