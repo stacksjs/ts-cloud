@@ -4,7 +4,7 @@ import type {
   ZigSearchServiceConfig,
 } from '@ts-cloud/core'
 import { isIP } from 'node:net'
-import { buildPantryInstallScript } from './package-manager'
+import { buildPantryInstallScript, PANTRY_PACKAGES } from './package-manager'
 
 export const ZIG_SEARCH_DEFAULT_DATA_DIR = '/var/lib/ts-cloud-zig-search'
 export const ZIG_SEARCH_OWNER_FILE = '/etc/ts-cloud/zig-search.owner'
@@ -597,7 +597,7 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
   const origin = `http://${isIP(healthHost) === 6 ? `[${healthHost}]` : healthHost}:${port}`
 
   const lines: string[] = [
-    ...buildPantryInstallScript([`zig-search@${version}`]),
+    ...buildPantryInstallScript([`${PANTRY_PACKAGES.zigSearch}@${version}`]),
     '(',
     'set -eu',
     'umask 077',
@@ -623,7 +623,7 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
     'TS_CLOUD_ZS_ARCH=$(uname -m)',
     'TS_CLOUD_ZS_RUNTIME=$(cd /opt/pantry && pantry env)',
     'eval "$TS_CLOUD_ZS_RUNTIME"',
-    `TS_CLOUD_ZS_BIN=/opt/pantry/pantry/zig-search/v${version}/bin/zig-search`,
+    `TS_CLOUD_ZS_BIN=/opt/pantry/pantry/${PANTRY_PACKAGES.zigSearch}/v${version}/bin/zig-search`,
     '[ -x "$TS_CLOUD_ZS_BIN" ] || TS_CLOUD_ZS_BIN=$(readlink -f "$(command -v zig-search)")',
     '[ -x "$TS_CLOUD_ZS_BIN" ] || { echo "zig-search binary missing for arch $TS_CLOUD_ZS_ARCH" >&2; exit 1; }',
     'id -u ts-cloud-zig-search >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/ts-cloud-zig-search --no-create-home --shell /usr/sbin/nologin ts-cloud-zig-search',

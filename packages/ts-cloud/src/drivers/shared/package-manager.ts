@@ -40,6 +40,8 @@ export const PANTRY_PACKAGES = {
   memcached: 'memcached.org',
   meilisearch: 'meilisearch.com',
   typesense: 'typesense.org',
+  // On-disk full-text & vector search engine, one static Zig binary.
+  zigSearch: 'github.com/zig-utils/zig-search',
   // The mail server (SMTP/IMAP/POP3 + webmail), one static Zig binary. Hosted
   // as a GitHub-source package rather than a domain because that is where its
   // releases are; pantry resolves `github.com/<org>/<repo>` the same way.

@@ -52,7 +52,7 @@ describe('managedServices.zigSearch provisioning', () => {
       backup: { bucket: 'searchhq-prod-snaps', prefix: 'eu-prod', region: 'eu-central-1', schedule: 'hourly', retentionDays: 14 },
     }, { bindPrivate: true, volumeMounts: ['/mnt/data'] }).join('\n')
 
-    expect(script).toContain('zig-search@1.0.0')
+    expect(script).toContain('github.com/zig-utils/zig-search@1.0.0')
     expect(script).toContain('ZIG_SEARCH_ADMIN_KEY=')
     expect(script).toContain('EnvironmentFile=/etc/ts-cloud/zig-search.env')
     expect(script).toContain('mountpoint -q \'/mnt/data\'')
