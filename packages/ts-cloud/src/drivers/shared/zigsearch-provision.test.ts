@@ -31,6 +31,10 @@ describe('managedServices.zigSearch provisioning', () => {
     expect(() => buildZigSearchProvisionScript({ apiKey: key, nvmeDevice: '/etc/passwd' })).toThrow(/block device/)
     expect(() => buildZigSearchProvisionScript({ apiKey: key, backup: { bucket: 'BAD_BUCKET!' } })).toThrow(/bucket/)
     expect(() => buildZigSearchProvisionScript({ apiKey: key, replicaOf: 'javascript:alert(1)' })).toThrow(/http\(s\) origin/)
+    expect(() => buildZigSearchProvisionScript({ apiKey: key, raft: { nodeId: 0, peers: [{ id: 1, url: 'http://10.42.0.10:8108' }] } })).toThrow(/nodeId/)
+    expect(() => buildZigSearchProvisionScript({ apiKey: key, raft: { nodeId: 1, peers: [] } })).toThrow(/non-empty peer list/)
+    expect(() => buildZigSearchProvisionScript({ apiKey: key, raft: { nodeId: 1, peers: [{ id: 1, url: 'http://10.42.0.10:8108' }, { id: 1, url: 'http://10.42.0.11:8108' }] } })).toThrow(/duplicate id/)
+    expect(() => buildZigSearchProvisionScript({ apiKey: key, raft: { nodeId: 1, peers: [{ id: 1, url: 'ftp://bad' }] } })).toThrow(/http\(s\) origin/)
   })
 
   test('generates hardened systemd unit, kernel/NVMe tuning, tuned proxy, firewall, and idle-IO backup', () => {
@@ -104,9 +108,31 @@ describe('managedServices.zigSearch provisioning', () => {
 
     expect(script).toContain('/etc/rpx/sites.d/zig-search-edge.clusters.searchhq.org.json')
     expect(script).toContain('"http3": true')
+    expect(script).toContain('/v1/raft/*')
     expect(script).toContain('ts-cloud-zig-search-replica-sync.timer')
     expect(script).toContain('OnUnitActiveSec=5s')
     expect(script).toContain('/v1/replica/sync')
+  })
+
+  test('emits Raft consensus flags and isolates /v1/raft/* to private VPC', () => {
+    const script = buildZigSearchProvisionScript({
+      version: '1.0.0',
+      apiKey: key,
+      bindAddress: '0.0.0.0',
+      tlsDomain: 'raft.clusters.searchhq.org',
+      privateCidr: '10.42.0.0/16',
+      raft: {
+        nodeId: 2,
+        peers: [
+          { id: 1, url: 'http://10.42.0.10:8108' },
+          { id: 2, url: 'http://10.42.0.11:8108' },
+          { id: 3, url: 'http://10.42.0.12:8108' },
+        ],
+      },
+    }).join('\n')
+
+    expect(script).toContain('--raft-node-id 2 --raft-peers 1=http://10.42.0.10:8108,2=http://10.42.0.11:8108,3=http://10.42.0.12:8108')
+    expect(script).toContain('path /metrics /v1/raft/* /v1/collections/*/manifest /v1/collections/*/files/*')
   })
 
   test('builds env vars, kernel tuning script, and backup target cleanly', () => {
@@ -220,5 +246,44 @@ describe('multi-cloud BYOC zig-search cluster lifecycle plans', () => {
 
     const gcpIam = generateZigSearchIamPolicy('gcp', { clusterId: 'gcp-search', region: 'us-central1' })
     expect(JSON.stringify(gcpIam.document)).toContain('compute.instances.create')
+  })
+
+  test('plans multi-writer Raft consensus quorum clusters across AZs with per-node scripts', () => {
+    const raft = planZigSearchCluster('create', {
+      clusterId: 'ha-quorum-us',
+      provider: 'aws',
+      region: 'us-east-1',
+      size: 'm-4vcpu-8gb',
+      consensus: 'raft',
+      replicas: 1, // Even total (2) automatically rounds up to 3-node odd quorum
+      apiKey: key,
+    })
+
+    expect(raft.consensus.mode).toBe('raft')
+    expect(raft.consensus.voters).toBe(3)
+    expect(raft.consensus.quorumSize).toBe(2)
+    expect(raft.consensus.writeForwarding).toBe(true)
+    expect(raft.consensus.peers).toEqual([
+      { id: 1, url: 'http://10.42.0.10:8108' },
+      { id: 2, url: 'http://10.42.0.11:8108' },
+      { id: 3, url: 'http://10.42.0.12:8108' },
+    ])
+    expect(raft.topology.map(n => [n.role, n.raftNodeId, n.az])).toEqual([
+      ['raft-voter', 1, 'us-east-1a'],
+      ['raft-voter', 2, 'us-east-1b'],
+      ['raft-voter', 3, 'us-east-1c'],
+    ])
+    expect(Object.keys(raft.nodeProvisionScripts)).toEqual([
+      'ha-quorum-us-raft-1',
+      'ha-quorum-us-raft-2',
+      'ha-quorum-us-raft-3',
+    ])
+    expect(raft.nodeProvisionScripts['ha-quorum-us-raft-1']!.join('\n')).toContain('--raft-node-id 1')
+    expect(raft.nodeProvisionScripts['ha-quorum-us-raft-3']!.join('\n')).toContain('--raft-node-id 3')
+    expect(raft.nodeProvisionScripts['ha-quorum-us-raft-2']!.join('\n')).not.toContain('ts-cloud-zig-search-backup.timer')
+    expect(raft.dnsRecords).toEqual([
+      { type: 'A', name: 'ha-quorum-us.clusters.searchhq.org', target: '<allocated-raft-voter-ips>', proxied: false },
+    ])
+    expect(raft.steps.some(s => s.includes('/v1/raft/*'))).toBe(true)
   })
 })

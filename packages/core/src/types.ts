@@ -5322,6 +5322,20 @@ export interface ZigSearchFirewallConfig {
   allowPublicHttp?: boolean
 }
 
+export interface ZigSearchRaftPeerConfig {
+  /** Stable positive Raft voter ID (1..65535). */
+  id: number
+  /** Private VPC/WireGuard HTTP origin of the peer (e.g. `http://10.42.0.11:8108`). */
+  url: string
+}
+
+export interface ZigSearchRaftConfig {
+  /** This node's Raft voter ID (`--raft-node-id`). Must be >= 1. */
+  nodeId: number
+  /** Full private-network Raft peer mesh (`--raft-peers id=url,...`). */
+  peers: ZigSearchRaftPeerConfig[]
+}
+
 export interface ZigSearchServiceConfig {
   /** Pinned zig-search release installed via Pantry. Defaults to '1.0.0'. */
   version?: string
@@ -5357,6 +5371,8 @@ export interface ZigSearchServiceConfig {
   replicaOf?: string
   /** Segment-shipping poll interval in seconds when `replicaOf` is set. Defaults to 5. */
   replicaSyncIntervalSeconds?: number
+  /** Multi-writer Raft consensus configuration (`--raft-node-id`, `--raft-peers`). */
+  raft?: ZigSearchRaftConfig
   /** Apply Linux kernel, mmap, THP, NVMe and BBR TCP tuning (`/etc/sysctl.d/99-zig-search.conf`). */
   tuneKernel?: boolean
   /** Optional raw NVMe/EBS block device (e.g. `/dev/nvme1n1`) to format XFS (`noatime`) and mount at `dataDir`. */

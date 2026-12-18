@@ -666,6 +666,7 @@ export type {
   ZigSearchClusterPlan,
   ZigSearchClusterSize,
   ZigSearchClusterSpec,
+  ZigSearchConsensusMode,
   ZigSearchIamPolicy,
   ZigSearchProviderCatalog,
   ZigSearchProviderInstanceProfile,

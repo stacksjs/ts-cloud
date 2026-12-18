@@ -1,6 +1,8 @@
 import type {
   ZigSearchBackupConfig,
   ZigSearchFirewallConfig,
+  ZigSearchRaftConfig,
+  ZigSearchRaftPeerConfig,
   ZigSearchServiceConfig,
 } from '@ts-cloud/core'
 import { isIP } from 'node:net'
@@ -35,6 +37,7 @@ export interface ResolvedZigSearch {
   proxyEngine: 'rpx' | 'caddy'
   replicaOf?: string
   replicaSyncIntervalSeconds: number
+  raft?: ZigSearchRaftConfig
   tuneKernel: boolean
   nvmeDevice?: string
   privateCidr: string
@@ -119,6 +122,30 @@ export function resolveZigSearch(config: false | ZigSearchServiceConfig | undefi
   if (!Number.isInteger(replicaSyncIntervalSeconds) || replicaSyncIntervalSeconds < 1 || replicaSyncIntervalSeconds > 3600) {
     throw new Error('managedServices.zigSearch.replicaSyncIntervalSeconds must be between 1 and 3600')
   }
+  let raft: ZigSearchRaftConfig | undefined
+  if (config.raft) {
+    if (!Number.isInteger(config.raft.nodeId) || config.raft.nodeId < 1 || config.raft.nodeId > 65535) {
+      throw new Error('managedServices.zigSearch.raft.nodeId must be an integer between 1 and 65535')
+    }
+    if (!Array.isArray(config.raft.peers) || config.raft.peers.length === 0) {
+      throw new Error('managedServices.zigSearch.raft.peers must be a non-empty peer list')
+    }
+    const seenIds = new Set<number>()
+    const peers: ZigSearchRaftPeerConfig[] = config.raft.peers.map((peer) => {
+      if (!Number.isInteger(peer.id) || peer.id < 1 || peer.id > 65535) {
+        throw new Error(`managedServices.zigSearch.raft.peers id must be between 1 and 65535, not ${String(peer.id)}`)
+      }
+      if (seenIds.has(peer.id)) {
+        throw new Error(`managedServices.zigSearch.raft.peers contains duplicate id ${peer.id}`)
+      }
+      seenIds.add(peer.id)
+      if (!/^https?:\/\/[a-z0-9.:[\]-]+$/i.test(peer.url)) {
+        throw new Error(`managedServices.zigSearch.raft.peers url must be a valid http(s) origin, not ${peer.url}`)
+      }
+      return { id: peer.id, url: peer.url }
+    })
+    raft = { nodeId: config.raft.nodeId, peers }
+  }
   if (config.nvmeDevice !== undefined && !DEVICE_RE.test(config.nvmeDevice)) {
     throw new Error(`managedServices.zigSearch.nvmeDevice must be a valid block device path, not ${config.nvmeDevice}`)
   }
@@ -197,6 +224,7 @@ export function resolveZigSearch(config: false | ZigSearchServiceConfig | undefi
     proxyEngine,
     replicaOf: config.replicaOf,
     replicaSyncIntervalSeconds,
+    raft,
     tuneKernel: config.tuneKernel === true,
     nvmeDevice: config.nvmeDevice,
     privateCidr,
@@ -387,7 +415,7 @@ export function buildZigSearchProxyScript(options: {
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
       },
-      privateOnlyPaths: ['/metrics', '/v1/collections/*/manifest', '/v1/collections/*/files/*'],
+      privateOnlyPaths: ['/metrics', '/v1/raft/*', '/v1/collections/*/manifest', '/v1/collections/*/files/*'],
       privateCidr,
     }, null, 2)
     return [
@@ -411,7 +439,7 @@ export function buildZigSearchProxyScript(options: {
     '    -Server',
     '  }',
     '  @internal_only {',
-    '    path /metrics /v1/collections/*/manifest /v1/collections/*/files/*',
+    '    path /metrics /v1/raft/* /v1/collections/*/manifest /v1/collections/*/files/*',
     `    not remote_ip 127.0.0.1/8 ::1/128 ${privateCidr}`,
     '  }',
     '  respond @internal_only 403',
@@ -561,6 +589,7 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
     proxyEngine,
     replicaOf,
     replicaSyncIntervalSeconds,
+    raft,
     tuneKernel,
     nvmeDevice,
     privateCidr,
@@ -587,6 +616,7 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
     'MemorySwapMax=0',
     ...(value.cpuQuota ? [`CPUQuota=${value.cpuQuota}`] : []),
   ]
+  const raftPeersArg = raft ? raft.peers.map(p => `${p.id}=${p.url}`).join(',') : ''
   const extraFlags = [
     `--host ${bindAddress}`,
     `--port ${port}`,
@@ -594,6 +624,7 @@ export function buildZigSearchProvisionScript(config: false | ZigSearchServiceCo
     `--timeout-ms ${timeoutMs}`,
     ...(threads !== undefined ? [`--threads ${threads}`] : []),
     ...(noSync ? ['--no-sync'] : []),
+    ...(raft ? [`--raft-node-id ${raft.nodeId}`, `--raft-peers ${raftPeersArg}`] : []),
   ].join(' ')
 
   const healthHost = bindAddress === '0.0.0.0' ? '127.0.0.1' : bindAddress === '::' ? '::1' : bindAddress
@@ -937,12 +968,15 @@ export function generateZigSearchIamPolicy(
   }
 }
 
+export type ZigSearchConsensusMode = 'single-writer' | 'raft'
+
 export interface ZigSearchClusterSpec {
   clusterId: string
   provider?: ZigSearchCloudProvider
   region: string
   size: ZigSearchClusterSize
   replicas?: number
+  consensus?: ZigSearchConsensusMode
   version?: string
   apiKey: string
   baseDomain?: string
@@ -957,7 +991,8 @@ export interface ZigSearchClusterSpec {
 
 export interface ZigSearchClusterNodePlan {
   name: string
-  role: 'writer' | 'reader'
+  role: 'writer' | 'reader' | 'raft-voter'
+  raftNodeId?: number
   az: string
   privateIpHint: string
   serverType: string
@@ -977,6 +1012,13 @@ export interface ZigSearchClusterPlan {
   threads: number
   cacheMb: number
   replicas: number
+  consensus: {
+    mode: ZigSearchConsensusMode
+    voters: number
+    quorumSize: number
+    writeForwarding: boolean
+    peers: ZigSearchRaftPeerConfig[]
+  }
   volumeGb: number
   storage: {
     volumeType: string
@@ -1010,6 +1052,7 @@ export interface ZigSearchClusterPlan {
   dnsRecords: Array<{ type: 'A' | 'AAAA' | 'CNAME', name: string, target: string, proxied: boolean }>
   provisionScript: string[]
   replicaProvisionScript: string[]
+  nodeProvisionScripts: Record<string, string[]>
   steps: string[]
 }
 
@@ -1047,7 +1090,15 @@ export function planZigSearchCluster(
   const profile = catalog.sizes[spec.size]
   const baseDomain = spec.baseDomain ?? 'clusters.searchhq.org'
   const hostname = `${spec.clusterId}.${baseDomain}`
-  const replicas = Math.max(0, Math.min(spec.replicas ?? 0, 5))
+  const consensusMode: ZigSearchConsensusMode = spec.consensus ?? 'single-writer'
+  if (consensusMode !== 'single-writer' && consensusMode !== 'raft') {
+    throw new Error(`Invalid consensus mode: ${String(consensusMode)}`)
+  }
+  const requestedReplicas = Math.max(0, Math.min(spec.replicas ?? (consensusMode === 'raft' ? 2 : 0), 5))
+  const totalRaftVoters = consensusMode === 'raft'
+    ? Math.min(5, Math.max(3, (1 + requestedReplicas) % 2 === 0 ? 2 + requestedReplicas : 1 + requestedReplicas))
+    : 0
+  const replicas = consensusMode === 'raft' ? totalRaftVoters - 1 : requestedReplicas
   const volumeGb = spec.dataVolumeGb ?? profile.defaultVolumeGb
   const proxyEngine = spec.proxyEngine ?? 'caddy'
   const privateCidr = spec.privateCidr ?? '10.42.0.0/16'
@@ -1056,29 +1107,43 @@ export function planZigSearchCluster(
   const backupRetentionDays = spec.backupRetentionDays ?? 14
 
   const azPool = catalog.regions[spec.region]?.azs ?? [`${spec.region}-a`, `${spec.region}-b`, `${spec.region}-c`]
-  const topology: ZigSearchClusterNodePlan[] = [
-    {
-      name: `${spec.clusterId}-primary`,
-      role: 'writer',
-      az: azPool[0]!,
-      privateIpHint: '10.42.0.10',
-      serverType: profile.serverType,
-      arch: profile.arch,
-    },
-    ...Array.from({ length: replicas }, (_, idx) => ({
-      name: `${spec.clusterId}-replica-${idx + 1}`,
-      role: 'reader' as const,
-      az: azPool[(idx + 1) % azPool.length]!,
-      privateIpHint: `10.42.0.${11 + idx}`,
-      serverType: profile.serverType,
-      arch: profile.arch,
-    })),
-  ]
+  const topology: ZigSearchClusterNodePlan[] = consensusMode === 'raft'
+    ? Array.from({ length: totalRaftVoters }, (_, idx) => ({
+        name: `${spec.clusterId}-raft-${idx + 1}`,
+        role: 'raft-voter' as const,
+        raftNodeId: idx + 1,
+        az: azPool[idx % azPool.length]!,
+        privateIpHint: `10.42.0.${10 + idx}`,
+        serverType: profile.serverType,
+        arch: profile.arch,
+      }))
+    : [
+        {
+          name: `${spec.clusterId}-primary`,
+          role: 'writer',
+          az: azPool[0]!,
+          privateIpHint: '10.42.0.10',
+          serverType: profile.serverType,
+          arch: profile.arch,
+        },
+        ...Array.from({ length: replicas }, (_, idx) => ({
+          name: `${spec.clusterId}-replica-${idx + 1}`,
+          role: 'reader' as const,
+          az: azPool[(idx + 1) % azPool.length]!,
+          privateIpHint: `10.42.0.${11 + idx}`,
+          serverType: profile.serverType,
+          arch: profile.arch,
+        })),
+      ]
+
+  const raftPeers: ZigSearchRaftPeerConfig[] = consensusMode === 'raft'
+    ? topology.map(node => ({ id: node.raftNodeId!, url: `http://${node.privateIpHint}:8108` }))
+    : []
 
   const baseServiceConfig: ZigSearchServiceConfig = {
     version: spec.version ?? '1.0.0',
     apiKey: spec.apiKey,
-    bindAddress: '127.0.0.1',
+    bindAddress: consensusMode === 'raft' ? '0.0.0.0' : '127.0.0.1',
     port: 8108,
     dataDir: '/mnt/zig-search-data',
     threads: profile.threads,
@@ -1104,18 +1169,37 @@ export function planZigSearchCluster(
     },
   }
 
-  const provisionScript = action === 'destroy'
-    ? []
-    : buildZigSearchProvisionScript(baseServiceConfig, { volumeMounts: ['/mnt/zig-search-data'], unmountedVolume: 'refuse' })
+  const nodeProvisionScripts: Record<string, string[]> = {}
+  if (action !== 'destroy') {
+    if (consensusMode === 'raft') {
+      for (const node of topology) {
+        nodeProvisionScripts[node.name] = buildZigSearchProvisionScript({
+          ...baseServiceConfig,
+          raft: { nodeId: node.raftNodeId!, peers: raftPeers },
+          backup: node.raftNodeId === 1 ? baseServiceConfig.backup : undefined,
+        }, { volumeMounts: ['/mnt/zig-search-data'], unmountedVolume: 'refuse' })
+      }
+    }
+    else {
+      nodeProvisionScripts[topology[0]!.name] = buildZigSearchProvisionScript(
+        baseServiceConfig,
+        { volumeMounts: ['/mnt/zig-search-data'], unmountedVolume: 'refuse' },
+      )
+      for (const replica of topology.slice(1)) {
+        nodeProvisionScripts[replica.name] = buildZigSearchProvisionScript({
+          ...baseServiceConfig,
+          replicaOf: 'http://10.42.0.10:8108',
+          replicaSyncIntervalSeconds: 5,
+          backup: undefined, // Primary owns snapshot uploads so replicas never double-upload
+        }, { volumeMounts: ['/mnt/zig-search-data'], unmountedVolume: 'refuse' })
+      }
+    }
+  }
 
-  const replicaProvisionScript = action === 'destroy' || replicas === 0
+  const provisionScript = action === 'destroy' ? [] : (nodeProvisionScripts[topology[0]!.name] ?? [])
+  const replicaProvisionScript = action === 'destroy' || topology.length <= 1
     ? []
-    : buildZigSearchProvisionScript({
-        ...baseServiceConfig,
-        replicaOf: 'http://10.42.0.10:8108',
-        replicaSyncIntervalSeconds: 5,
-        backup: undefined, // Primary owns snapshot uploads so replicas never double-upload
-      }, { volumeMounts: ['/mnt/zig-search-data'], unmountedVolume: 'refuse' })
+    : (nodeProvisionScripts[topology[1]!.name] ?? [])
 
   const iamPolicy = generateZigSearchIamPolicy(provider, { clusterId: spec.clusterId, region: spec.region, backupBucket })
   const estimatedCloudMonthlyUsd = profile.estimatedMonthlyUsd * topology.length
@@ -1124,29 +1208,53 @@ export function planZigSearchCluster(
     ? `${volumeGb}GB ${profile.volumeType} (${profile.iops} IOPS${profile.throughputMbps ? `, ${profile.throughputMbps} MB/s` : ''}, XFS noatime)`
     : `${volumeGb}GB ${profile.volumeType} (XFS noatime, 64KB read-ahead)`
 
+  const quorumSize = consensusMode === 'raft' ? Math.floor(totalRaftVoters / 2) + 1 : 1
+
   const stepsByAction: Record<typeof action, string[]> = {
-    create: [
-      `Provision primary ${profile.serverType} (${profile.arch}) in ${topology[0]!.az} (${catalog.name}) with ${storageSpecDesc}`,
-      ...(replicas > 0
-        ? [`Provision ${replicas} multi-AZ read replica(s) across ${topology.slice(1).map(n => n.az).join(', ')} on private VPC ${privateCidr}`]
-        : []),
-      'Apply Linux mmap/page-cache/BBR sysctl profile, disable THP stalls (madvise), and tune NVMe scheduler + 64KB read-ahead',
-      `Install ${profile.arch} zig-search@${spec.version ?? '1.0.0'} via Pantry with hardened systemd unit (MemorySwapMax=0, OOMScoreAdjust=-500, LimitNOFILE=262144)`,
-      `Configure tuned ${proxyEngine} TLS (HTTP/3, Zstd/Gzip, keep-alive pool), default-deny firewall, and idle-IO snapshots to ${backupBucket}`,
-      `Upsert DNS A record for ${hostname} (TTL 60s) and verify authenticated TLS + /health`,
-    ],
-    resize: [
-      `Trigger zero-copy hard-link snapshot on ${spec.clusterId} and sync to ${backupBucket}`,
-      `Provision blue/green ${profile.serverType} (${profile.arch}, ${profile.threads} threads, ${profile.memoryMax} ceiling) and grow volume to ${storageSpecDesc}`,
-      'Ship immutable .zseg segments + WAL tail over private VPC and verify document count parity',
-      `Switch DNS for ${hostname} atomically and drain previous node after grace window`,
-    ],
-    replace: [
-      `Provision replacement ${profile.serverType} (${profile.arch}) in ${topology[0]!.az} with kernel + NVMe tuning`,
-      `Ship immutable segments from primary ${spec.clusterId} via private VPC /v1/collections/{name}/manifest & /files/{file}`,
-      `Verify document counts, latency probes, and swap DNS for ${hostname} atomically`,
-      'Drain and terminate previous node after grace window',
-    ],
+    create: consensusMode === 'raft'
+      ? [
+          `Provision ${totalRaftVoters} multi-AZ Raft voter nodes (${profile.serverType}, ${profile.arch}) across ${topology.map(n => n.az).join(', ')} (${catalog.name}) with ${storageSpecDesc}`,
+          'Apply Linux mmap/page-cache/BBR sysctl profile, disable THP stalls (madvise), and tune NVMe scheduler + 64KB read-ahead',
+          `Install ${profile.arch} zig-search@${spec.version ?? '1.0.0'} via Pantry with Raft peer mesh (quorum ${quorumSize}/${totalRaftVoters}) and hardened systemd unit (MemorySwapMax=0, OOMScoreAdjust=-500, LimitNOFILE=262144)`,
+          `Configure tuned ${proxyEngine} TLS (HTTP/3, Zstd/Gzip), private VPC isolation for /v1/raft/* + /metrics, default-deny firewall, and idle-IO snapshots to ${backupBucket}`,
+          `Verify Raft leader election (/v1/raft/status), transparent follower write forwarding, and upsert DNS A records for ${hostname}`,
+        ]
+      : [
+          `Provision primary ${profile.serverType} (${profile.arch}) in ${topology[0]!.az} (${catalog.name}) with ${storageSpecDesc}`,
+          ...(replicas > 0
+            ? [`Provision ${replicas} multi-AZ read replica(s) across ${topology.slice(1).map(n => n.az).join(', ')} on private VPC ${privateCidr}`]
+            : []),
+          'Apply Linux mmap/page-cache/BBR sysctl profile, disable THP stalls (madvise), and tune NVMe scheduler + 64KB read-ahead',
+          `Install ${profile.arch} zig-search@${spec.version ?? '1.0.0'} via Pantry with hardened systemd unit (MemorySwapMax=0, OOMScoreAdjust=-500, LimitNOFILE=262144)`,
+          `Configure tuned ${proxyEngine} TLS (HTTP/3, Zstd/Gzip, keep-alive pool), default-deny firewall, and idle-IO snapshots to ${backupBucket}`,
+          `Upsert DNS A record for ${hostname} (TTL 60s) and verify authenticated TLS + /health`,
+        ],
+    resize: consensusMode === 'raft'
+      ? [
+          `Trigger zero-copy hard-link snapshot on ${spec.clusterId} and sync to ${backupBucket}`,
+          `Perform rolling Raft voter replacement one node at a time (${profile.serverType}, ${profile.arch}, ${storageSpecDesc}) while maintaining ${quorumSize}/${totalRaftVoters} write quorum`,
+          'Replicate immutable .zseg segments + Raft log tail over private VPC before draining each voter',
+          `Update DNS A records for ${hostname} and verify leader health via /v1/raft/status`,
+        ]
+      : [
+          `Trigger zero-copy hard-link snapshot on ${spec.clusterId} and sync to ${backupBucket}`,
+          `Provision blue/green ${profile.serverType} (${profile.arch}, ${profile.threads} threads, ${profile.memoryMax} ceiling) and grow volume to ${storageSpecDesc}`,
+          'Ship immutable .zseg segments + WAL tail over private VPC and verify document count parity',
+          `Switch DNS for ${hostname} atomically and drain previous node after grace window`,
+        ],
+    replace: consensusMode === 'raft'
+      ? [
+          `Provision replacement Raft voter ${profile.serverType} (${profile.arch}) in ${topology[0]!.az} with kernel + NVMe tuning`,
+          `Ship immutable segments + catch up Raft log from leader via private VPC /v1/raft/*`,
+          `Verify quorum (${quorumSize}/${totalRaftVoters}), step down departing leader cleanly, and swap DNS for ${hostname}`,
+          'Drain and terminate previous voter after grace window',
+        ]
+      : [
+          `Provision replacement ${profile.serverType} (${profile.arch}) in ${topology[0]!.az} with kernel + NVMe tuning`,
+          `Ship immutable segments from primary ${spec.clusterId} via private VPC /v1/collections/{name}/manifest & /files/{file}`,
+          `Verify document counts, latency probes, and swap DNS for ${hostname} atomically`,
+          'Drain and terminate previous node after grace window',
+        ],
     destroy: [
       `Take final zero-copy snapshot of ${spec.clusterId} to ${backupBucket}`,
       `Remove DNS records for ${hostname}`,
@@ -1167,6 +1275,13 @@ export function planZigSearchCluster(
     threads: profile.threads,
     cacheMb: profile.cacheMb,
     replicas,
+    consensus: {
+      mode: consensusMode,
+      voters: consensusMode === 'raft' ? totalRaftVoters : 1,
+      quorumSize,
+      writeForwarding: consensusMode === 'raft',
+      peers: raftPeers,
+    },
     volumeGb,
     storage: {
       volumeType: profile.volumeType,
@@ -1202,14 +1317,17 @@ export function planZigSearchCluster(
     },
     iamPolicy,
     estimatedCloudMonthlyUsd,
-    dnsRecords: [
-      { type: 'A', name: hostname, target: '<allocated-primary-ip>', proxied: false },
-      ...(replicas > 0
-        ? [{ type: 'A' as const, name: `read.${hostname}`, target: '<allocated-replica-ips>', proxied: false }]
-        : []),
-    ],
+    dnsRecords: consensusMode === 'raft'
+      ? [{ type: 'A', name: hostname, target: '<allocated-raft-voter-ips>', proxied: false }]
+      : [
+          { type: 'A', name: hostname, target: '<allocated-primary-ip>', proxied: false },
+          ...(replicas > 0
+            ? [{ type: 'A' as const, name: `read.${hostname}`, target: '<allocated-replica-ips>', proxied: false }]
+            : []),
+        ],
     provisionScript,
     replicaProvisionScript,
+    nodeProvisionScripts,
     steps: stepsByAction[action],
   }
 }
