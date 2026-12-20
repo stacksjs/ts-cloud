@@ -171,6 +171,19 @@ function systemdUnit(opts: {
   return `${lines.join('\n')}\n`
 }
 
+/**
+ * A declared limit outranks a hand-set `systemctl set-property` one, which
+ * would otherwise outrank the unit file forever. These units have no auto
+ * drop-in to clear: their default is in the unit.
+ */
+function declaredLimitsWin(unit: string, limits: { memoryHigh?: string, memoryMax?: string }): string[] {
+  return buildClearAutoMemoryHigh(`${unit}.service`, {
+    auto: false,
+    high: Boolean(limits.memoryHigh),
+    max: Boolean(limits.memoryMax),
+  })
+}
+
 /** Emit the shell that writes + (re)starts a systemd unit. */
 function writeUnitScript(name: string, body: string): string[] {
   return [
@@ -228,8 +241,12 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
             isolatedUser,
             isolationRoot: base, isolationSlug: slug,
             stopWaitSecs: worker.stopWaitSecs ?? 90,
+            memoryHigh: worker.memoryHigh,
+            memoryMax: worker.memoryMax,
+            memorySwapMax: worker.memorySwapMax,
           }),
         ),
+        ...declaredLimitsWin(name, worker),
       )
     }
   })
@@ -263,8 +280,12 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
             user: daemon.user,
             isolatedUser,
             isolationRoot: base, isolationSlug: slug,
+            memoryHigh: daemon.memoryHigh,
+            memoryMax: daemon.memoryMax,
+            memorySwapMax: daemon.memorySwapMax,
           }),
         ),
+        ...declaredLimitsWin(name, daemon),
       )
     }
   })
@@ -295,13 +316,7 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
           memorySwapMax: limits.memorySwapMax,
         }),
       ),
-      // A declared limit outranks a hand-set `systemctl set-property` one.
-      // This unit has no auto drop-in to clear: its default is in the unit.
-      ...buildClearAutoMemoryHigh(`${schedulerUnit}.service`, {
-        auto: false,
-        high: Boolean(limits.memoryHigh),
-        max: Boolean(limits.memoryMax),
-      }),
+      ...declaredLimitsWin(schedulerUnit, limits),
     )
   }
 

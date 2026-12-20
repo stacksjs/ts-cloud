@@ -1988,6 +1988,23 @@ export interface QueueWorkerConfig {
   memory?: number
   /** Seconds to wait for in-flight jobs to finish on stop/restart. @default 90 */
   stopWaitSecs?: number
+  /**
+   * systemd `MemoryHigh` for each of this worker's processes. @default '2G'
+   *
+   * The default is set for a worker nobody has measured. A worker that sits
+   * at 200M declaring 2G is most of what makes a shared box read as several
+   * times committed, so declare what it needs once you know. Declaring it
+   * also clears a hand-set `systemctl set-property MemoryHigh` on the unit.
+   */
+  memoryHigh?: string
+  /**
+   * systemd `MemoryMax` for each process: the hard limit. Unset by default.
+   * Should be higher than {@link memoryHigh}; declaring it clears a hand-set
+   * override.
+   */
+  memoryMax?: string
+  /** systemd `MemorySwapMax` for each process. See {@link SiteConfig.memorySwapMax}. @default '512M' */
+  memorySwapMax?: string
 }
 
 /**
@@ -2007,6 +2024,12 @@ export interface DaemonConfig {
   restart?: 'always' | 'on-failure' | 'no'
   /** Optional explicit unit name; defaults to a slug of the command. */
   name?: string
+  /** systemd `MemoryHigh` for each process. See {@link QueueWorkerConfig.memoryHigh}. @default '2G' */
+  memoryHigh?: string
+  /** systemd `MemoryMax` for each process. Unset by default. */
+  memoryMax?: string
+  /** systemd `MemorySwapMax` for each process. @default '512M' */
+  memorySwapMax?: string
 }
 
 /** A lifecycle event that can trigger a notification. */
