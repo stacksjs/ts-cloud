@@ -531,6 +531,36 @@ configured stop timeout bounds worker draining. The configured release
 retention count still applies after reconciliation. A refused stop or disable stops the deploy
 before unit-file removal and this pruning step.
 
+### Memory ceilings for background units
+
+Every scheduler, queue worker and daemon unit gets a soft memory ceiling,
+`MemoryHigh=2G`, unless it declares its own. The default is sized for a process
+nobody has measured. Once you know what one needs, declare it, so a shared host
+is not committed many times over by ceilings far above what runs under them:
+
+```typescript
+sites: {
+  main: {
+    scheduler: { memoryHigh: '512M', memoryMax: '1G' },
+    queues: [{ queue: 'emails,default', memoryHigh: '384M', memoryMax: '768M' }],
+    daemons: [{ name: 'ingest', command: 'bun ingest.ts', memoryHigh: '256M' }],
+  },
+}
+```
+
+Each queue process and each daemon process gets the declared values in its own
+unit. A declared value also clears a hand-set `systemctl set-property` override
+for that limit, which would otherwise outrank the unit file.
+
+Every deploy prints what the box has been promised, and names the units
+holding the most:
+
+```text
+[ts-cloud] memory commitment: 62730M declared against 31486M RAM (199%). Largest: ts-cloud-typesense 7500M, reviewos-runner 4096M, reportshq-api 3935M, reportshq-main 3935M, analyticshq-main-queue-0 2048M.
+```
+
+Past 100% is normal for soft ceilings. Past 300% the line becomes a warning.
+
 ### Liveness probe
 
 Every server-app site with a `port` gets a systemd timer,
