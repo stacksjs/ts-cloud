@@ -235,7 +235,8 @@ export function buildClearAutoMemoryHigh(
  * and being committed past 100 per cent is normal and fine. What is not fine
  * is being at 500 per cent and nobody knowing.
  */
-export function buildCommitmentReport(): string[] {
+export function buildCommitmentReport(cgroupRoot = '/sys/fs/cgroup', meminfo = '/proc/meminfo'): string[] {
+  const slice = `${cgroupRoot}/system.slice`
   return [
     // Leaf `.service` cgroups only. A glob that also matched slice directories
     // would count a slice AND every service inside it, and a warning that
@@ -244,12 +245,19 @@ export function buildCommitmentReport(): string[] {
     // (such as ts-cloud-zavd.service and postgres, as well as legacy clamd
     // units on boxes not yet migrated) alongside app units, which is correct:
     // they are claiming the same RAM.
-    `TS_CLOUD_COMMIT=$(for f in /sys/fs/cgroup/system.slice/*.service/memory.high /sys/fs/cgroup/system.slice/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; echo "$v"; done | awk '{s+=$1} END {print int(s/1048576)}')`,
-    `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)`,
+    //
+    // One line per unit, "<MB> <unit>", largest first. The unit is named
+    // without its release (`acme-web@3f2a1c9` is `acme-web`), so the report
+    // says whose the memory is: a total on its own is read as the deploying
+    // project's problem, when on a shared box it is usually someone else's.
+    `TS_CLOUD_CLAIMS=$(for f in ${slice}/*.service/memory.high ${slice}/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; u=\${f%/memory.high}; u=\${u##*/}; u=\${u%.service}; echo "$((v / 1048576)) \${u%%@*}"; done | sort -k1,1nr -k2,2)`,
+    `TS_CLOUD_COMMIT=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | awk '{s+=$1} END {print int(s)}')`,
+    `TS_CLOUD_TOP=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | head -5 | awk 'NF {printf "%s%s %sM", (n++ ? ", " : ""), $2, $1}')`,
+    `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' ${meminfo})`,
     `if [ -n "$TS_CLOUD_COMMIT" ] && [ "$TS_CLOUD_COMMIT" -gt 0 ] && [ "$TS_CLOUD_RAM" -gt 0 ]; then`
     + ` TS_CLOUD_PCT=$((TS_CLOUD_COMMIT * 100 / TS_CLOUD_RAM));`
-    + ` if [ "$TS_CLOUD_PCT" -gt 300 ]; then echo "[ts-cloud] WARNING: services on this box declare \${TS_CLOUD_COMMIT}M of MemoryHigh against \${TS_CLOUD_RAM}M of RAM (\${TS_CLOUD_PCT}% committed). Soft ceilings, so this is not fatal - but no ceiling can protect the box once enough of them are drawn on at once.";`
-    + ` else echo "[ts-cloud] memory commitment: \${TS_CLOUD_COMMIT}M declared against \${TS_CLOUD_RAM}M RAM (\${TS_CLOUD_PCT}%)"; fi; fi`,
+    + ` if [ "$TS_CLOUD_PCT" -gt 300 ]; then echo "[ts-cloud] WARNING: services on this box declare \${TS_CLOUD_COMMIT}M of MemoryHigh against \${TS_CLOUD_RAM}M of RAM (\${TS_CLOUD_PCT}% committed). Soft ceilings, so this is not fatal - but no ceiling can protect the box once enough of them are drawn on at once. Largest: \${TS_CLOUD_TOP}.";`
+    + ` else echo "[ts-cloud] memory commitment: \${TS_CLOUD_COMMIT}M declared against \${TS_CLOUD_RAM}M RAM (\${TS_CLOUD_PCT}%). Largest: \${TS_CLOUD_TOP}."; fi; fi`,
   ]
 }
 

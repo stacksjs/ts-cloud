@@ -1,6 +1,10 @@
 import type { SiteConfig } from '@ts-cloud/core'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { buildSiteServicesScript } from '../../src/drivers/shared/app-services'
+import { buildCommitmentReport } from '../../src/drivers/shared/deploy-script'
 
 /**
  * Queue workers and daemons could not say how much memory they need: every
@@ -46,5 +50,60 @@ describe('queue worker and daemon ceilings', () => {
     const script = buildSiteServicesScript({ slug: 'acme', siteName: 'main', site }).join('\n')
     expect(script.match(/^MemoryHigh=2G$/gm)).toHaveLength(2)
     expect(script).not.toContain('50-MemoryHigh.conf')
+  })
+})
+
+describe('the commitment report', () => {
+  const dirs: string[] = []
+  afterEach(() => {
+    for (const dir of dirs.splice(0))
+      rmSync(dir, { recursive: true, force: true })
+  })
+
+  function box(units: Record<string, string>, ramMb: number): { root: string, meminfo: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-commitment-'))
+    dirs.push(dir)
+    for (const [path, high] of Object.entries(units)) {
+      mkdirSync(join(dir, 'system.slice', path), { recursive: true })
+      writeFileSync(join(dir, 'system.slice', path, 'memory.high'), `${high}\n`)
+    }
+    const meminfo = join(dir, 'meminfo')
+    writeFileSync(meminfo, `MemTotal:       ${ramMb * 1024} kB\n`)
+    return { root: dir, meminfo }
+  }
+
+  async function report(units: Record<string, string>, ramMb: number): Promise<string> {
+    const { root, meminfo } = box(units, ramMb)
+    const proc = Bun.spawn(['bash', '-c', buildCommitmentReport(root, meminfo).join('\n')], { stdout: 'pipe', stderr: 'pipe' })
+    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+    expect(err).toBe('')
+    expect(await proc.exited).toBe(0)
+    return out.trim()
+  }
+
+  const MB = (n: number): string => String(n * 1048576)
+
+  test('names the units holding the most, without their release', async () => {
+    const out = await report({
+      'ts-cloud-typesense.service': MB(7500),
+      'system-reportshq\\x2dmain.slice/reportshq-main@f69b89c.service': MB(3935),
+      'mapshq-main-queue-0.service': MB(2048),
+      'mapshq-main-queue-1.service': MB(2048),
+      'statushq-worker.service': MB(384),
+      'infrahq-main.service': MB(64),
+      'unbounded.service': 'max',
+    }, 31486)
+
+    expect(out).toBe('[ts-cloud] memory commitment: 15979M declared against 31486M RAM (50%). Largest: ts-cloud-typesense 7500M, reportshq-main 3935M, mapshq-main-queue-0 2048M, mapshq-main-queue-1 2048M, statushq-worker 384M.')
+  })
+
+  test('still warns past 300 per cent, naming the same units', async () => {
+    const out = await report({ 'a.service': MB(4096), 'b.service': MB(4096) }, 2048)
+    expect(out).toStartWith('[ts-cloud] WARNING: services on this box declare 8192M of MemoryHigh against 2048M of RAM (400% committed).')
+    expect(out).toEndWith('Largest: a 4096M, b 4096M.')
+  })
+
+  test('says nothing when no unit declares a ceiling', async () => {
+    expect(await report({ 'unbounded.service': 'max' }, 4096)).toBe('')
   })
 })
