@@ -202,7 +202,8 @@ export function schedulerCronPath(slug: string, siteName: string): string {
  * Build the full reconcile script: (re)write desired queue/daemon units +
  * scheduler cron, prune stale units for this site, and reload systemd.
  */
-export function buildSiteServicesScript(options: SiteServicesOptions, { verifyStartup = false }: { verifyStartup?: boolean } = {}): string[] {
+export function buildSiteServicesScript(options: SiteServicesOptions, settings: { verifyStartup?: boolean } = {}): string[] {
+  const verifyStartup = settings.verifyStartup ?? false
   const isolatedUser = options.site.isolation && !['laravel', 'php', 'statamic', 'wordpress'].includes(options.site.type || '')
     ? runtimeIsolationUser(options.slug) : undefined
   const { slug, siteName, site } = options
