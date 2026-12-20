@@ -1,3 +1,25 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.3...v0.17.4)
+
+## ✨ Features
+
+- **server**: name the units holding the most memory in the commitment report ([c8b2120](https://github.com/stacksjs/ts-cloud/commit/c8b2120)) _(by Chris)_
+- **server**: let queue workers and daemons declare their memory ceilings ([d1e1ce3](https://github.com/stacksjs/ts-cloud/commit/d1e1ce3)) _(by Chris)_
+- **zig-search**: add multi-writer Raft quorum provisioning and private /v1/raft/* isolation ([330c402](https://github.com/stacksjs/ts-cloud/commit/330c402)) _(by Chris Breuer)_
+- **zig-search**: provision caddy and awscli via Pantry and export Pantry PATH in timers ([72b7338](https://github.com/stacksjs/ts-cloud/commit/72b7338)) _(by Chris Breuer)_
+
+## 🐛 Bug Fixes
+
+- **server**: read buildSiteServicesScript's verifyStartup without a destructured default the linter misreads ([e461c7c](https://github.com/stacksjs/ts-cloud/commit/e461c7c)) _(by Chris)_
+
+## 📝 Documentation
+
+- background unit memory ceilings and the commitment report ([6fb2eb9](https://github.com/stacksjs/ts-cloud/commit/6fb2eb9)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.2...v0.17.3)
 
 ## 🐛 Bug Fixes
