@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import type { CloudConfig, CloudDriver, RunRemoteDeployOptions } from '@ts-cloud/core'
+import type { CloudConfig, CloudDriver, EnvironmentType, RunRemoteDeployOptions } from '@ts-cloud/core'
 import { resolveEnvironmentLink } from '@ts-cloud/core'
 import { awsComputeIngressRules } from '../aws/provision'
 import { buildHetznerFirewallRules } from '../hetzner/firewall-rules'
@@ -87,7 +87,27 @@ describe('link scripts', () => {
     expect(script).toHaveLength(2)
     expect(script[0]).toContain('/dev/tcp/10.213.0.1/5432')
     expect(script[1]).toContain('/dev/tcp/10.213.0.1/6379')
+    expect(script[1]).toContain('PING')
     expect(script.join('\n')).toContain('exit 1')
+  })
+
+  it('keep a deploy script running under set -e when the service answers', () => {
+    for (const line of buildLinkCheckScript({ link: { ...link, toAddress: '127.0.0.1' }, databasePort: 1, redisPort: 1 }))
+      expect(line).not.toContain('|')
+  })
+
+  it('accept Redis only when it answers PING', async () => {
+    // A local stand-in for the far end: one that answers PONG, one in protected mode.
+    const serve = (reply: string) => Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data: s => { s.write(reply); s.end() } } })
+    for (const [reply, ok] of [['+PONG\r\n', true], ['-DENIED Redis is running in protected mode\r\n', false]] as const) {
+      const server = serve(reply)
+      const script = buildLinkCheckScript({ link: { ...link, services: ['redis'], toAddress: '127.0.0.1' }, redisPort: server.port })[0]!.replace(/for i in 1 2 3 4 5 6/, 'for i in 6')
+      const run = Bun.spawn(['bash', '-ec', script], { stdout: 'pipe', stderr: 'pipe' })
+      const code = await run.exited
+      server.stop(true)
+      expect(code === 0).toBe(ok)
+      if (!ok) expect(await new Response(run.stderr).text()).toContain('protected mode')
+    }
   })
 })
 
@@ -140,7 +160,7 @@ describe('ensurePrivateLink', () => {
 
   it('swaps public keys, sets up the box reached, then checks from the reaching box, each in its own region', async () => {
     const { driver, runs } = fakeDriver()
-    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' }, quiet)).toBe(true)
+    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' as EnvironmentType }, quiet)).toBe(true)
     expect(runs.map(run => run.env)).toEqual(['eu-replica', 'production', 'production', 'eu-replica'])
     expect(runs.map(run => run.region)).toEqual(['eu-central-1', 'us-east-1', 'us-east-1', 'eu-central-1'])
     const reached = runs[2]!.commands.join('\n')
@@ -155,20 +175,20 @@ describe('ensurePrivateLink', () => {
 
   it('refuses when either side is not exactly one box', async () => {
     const { driver, runs } = fakeDriver({ boxes: { production: 2 } })
-    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' }, quiet)).toBe(false)
+    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' as EnvironmentType }, quiet)).toBe(false)
     expect(runs).toHaveLength(0)
   })
 
   it('stops when a box gives no public key', async () => {
     const { driver, runs } = fakeDriver({ keys: { production: null } })
-    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' }, quiet)).toBe(false)
+    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' as EnvironmentType }, quiet)).toBe(false)
     expect(runs).toHaveLength(2)
   })
 
   it('fails the deploy, with the box\'s own words, when a service does not answer through the tunnel', async () => {
     const { driver } = fakeDriver({ checkFails: true })
     const errors: string[] = []
-    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' }, { ...quiet, error: (m: string) => errors.push(m) })).toBe(false)
+    expect(await ensurePrivateLink(driver, { config, environment: 'eu-replica' as EnvironmentType }, { ...quiet, error: (m: string) => errors.push(m) })).toBe(false)
     expect(errors[0]).toContain('does not answer through the link')
   })
 })

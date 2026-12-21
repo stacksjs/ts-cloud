@@ -149,12 +149,18 @@ export function buildLinkServicesScript(options: { link: ResolvedEnvironmentLink
  */
 export function buildLinkCheckScript(options: { link: ResolvedEnvironmentLink, databasePort?: number, redisPort?: number }): string[] {
   const { link } = options
-  const checks: Array<[string, number]> = []
-  if (link.services.includes('postgres'))
-    checks.push(['PostgreSQL', options.databasePort ?? 5432])
-  if (link.services.includes('redis'))
-    checks.push(['Redis', options.redisPort ?? 6379])
-  return checks.map(([name, port]) =>
-    `for i in 1 2 3 4 5 6; do timeout 3 bash -c '</dev/tcp/${link.toAddress}/${port}' 2>/dev/null && break; [ "$i" = 6 ] && { echo "[ts-cloud] ${name} on '${link.to}' does not answer through the link at ${link.toAddress}:${port}. If it was just linked, it may need a restart to listen there."; exit 1; }; sleep 5; done`,
-  )
+  const lines: string[] = []
+  const retry = (name: string, port: number, probe: string, advice: string): string =>
+    `for i in 1 2 3 4 5 6; do ${probe} && break; [ "$i" = 6 ] && { echo "[ts-cloud] ${name} on '${link.to}' does not answer through the link at ${link.toAddress}:${port}. ${advice}"; exit 1; }; sleep 5; done`
+  if (link.services.includes('postgres')) {
+    const port = options.databasePort ?? 5432
+    lines.push(retry('PostgreSQL', port, `timeout 3 bash -c '</dev/tcp/${link.toAddress}/${port}' 2>/dev/null`, 'If it was just linked, it listens there after its next restart.'))
+  }
+  if (link.services.includes('redis')) {
+    // An open port is not enough: Redis in protected mode accepts the
+    // connection and then refuses every command. It has to answer PING.
+    const port = options.redisPort ?? 6379
+    lines.push(retry('Redis', port, `timeout 3 bash -c 'exec 3<>/dev/tcp/${link.toAddress}/${port} && printf "PING\\r\\n" >&3 && read -r ts_cloud_reply <&3 && case "$ts_cloud_reply" in +PONG*) exit 0 ;; *) echo "[ts-cloud] Redis said: $ts_cloud_reply" >&2; exit 1 ;; esac'`, 'It must answer PING to a client on the tunnel (protected mode refuses clients without a password).'))
+  }
+  return lines
 }
