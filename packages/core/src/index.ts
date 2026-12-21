@@ -18,6 +18,7 @@ export * from './app-database'
 // Canonical mail resolution. One answer for the provisioner, the firewall, the
 // DNS planner and the `.env` writer — see the module for why that matters.
 export * from './app-mail'
+export * from './environment-link'
 export * from './environment-sites'
 
 // Cloud drivers (provider abstraction)

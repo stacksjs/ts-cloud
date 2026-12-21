@@ -10,7 +10,7 @@
  */
 import type { CloudConfig, ComputeConfig } from '@ts-cloud/core'
 import type { IpPermission } from '../../aws/ec2'
-import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { isArmInstanceType, linkListenPorts, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { createHash } from 'node:crypto'
 import { EC2_USER_DATA_LIMIT, packCloudInitUserData } from '../shared/cloud-init-user-data'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
@@ -101,6 +101,9 @@ export function awsComputeIngressRules(config: CloudConfig, environment?: string
   for (const port of compute.firewall?.allowedPorts ?? []) open(port)
   for (const port of sftpFirewallPorts(config.infrastructure?.sftp)) open(port)
   for (const port of mailFirewallPorts(resolveMailService(config, { environment }))) open(port)
+  // The private link's tunnel, when another environment reaches this box. Its
+  // peer's address is not known here, and WireGuard answers no unknown key.
+  for (const port of linkListenPorts(config, environment)) open(port, WORLD, 'udp')
 
   for (const rule of compute.ingress ?? []) {
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535)

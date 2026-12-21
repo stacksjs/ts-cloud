@@ -7,7 +7,7 @@ import { execFileSync, execSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { mailFirewallPorts, resolveDeployBucketName, resolveMailProxy, resolveMailService, resolveProjectStackName } from '@ts-cloud/core'
+import { linkListenPorts, mailFirewallPorts, resolveDeployBucketName, resolveMailProxy, resolveMailService, resolveProjectStackName } from '@ts-cloud/core'
 import { normalizePublicIpv6 } from '../../deploy/server-dns'
 import { buildComputeProvisionScripts, buildOwnedServicesReconcileScript } from '../shared/compute-provision'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
@@ -275,6 +275,7 @@ export class HetznerDriver implements CloudDriver {
         allowSsh: compute.allowSsh !== false,
         sshCidrs: compute.sshCidrs,
         sitePorts,
+        udpPorts: linkListenPorts(config, environment),
         // An SFTP server on the box is only reachable if its port is open.
         allowedPorts: [
           ...(compute.firewall?.allowedPorts ?? []),
