@@ -475,6 +475,24 @@ export interface EnvironmentConfig {
    * @see sitesForEnvironment
    */
   sites?: Record<string, EnvironmentSiteOverride>
+  /**
+   * Reach another environment's box over a private, encrypted link: a
+   * WireGuard tunnel between the two boxes, through which this environment's
+   * apps use the other box's PostgreSQL and Redis (`DB_HOST` and `REDIS_HOST`
+   * point at it). For a regional replica that reads and writes the primary's
+   * accounts. @see EnvironmentLinkConfig
+   */
+  link?: EnvironmentLinkConfig
+}
+
+/** A link from one environment's box to another's. @see EnvironmentConfig.link */
+export interface EnvironmentLinkConfig {
+  /** The environment whose box is reached. It must be another environment of this config, and must not link onward. */
+  to: string
+  /** The services of that box used through the link. Each must run on the box itself (`managedServices`). */
+  services: Array<'postgres' | 'redis'>
+  /** UDP port the tunnel listens on, on the box reached. @default 51820 */
+  port?: number
 }
 
 /** The parts of a site an environment may change: its processes and its environment variables. */

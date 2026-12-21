@@ -10,7 +10,7 @@
  * so a baked image and a cold boot install exactly the same stack.
  */
 import type { CloudConfig } from '@ts-cloud/core'
-import { mailFirewallPorts, resolveAppDatabase, resolveCloudProvider, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { linkListenPorts, mailFirewallPorts, resolveAppDatabase, resolveCloudProvider, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildBackupProvisionScript } from './backups'
 import { buildDatabaseSetupScript, buildServiceClientLinksScript, buildServicesProvisionScript, managedServiceNames, managedServicePackages } from './db-provision'
 import { buildAppUpdatesScript } from './app-updates'
@@ -139,6 +139,7 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
     mailPorts.length > 0
       ? { ...firewall, allowedPorts: [...(firewall.allowedPorts ?? []), ...mailPorts] }
       : firewall,
+    linkListenPorts(config, options?.environment),
   ))
   // Flood mitigation and the WAF run for every box, not only PHP ones: the
   // ports UFW opens are the ports an attacker reaches, whatever is behind them.

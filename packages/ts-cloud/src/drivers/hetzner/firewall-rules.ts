@@ -9,11 +9,13 @@ export interface HetznerFirewallRuleInput {
   sitePorts: number[]
   /** Operator-owned public TCP ports from compute.firewall.allowedPorts. */
   allowedPorts?: number[]
+  /** UDP ports for the private link's tunnel (environments.<env>.link). */
+  udpPorts?: number[]
 }
 
 export type HetznerInboundFirewallRule = {
   direction: 'in'
-  protocol: 'tcp'
+  protocol: 'tcp' | 'udp'
   port: string
   source_ips: string[]
   description?: string
@@ -71,6 +73,16 @@ export function buildHetznerFirewallRules(config: HetznerFirewallRuleInput): Het
       description: `ts-cloud port ${port}`,
     }
   })
+
+  for (const port of new Set(config.udpPorts ?? [])) {
+    rules.push({
+      direction: 'in',
+      protocol: 'udp',
+      port: String(port),
+      source_ips: ['0.0.0.0/0', '::/0'],
+      description: `ts-cloud private link ${port}/udp`,
+    })
+  }
 
   const sshRule = buildHetznerSshRule({ allowSsh: config.allowSsh, sshCidrs: config.sshCidrs })
   if (sshRule) {

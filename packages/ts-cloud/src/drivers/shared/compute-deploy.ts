@@ -3,7 +3,7 @@ import type { RpxLanOptions, RpxLbAppBox } from './rpx-gateway'
 import { copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildMailEnv, hasManagementDashboardSite, resolveAppDatabase, resolveMailProxy, resolveMailService, resolveProjectStackName, sitesForEnvironment } from '@ts-cloud/core'
+import { buildMailEnv, environmentRegion, hasManagementDashboardSite, linkServicesEnv, resolveAppDatabase, resolveEnvironmentLink, resolveMailProxy, resolveMailService, resolveProjectStackName, sitesForEnvironment } from '@ts-cloud/core'
 import { describeCredentialReach, formatCredentialReach, unrelatedReachCount } from '../../deploy/attach-credentials'
 import { buildManagementDashboardArtifact, ensureManagementDashboard, managementDashboardSiteNames } from '../../deploy/management-dashboard'
 import { isPhpSite, resolveSiteKind, siteInstallBase } from '../../deploy/site-target'
@@ -14,6 +14,7 @@ import { buildDatabaseSetupScript, buildManagedDbEnv } from './db-provision'
 import { buildAwsArtifactFetch, buildLocalArtifactFetch, buildSiteDeployScript, buildStaticSiteDeployScript, releaseTarballTmpPath, resolveExecStart } from './deploy-script'
 import { readDriverState } from './driver-state'
 import { buildFleetServicesEnv } from './fleet'
+import { buildLinkCheckScript, buildLinkInterfaceScript, buildLinkKeyScript, buildLinkServicesScript, parseLinkPublicKey } from './private-link'
 import { buildHostCleanupDeployScript } from './host-cleanup'
 import { buildHealthCheckScript, buildLaravelDeployScript } from './laravel-deploy'
 import { buildManagedServicesProbeScript, declaredManagedServices, formatMissingManagedServicesError, parseMissingManagedServices } from './managed-services-probe'
@@ -169,8 +170,12 @@ export async function deploySiteRelease(
   const productionEnv: Record<string, string> = environment === 'production'
     ? { APP_ENV: 'production', NODE_ENV: 'production' }
     : {}
+  // A linked environment uses the other box's PostgreSQL and Redis through the
+  // tunnel (environments.<env>.link), not services of its own.
+  const link = resolveEnvironmentLink(config, environment)
   const envWithServices: Record<string, string> = {
     ...dbEnv,
+    ...(link ? linkServicesEnv(link) : {}),
     ...mailEnv,
     ...typesenseEnv,
     ...proxyEnv,
@@ -871,6 +876,79 @@ async function ensureComputeDatabase(
 }
 
 /**
+ * Bring up the private link an environment declares (`environments.<env>.link`)
+ * and prove it: both boxes make their own key and only public keys cross, the
+ * box reached listens for this one and opens PostgreSQL and Redis on its end of
+ * the tunnel, and this box reaches each of them through it. Runs on every
+ * deploy of the linking environment; every step is idempotent. A link joins
+ * one box to one box.
+ */
+export async function ensurePrivateLink(
+  driver: CloudDriver,
+  options: Pick<DeployAllSitesOptions, 'config' | 'environment'>,
+  logger: ComputeDeployLogger,
+): Promise<boolean> {
+  const { config, environment } = options
+  const link = resolveEnvironmentLink(config, environment)
+  if (!link) return true
+  const slug = config.project.slug
+  const side = async (env: string) => {
+    const region = environmentRegion(config, env)
+    const targets = await driver.findComputeTargets({ slug, environment: env as EnvironmentType, role: 'app', stackName: resolveProjectStackName(config, env as EnvironmentType), region })
+    return { env, region, targets }
+  }
+  const [from, to] = await Promise.all([side(link.from), side(link.to)])
+  for (const box of [from, to]) {
+    if (box.targets.length !== 1) {
+      logger.error(`Private link ${link.from} -> ${link.to}: '${box.env}' has ${box.targets.length} app boxes; a link joins exactly one box to one box`)
+      return false
+    }
+  }
+  if (!to.targets[0]!.publicIp) {
+    logger.error(`Private link ${link.from} -> ${link.to}: '${link.to}' has no public IPv4 address to reach the tunnel at`)
+    return false
+  }
+  const run = (box: typeof from, commands: string[], comment: string) =>
+    driver.runRemoteDeploy({ region: box.region, targets: box.targets, commands, comment, tags: { Project: slug, Environment: box.env, Role: 'app' } })
+
+  logger.step(`Private link: ${link.from} -> ${link.to} (${link.services.join(', ')})`)
+  const keys: Record<string, string> = {}
+  for (const box of [from, to]) {
+    const result = await run(box, buildLinkKeyScript(), `ts-cloud private link key ${slug}/${box.env}`)
+    const key = result.success ? parseLinkPublicKey(result.perInstance[0]?.output) : null
+    if (!key) {
+      logger.error(`Private link: no WireGuard key from '${box.env}': ${result.error || result.perInstance[0]?.error || 'its output carried no public key'}`)
+      return false
+    }
+    keys[box.env] = key
+  }
+
+  const database = resolveAppDatabase(config)
+  const reached = await run(to, [
+    ...buildLinkInterfaceScript({ address: link.toAddress, listenPort: link.port, peer: { name: link.from, publicKey: keys[link.from]!, address: link.fromAddress } }),
+    ...buildLinkServicesScript({ link, database }),
+  ], `ts-cloud private link ${slug}/${link.to} for ${link.from}`)
+  for (const line of (reached.perInstance[0]?.output ?? '').split('\n').filter(l => l.startsWith('[ts-cloud]')))
+    logger.warn(line)
+  if (!reached.success) {
+    logger.error(`Private link: setting up '${link.to}' failed: ${reached.error || reached.perInstance[0]?.error || 'unknown error'}`)
+    return false
+  }
+
+  const reaching = await run(from, [
+    ...buildLinkInterfaceScript({ address: link.fromAddress, peer: { name: link.to, publicKey: keys[link.to]!, address: link.toAddress, endpoint: `${to.targets[0]!.publicIp}:${link.port}` } }),
+    ...buildLinkCheckScript({ link, databasePort: database?.port }),
+  ], `ts-cloud private link ${slug}/${link.from} to ${link.to}`)
+  if (!reaching.success) {
+    const said = (reaching.perInstance[0]?.output ?? '').split('\n').find(l => l.startsWith('[ts-cloud]'))
+    logger.error(`Private link: ${said ?? reaching.error ?? reaching.perInstance[0]?.error ?? 'unknown error'}`)
+    return false
+  }
+  logger.success(`Private link up: '${link.from}' reaches ${link.services.join(' and ')} on '${link.to}' at ${link.toAddress}`)
+  return true
+}
+
+/**
  * Deploy every site that targets the compute server — both dynamic apps
  * (`server` + `start`, run as systemd services) and static sites (`server`
  * without `start`, shipped to `/var/www/<site>`). Bucket sites are skipped.
@@ -987,6 +1065,10 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
   // tenant role + database would not exist unless someone created them by hand.
   // Ensure them before the first site ships (idempotent; no-op otherwise).
   if (!(await ensureComputeDatabase(driver, options, logger))) return false
+
+  // A linked environment (environments.<env>.link): the tunnel is up and the
+  // other box's services answer through it, or nothing ships.
+  if (!(await ensurePrivateLink(driver, options, logger))) return false
 
   // Use the internally-built dashboard tarball when we injected it; otherwise the
   // consumer supplies every tarball (the CLI builds the dashboard in its own loop).
