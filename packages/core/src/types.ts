@@ -455,7 +455,30 @@ export interface EnvironmentConfig {
    * @see ServerlessAppConfig
    */
   app?: ServerlessAppConfig
+  /**
+   * Per-environment changes to a site's processes, by site name. A second
+   * environment of the same app often must not run everything the first
+   * does: a regional replica reading the primary's database must not run
+   * its migrations (`preStart`), its scheduler, or workers on its queues.
+   * `env` is merged over the site's; every other field replaces the site's.
+   *
+   * @example
+   * ```ts
+   * environments: {
+   *   'eu-replica': {
+   *     type: 'production',
+   *     region: 'eu-central-1',
+   *     sites: { api: { preStart: ['bun install --frozen-lockfile'], scheduler: false, queues: [{ queue: 'eu-releases' }] } },
+   *   },
+   * }
+   * ```
+   * @see sitesForEnvironment
+   */
+  sites?: Record<string, EnvironmentSiteOverride>
 }
+
+/** The parts of a site an environment may change: its processes and its environment variables. */
+export type EnvironmentSiteOverride = Pick<SiteConfig, 'preStart' | 'queues' | 'scheduler' | 'daemons' | 'env'>
 
 export interface VpcFlowLogsConfig {
   /** Enable VPC Flow Logs on the generated VPC. Default `true` when an object is provided. */

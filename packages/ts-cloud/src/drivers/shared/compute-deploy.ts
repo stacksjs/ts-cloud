@@ -3,7 +3,7 @@ import type { RpxLanOptions, RpxLbAppBox } from './rpx-gateway'
 import { copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildMailEnv, hasManagementDashboardSite, resolveAppDatabase, resolveMailProxy, resolveMailService, resolveProjectStackName } from '@ts-cloud/core'
+import { buildMailEnv, hasManagementDashboardSite, resolveAppDatabase, resolveMailProxy, resolveMailService, resolveProjectStackName, sitesForEnvironment } from '@ts-cloud/core'
 import { describeCredentialReach, formatCredentialReach, unrelatedReachCount } from '../../deploy/attach-credentials'
 import { buildManagementDashboardArtifact, ensureManagementDashboard, managementDashboardSiteNames } from '../../deploy/management-dashboard'
 import { isPhpSite, resolveSiteKind, siteInstallBase } from '../../deploy/site-target'
@@ -942,7 +942,9 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
     }
   }
 
-  const sites = config.sites || {}
+  // Each site as this environment runs it: a replica environment may drop the
+  // primary's migrations, scheduler or queue workers (environments.<env>.sites).
+  const sites = sitesForEnvironment(config, environment)
   const deployable = Object.entries(sites).filter(([name, site]) => {
     if (!site) return false
     const kind = resolveSiteKind(site)

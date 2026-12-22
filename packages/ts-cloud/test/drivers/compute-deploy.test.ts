@@ -842,6 +842,64 @@ describe('renewRpxCertificates', () => {
   })
 })
 
+describe('deployAllComputeSites with an environment\'s site overrides', () => {
+  const replicaConfig: CloudConfig = {
+    project: { name: 'App', slug: 'my-app', region: 'us-east-1' },
+    environments: {
+      'production': { type: 'production' },
+      'eu-replica': {
+        type: 'production',
+        region: 'eu-central-1',
+        sites: { web: { preStart: ['bun install --frozen-lockfile'], scheduler: false, queues: [{ queue: 'eu-releases' }] } },
+      },
+    },
+    sites: {
+      web: {
+        domain: 'my-app.example.com',
+        port: 3000,
+        root: '.output',
+        start: 'bun run server.ts',
+        framework: 'stacks',
+        preStart: ['bun install --frozen-lockfile', 'bun x buddy migrate --force'],
+        scheduler: true,
+        queues: [{ queue: 'default,releases' }],
+      },
+    },
+  }
+
+  async function deployed(environment: string): Promise<string> {
+    const tempDir = mkdtempSync(join(tmpdir(), 'ts-cloud-deploy-'))
+    const tarball = join(tempDir, 'release.tar.gz')
+    writeFileSync(tarball, 'fake tarball')
+    const driver = createMockDriver()
+    process.env.TS_CLOUD_UI_DISABLE = '1'
+    try {
+      const ok = await deployAllComputeSites({ config: replicaConfig, environment: environment as never, driver, sha: 'abc', runtime: 'bun', tarballForSite: () => tarball, managementDashboard: false })
+      expect(ok).toBe(true)
+    }
+    finally {
+      delete process.env.TS_CLOUD_UI_DISABLE
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+    return (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls.map(call => call[0].commands.join('\n')).join('\n')
+  }
+
+  it('runs the replica without the primary\'s migrations and scheduler, on its own queue', async () => {
+    const primary = await deployed('production')
+    expect(primary).toContain('buddy migrate --force')
+    expect(primary).toContain('my-app-web-scheduler')
+    expect(primary).toContain('default,releases')
+
+    const replica = await deployed('eu-replica')
+    expect(replica).not.toContain('buddy migrate --force')
+    expect(replica).not.toMatch(/my-app-web-scheduler\.service\b[^\n]*(enable|start)/)
+    expect(replica).toContain('eu-releases')
+    expect(replica).not.toContain('default,releases')
+    // The configuration itself is untouched, so the next deploy of the primary is too.
+    expect(replicaConfig.sites!.web!.scheduler).toBe(true)
+  })
+})
+
 describe('deployAllComputeSites with rpx gateway', () => {
   const rpxConfig: CloudConfig = {
     project: { name: 'App', slug: 'my-app', region: 'fsn1' },
