@@ -1,3 +1,20 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.4...v0.17.5)
+
+## ✨ Features
+
+- **cloudflare**: let a project's own servers through with dns.zone.allowedServers ([0c46611](https://github.com/stacksjs/ts-cloud/commit/0c46611)) _(by Chris)_
+- **compute**: link one environment's box to another's over WireGuard ([1cb24e9](https://github.com/stacksjs/ts-cloud/commit/1cb24e9)) _(by Chris)_ ([#275](https://github.com/stacksjs/ts-cloud/issues/275))
+- **deploy**: let an environment change a site's processes (#276) ([1b0ea61](https://github.com/stacksjs/ts-cloud/commit/1b0ea61)) _(by Chris)_ ([#276](https://github.com/stacksjs/ts-cloud/issues/276), [#276](https://github.com/stacksjs/ts-cloud/issues/276), [#275](https://github.com/stacksjs/ts-cloud/issues/275))
+
+## 🐛 Bug Fixes
+
+- **dns**: remove the old server's AAAA when a site moves to one without IPv6 ([d3ed505](https://github.com/stacksjs/ts-cloud/commit/d3ed505)) _(by Chris)_
+- **compute**: require Redis to answer PING through the private link ([cb875e6](https://github.com/stacksjs/ts-cloud/commit/cb875e6)) _(by Chris)_ ([#277](https://github.com/stacksjs/ts-cloud/issues/277), [#275](https://github.com/stacksjs/ts-cloud/issues/275))
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.3...v0.17.4)
 
 ## ✨ Features
