@@ -3,6 +3,7 @@
  * API documentation: https://developers.cloudflare.com/api/resources/dns/subresources/records/
  */
 import type { CreateRecordResult, DeleteRecordResult, DnsProvider, DnsRecord, DnsRecordResult, DnsRecordType, ListRecordsResult } from './types'
+import { isIP } from 'node:net'
 import { PROXIABLE_RECORD_TYPES } from './types'
 import { hostCondition } from '../cdn/cloudflare-rules'
 
@@ -96,6 +97,34 @@ export const CLOUDFLARE_MANAGED_RULE_PREFIX = '[ts-cloud]'
 
 /** Ruleset phases ts-cloud manages rules in. */
 export type CloudflareRulesetPhase = 'http_request_cache_settings' | 'http_request_late_transform'
+
+/** A server let through a zone's checks: its address, or the address and a note for the dashboard. */
+export type CloudflareAllowedServer = string | { address: string, note?: string }
+
+/** One IP Access rule as the API returns it. */
+interface CloudflareAccessRule {
+  id: string
+  mode: string
+  notes?: string
+  configuration: { target: string, value: string }
+  scope?: { type?: string }
+}
+
+/**
+ * An address in the one spelling used to compare rules, with the target type
+ * Cloudflare files it under. Cloudflare answers with IPv6 written out in full,
+ * so comparing the text as configured would add the same server every deploy.
+ */
+export function parseAccessRuleAddress(address: string): { target: 'ip' | 'ip6' | 'ip_range', value: string } | null {
+  const [host = '', prefix, ...rest] = address.trim().split('/')
+  const family = isIP(host)
+  if (!family || rest.length > 0) return null
+
+  const value = family === 6 ? new URL(`http://[${host}]`).hostname.slice(1, -1) : host
+  if (prefix === undefined) return { target: family === 6 ? 'ip6' : 'ip', value }
+  if (!(family === 6 ? ['32', '48', '64'] : ['16', '24']).includes(prefix)) return null
+  return { target: 'ip_range', value: `${value}/${prefix}` }
+}
 
 export interface CloudflareProviderOptions {
   /** Zone id, so the API token can be scoped to a single zone. */
@@ -903,6 +932,92 @@ export class CloudflareProvider implements DnsProvider {
       }
       catch (error) {
         failed.push({ id, error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    return { changed, failed }
+  }
+
+  /** The zone's own IP Access rules. Rules inherited from the account or user are left out. */
+  private async listAccessRules(zoneId: string): Promise<CloudflareAccessRule[]> {
+    const rules: CloudflareAccessRule[] = []
+    for (let page = 1; ; page++) {
+      const response = await this.request<CloudflareAccessRule[]>('GET', `/zones/${zoneId}/firewall/access_rules/rules?per_page=100&page=${page}`)
+      rules.push(...(response.result || []))
+      if (page >= (response.result_info?.total_pages ?? 1)) break
+    }
+    return rules.filter(rule => (rule.scope?.type ?? 'zone') === 'zone')
+  }
+
+  /**
+   * Let a project's own servers through the zone's bot and security checks,
+   * and withdraw the rules of servers it no longer lists.
+   *
+   * Written as IP Access rules, the one allow-list Bot Fight Mode honours on
+   * the free plan. Only rules carrying {@link CLOUDFLARE_MANAGED_RULE_PREFIX}
+   * in their note are ever removed. An address somebody allowed by hand counts
+   * as allowed, and one blocked by hand is reported rather than overruled.
+   */
+  async applyAllowedServers(
+    domain: string,
+    servers: readonly CloudflareAllowedServer[],
+  ): Promise<{ changed: Array<{ id: string, from: unknown, to: unknown }>, failed: Array<{ id: string, error: string }> }> {
+    const changed: Array<{ id: string, from: unknown, to: unknown }> = []
+    const failed: Array<{ id: string, error: string }> = []
+    const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+
+    const wanted = new Map<string, { target: 'ip' | 'ip6' | 'ip_range', note?: string }>()
+    for (const server of servers) {
+      const { address, note } = typeof server === 'string' ? { address: server, note: undefined } : server
+      const parsed = parseAccessRuleAddress(address)
+      if (parsed) wanted.set(parsed.value, { target: parsed.target, note })
+      else failed.push({ id: `allowed server ${address}`, error: 'not an IP address or a range Cloudflare accepts (IPv4 /16 or /24, IPv6 /32, /48 or /64)' })
+    }
+    // A mistyped address must not read as "withdraw the rule it used to have".
+    const complete = failed.length === 0
+
+    let zoneId: string
+    let rules: CloudflareAccessRule[]
+    try {
+      zoneId = await this.getZoneId(domain)
+      rules = await this.listAccessRules(zoneId)
+    }
+    catch (error) {
+      failed.push({ id: 'allowed servers', error: `${reason(error)} (the token needs Zone > Firewall Services: Edit)` })
+      return { changed, failed }
+    }
+
+    const existing = new Map(rules.map(rule => [parseAccessRuleAddress(rule.configuration.value)?.value ?? rule.configuration.value, rule]))
+    for (const [value, { target, note }] of wanted) {
+      const id = `allowed server ${value}`
+      const rule = existing.get(value)
+      if (rule?.mode === 'whitelist') continue
+      if (rule) {
+        failed.push({ id, error: `the zone already has a '${rule.mode}' rule for this address; remove it first` })
+        continue
+      }
+      try {
+        await this.request('POST', `/zones/${zoneId}/firewall/access_rules/rules`, {
+          mode: 'whitelist',
+          configuration: { target, value },
+          notes: `${CLOUDFLARE_MANAGED_RULE_PREFIX} ${note ?? 'allowed server'}`,
+        })
+        changed.push({ id, from: 'checked', to: 'allowed' })
+      }
+      catch (error) {
+        failed.push({ id, error: reason(error) })
+      }
+    }
+
+    if (!complete) return { changed, failed }
+    for (const [value, rule] of existing) {
+      if (wanted.has(value) || rule.mode !== 'whitelist' || !rule.notes?.startsWith(CLOUDFLARE_MANAGED_RULE_PREFIX)) continue
+      const id = `allowed server ${value}`
+      try {
+        await this.request('DELETE', `/zones/${zoneId}/firewall/access_rules/rules/${rule.id}`)
+        changed.push({ id, from: 'allowed', to: 'checked' })
+      }
+      catch (error) {
+        failed.push({ id, error: reason(error) })
       }
     }
     return { changed, failed }

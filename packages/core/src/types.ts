@@ -2424,6 +2424,21 @@ export interface DnsZoneConfig {
    * local to one data center.
    */
   tieredCache?: 'smart' | 'generic' | 'off'
+  /**
+   * Servers of your own whose requests skip Cloudflare's bot and security
+   * checks: CI runners, workers and other machines that call this zone. Bot
+   * Fight Mode challenges them like any other script, and on the free plan it
+   * cannot be skipped by a path rule, only by address.
+   *
+   * Each entry is an IPv4 or IPv6 address, or a range Cloudflare accepts
+   * (IPv4 /16 or /24, IPv6 /32, /48 or /64). List only fixed addresses you
+   * control: everything sent from them is trusted.
+   *
+   * The list is kept true on every deploy. An address dropped from it loses its
+   * rule, `[]` removes them all, and leaving it out changes nothing. Rules made
+   * by hand in the dashboard are never changed or removed.
+   */
+  allowedServers?: Array<string | { address: string, note?: string }>
 }
 
 /**

@@ -42,6 +42,7 @@ Scope it to the single zone you're deploying:
 | Zone → **Cache Purge** → Purge | Zone | Purging the edge cache after a deploy |
 | Zone → **Cache Rules** → Edit | Zone | Per-extension edge/browser TTLs |
 | Zone → **Transform Rules** → Edit | Zone | The origin-guard header (only if `secret` is set) |
+| Zone → **Firewall Services** → Edit | Zone | `allowedServers` (only if declared) |
 
 Zone Resources: **Include → Specific zone → `<your domain>`**.
 
@@ -138,6 +139,45 @@ certificate, step 3 finds it and flips them orange.
 
 Set `cloudflare.skipOriginProbe: true` to skip the check when you know the
 certificate is already in place.
+
+## Moving a site to another server
+
+A deploy points each site's `A` record at its server, and the `AAAA` too when
+the server has an IPv6 address. If a name moves to a server **without** one, the
+previous server's `AAAA` is removed. Left in place it would keep sending part of
+the traffic to the old server, proxied or not. The deploy names each record it
+removes.
+
+An `AAAA` beside an `A` record that did not change is left alone, because the
+server may have an IPv6 address ts-cloud was not told about.
+
+## Letting your own servers through
+
+Bot Fight Mode challenges every script, including your own CI runners and
+workers, and on the free plan it can only be skipped by address:
+
+```ts
+infrastructure: {
+  dns: {
+    provider: 'cloudflare',
+    domain: 'example.com',
+    zone: {
+      allowedServers: [
+        { address: '192.0.2.10', note: 'CI runner' },
+        '2001:db8::10',
+      ],
+    },
+  },
+}
+```
+
+Each entry becomes an IP Access rule that skips the zone's bot and security
+checks. Ranges work where Cloudflare takes them: IPv4 `/16` and `/24`, IPv6
+`/32`, `/48` and `/64`. List only fixed addresses you control.
+
+The list is kept true on every deploy. Dropping an address removes its rule,
+`[]` removes them all, and leaving `allowedServers` out changes nothing. Rules
+made by hand in the dashboard are never changed or removed.
 
 ## Proxy state is sticky
 

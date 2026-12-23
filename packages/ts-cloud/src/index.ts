@@ -552,6 +552,7 @@ export {
   createRoute53Validator,
 } from './dns'
 export type {
+  CloudflareAllowedServer,
   CloudflareManagedHeaders,
   CloudflareProviderOptions,
   CloudflareRule,
