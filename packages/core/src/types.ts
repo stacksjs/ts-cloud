@@ -2532,6 +2532,20 @@ export interface DnsConfig {
    */
   zone?: DnsZoneConfig
   /**
+   * Clear the DNS provider's edge cache at the end of a deploy.
+   *
+   * For hosts proxied by hand in the Cloudflare dashboard, where nothing else
+   * in this config says there is an edge to clear. A cache rule there can keep
+   * HTML whatever the origin's `Cache-Control` says, and visitors then get the
+   * previous release until it expires. `false` never purges. Left out, the
+   * deploy decides from `registrar.proxied` and `zone`.
+   *
+   * Cloudflare only, and read by Stacks' `buddy deploy`; `cloud deploy` purges
+   * through {@link CloudflareCdnConfig.purgeOnDeploy}. The token needs
+   * `Zone > Cache Purge > Purge`.
+   */
+  purgeOnDeploy?: boolean
+  /**
    * Records to publish on every deploy, alongside the address records ts-cloud
    * derives from `sites`.
    *

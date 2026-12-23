@@ -228,6 +228,10 @@ rewrite only its own rules and carry yours through untouched.
 The edge cache is purged for the fronted hosts at the end of each deploy
 (`cloudflare.purgeOnDeploy: false` to disable).
 
+A Stacks app whose hosts were proxied by hand in the dashboard, with no
+`cloudflare` block, sets `infrastructure.dns.purgeOnDeploy: true` instead, and
+`buddy deploy` clears the zone's cache.
+
 ## Origin lockdown
 
 Cloudflare's proxy hides the origin IP but doesn't prevent someone who discovers
