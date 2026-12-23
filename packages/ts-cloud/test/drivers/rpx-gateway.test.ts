@@ -1382,10 +1382,41 @@ describe('site aliases', () => {
     expect(resolveWildcardDnsCredentials({})).toBeUndefined()
   })
 
+  describe('a zone on Cloudflare', () => {
+    const both = { PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_KEY: 'sk1', CLOUDFLARE_API_TOKEN: ' cf-token ' }
+    const onCloudflare = buildRpxConfig(aliased, { proxy: tlsProxy, slug: 'training', dnsProvider: 'cloudflare' })
+
+    it('takes the declared provider\'s keys and never the registrar\'s', () => {
+      expect(resolveWildcardDnsCredentials(both, 'cloudflare')).toEqual({ cloudflareApiToken: 'cf-token' })
+      expect(resolveWildcardDnsCredentials({ ...both, CLOUDFLARE_ZONE_ID: 'zone1' }, 'cloudflare')).toEqual({ cloudflareApiToken: 'cf-token', cloudflareZoneId: 'zone1' })
+      expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_KEY: 'sk1' }, 'cloudflare')).toBeUndefined()
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf-token' }, 'porkbun')).toBeUndefined()
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf\nINJECTED=1' }, 'cloudflare')).toBeUndefined()
+    })
+
+    it('without a declared provider keeps Porkbun first, then Cloudflare', () => {
+      expect(resolveWildcardDnsCredentials(both)).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf-token' })).toEqual({ cloudflareApiToken: 'cf-token' })
+    })
+
+    it('names the provider in the renewal script and writes only its token to the root-only file', () => {
+      const script = buildCertManagementCommands({ config: onCloudflare, proxy: tlsProxy, slug: 'training', dnsCredentials: { cloudflareApiToken: 'cf-token' } }).join('\n')
+      expect(script).toContain(`wildcard 'hq.training' '/var/www/training-main/shared/.env' 'cloudflare'`)
+      expect(script).toContain('\nCLOUDFLARE_API_TOKEN=cf-token\n')
+      expect(script.split('cf-token').length).toBe(2)
+      expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+    })
+
+    it('declares no provider for one the renewal unit cannot write to', () => {
+      const config = buildRpxConfig(aliased, { proxy: tlsProxy, slug: 'training', dnsProvider: 'route53' })
+      expect(config.wildcardCerts?.[0]).not.toHaveProperty('dnsProvider')
+    })
+  })
+
   describe('the renewal script, run', () => {
     // The wildcard lines under sh with a stand-in tlsx that prints the keys it
     // was handed: which file wins is behaviour, not a string in the script.
-    function renew(files: { credentials?: string, siteEnv?: string }): string {
+    function renew(files: { credentials?: string, siteEnv?: string, dnsProvider?: 'porkbun' | 'cloudflare', issued?: boolean }): string {
       const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-wildcard-'))
       try {
         const credentialsFile = join(dir, 'dns-credentials.env')
@@ -1393,15 +1424,19 @@ describe('site aliases', () => {
         if (files.credentials !== undefined) writeFileSync(credentialsFile, files.credentials)
         if (files.siteEnv !== undefined) writeFileSync(siteEnvFile, files.siteEnv)
         const stub = join(dir, 'tlsx.sh')
-        writeFileSync(stub, 'echo "tlsx key=$PORKBUN_API_KEY secret=$PORKBUN_SECRET_KEY"\n')
+        writeFileSync(stub, files.dnsProvider === 'cloudflare' || files.credentials?.includes('CLOUDFLARE')
+          ? 'echo "tlsx $1 $(echo "$*" | grep -o -- "--dns-provider [a-z]*") token=$CLOUDFLARE_API_TOKEN zone=$CLOUDFLARE_ZONE_ID porkbun=${PORKBUN_API_KEY-unset}"\n'
+          : 'echo "tlsx key=$PORKBUN_API_KEY secret=$PORKBUN_SECRET_KEY"\n')
+        if (files.issued) writeFileSync(join(dir, '_wildcard.hq.training.crt'), 'pem')
         const script = [
           'set -u',
           `CERTS='${dir}'`,
           `EMAIL='hello@hq.training'`,
           `TLSX='sh ${stub}'`,
-          ...wildcardCertLines([{ domain: '*.hq.training', dnsEnvFile: siteEnvFile }], credentialsFile),
+          ...wildcardCertLines([{ domain: '*.hq.training', dnsProvider: files.dnsProvider, dnsEnvFile: siteEnvFile }], credentialsFile),
         ].join('\n')
-        const result = Bun.spawnSync(['sh'], { stdin: Buffer.from(script) })
+        const env = { PATH: process.env.PATH }
+        const result = Bun.spawnSync(['sh'], { stdin: Buffer.from(script), env })
         expect(result.exitCode).toBe(0)
         return result.stdout.toString().trim()
       }
@@ -1434,6 +1469,24 @@ describe('site aliases', () => {
         credentials: 'PORKBUN_API_KEY=pk-root\n',
         siteEnv: 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n',
       })).toBe('tlsx key=pk-site secret=sk-site')
+    })
+
+    it('issues and renews at Cloudflare with the token alone', () => {
+      const credentials = 'CLOUDFLARE_API_TOKEN=cf-token\n'
+      const siteEnv = 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n'
+      expect(renew({ credentials, siteEnv, dnsProvider: 'cloudflare' }))
+        .toBe('tlsx acme:issue --dns-provider cloudflare token=cf-token zone= porkbun=unset')
+      expect(renew({ credentials: `${credentials}CLOUDFLARE_ZONE_ID=zone1\n`, siteEnv, dnsProvider: 'cloudflare', issued: true }))
+        .toBe('tlsx acme:renew --dns-provider cloudflare token=cf-token zone=zone1 porkbun=unset')
+      // No declared provider: the token the box holds says where the zone is.
+      expect(renew({ credentials, siteEnv, issued: true }))
+        .toBe('tlsx acme:renew --dns-provider cloudflare token=cf-token zone= porkbun=unset')
+    })
+
+    it('never falls back to the registrar when the zone is declared at Cloudflare', () => {
+      const output = renew({ credentials: 'PORKBUN_API_KEY=pk\nPORKBUN_SECRET_KEY=sk\n', dnsProvider: 'cloudflare', issued: true })
+      expect(output).toContain('wildcard *.hq.training skipped: no CLOUDFLARE_API_TOKEN')
+      expect(output).not.toContain('tlsx ')
     })
 
     it('skips, without failing the unit, when neither file holds the keys', () => {

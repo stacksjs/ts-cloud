@@ -177,7 +177,7 @@ async function runSiteMove(siteName: string, options: SiteMoveCommandOptions): P
           // nothing on the network trusts. The box's address is not known
           // here, so the leaf covers the LAN names but no iPAddress SAN until
           // the next deploy of that project puts one back.
-          config: buildRpxConfig(config.sites ?? {}, { proxy, slug, lan: resolveGatewayLan(config) }),
+          config: buildRpxConfig(config.sites ?? {}, { proxy, dnsProvider: config.infrastructure?.dns?.provider, slug, lan: resolveGatewayLan(config) }),
           slug,
           preserveManagementDashboardRoutes: true,
         }).join('\n'))

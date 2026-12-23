@@ -192,7 +192,7 @@ export function buildSshBootstrapScript(options: SshBootstrapOptions): string {
       }
     : undefined
   const rpxConfig =
-    compute.proxy?.engine === 'rpx' ? buildRpxConfig(sites, { proxy: compute.proxy, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment: options.environment, environmentType: options.environment }) }) : undefined
+    compute.proxy?.engine === 'rpx' ? buildRpxConfig(sites, { proxy: compute.proxy, dnsProvider: config.infrastructure?.dns?.provider, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment: options.environment, environmentType: options.environment }) }) : undefined
   const rpxProvision =
     compute.proxy?.engine === 'rpx' && rpxConfig
       ? buildRpxProvisionScript({

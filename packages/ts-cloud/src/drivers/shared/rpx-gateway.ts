@@ -449,6 +449,12 @@ export interface WildcardCert {
   /** `*.example.com`. */
   domain: string
   /**
+   * Who serves the zone, from `infrastructure.dns.provider`. Left out when the
+   * project declares none this unit can write to: the renewal then uses
+   * whichever provider's keys the box holds.
+   */
+  dnsProvider?: WildcardDnsProvider
+  /**
    * The site's own env file on the box. The renewal unit reads
    * `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY` from it only when the project's
    * root-only file ({@link wildcardDnsCredentialsPath}) does not hold them:
@@ -468,10 +474,31 @@ export interface WildcardCert {
  */
 export const WILDCARD_DNS_CREDENTIALS_DIR = '/etc/ts-cloud/dns-credentials'
 
+/** The DNS providers tlsx can answer a dns-01 challenge at. */
+export type WildcardDnsProvider = 'porkbun' | 'cloudflare'
+
 /** The DNS provider keys a deploy hands to the box's wildcard renewal unit. */
-export interface WildcardDnsCredentials {
-  porkbunApiKey: string
-  porkbunSecretKey: string
+export type WildcardDnsCredentials =
+  | { porkbunApiKey: string, porkbunSecretKey: string }
+  | {
+    /** Needs `Zone / DNS / Edit` on the zone. */
+    cloudflareApiToken: string
+    /** For a token that may not look its zone up by name. */
+    cloudflareZoneId?: string
+  }
+
+/** `infrastructure.dns.provider`, when it is one the renewal unit can use. */
+export function wildcardDnsProvider(declared: string | undefined): WildcardDnsProvider | undefined {
+  return declared === 'porkbun' || declared === 'cloudflare' ? declared : undefined
+}
+
+/** The credentials file's lines, or none when a value could not survive as one. */
+function wildcardDnsCredentialLines(credentials: WildcardDnsCredentials): string[] {
+  const entries = 'cloudflareApiToken' in credentials
+    ? [['CLOUDFLARE_API_TOKEN', credentials.cloudflareApiToken], ['CLOUDFLARE_ZONE_ID', credentials.cloudflareZoneId]]
+    : [['PORKBUN_API_KEY', credentials.porkbunApiKey], ['PORKBUN_SECRET_KEY', credentials.porkbunSecretKey]]
+  const held = entries.filter((entry): entry is [string, string] => entry[1] !== undefined)
+  return held.every(([, value]) => isEnvLineValue(value)) ? held.map(([key, value]) => `${key}=${value}`) : []
 }
 
 function renewalSlug(slug: string | undefined): string {
@@ -489,8 +516,29 @@ export function wildcardDnsCredentialsPath(slug?: string): string {
  * The same variables the deploy already reconciles DNS records with. A value
  * is written as one `KEY=value` line, so one that could not survive that
  * (a line break, a quote) is no credential at all rather than a broken file.
+ *
+ * With a declared `provider`, only that one's keys count. A registrar's keys
+ * stay in the environment after its zone has moved elsewhere, and a challenge
+ * written there is written where Let's Encrypt never looks. With none
+ * declared, Porkbun's are used if held, else Cloudflare's.
  */
-export function resolveWildcardDnsCredentials(env: Record<string, string | undefined> = process.env): WildcardDnsCredentials | undefined {
+export function resolveWildcardDnsCredentials(
+  env: Record<string, string | undefined> = process.env,
+  provider?: WildcardDnsProvider,
+): WildcardDnsCredentials | undefined {
+  if (provider !== 'cloudflare') {
+    const porkbun = resolvePorkbunCredentials(env)
+    if (porkbun || provider === 'porkbun') return porkbun
+  }
+
+  const cloudflareApiToken = env.CLOUDFLARE_API_TOKEN?.trim()
+  const cloudflareZoneId = env.CLOUDFLARE_ZONE_ID?.trim() || undefined
+  if (!cloudflareApiToken || !isEnvLineValue(cloudflareApiToken)) return undefined
+  if (cloudflareZoneId && !isEnvLineValue(cloudflareZoneId)) return undefined
+  return { cloudflareApiToken, ...(cloudflareZoneId ? { cloudflareZoneId } : {}) }
+}
+
+function resolvePorkbunCredentials(env: Record<string, string | undefined>): WildcardDnsCredentials | undefined {
   const porkbunApiKey = env.PORKBUN_API_KEY?.trim()
   const porkbunSecretKey = (env.PORKBUN_SECRET_KEY ?? env.PORKBUN_SECRET_API_KEY)?.trim()
   if (!porkbunApiKey || !porkbunSecretKey) return undefined
@@ -524,13 +572,14 @@ export function wildcardDnsCredentialsCommands(
 ): string[] {
   const path = wildcardDnsCredentialsPath(slug)
   if (certs.length === 0) return [`rm -f ${path}`]
-  if (!credentials || !isEnvLineValue(credentials.porkbunApiKey) || !isEnvLineValue(credentials.porkbunSecretKey)) return []
+  const lines = credentials ? wildcardDnsCredentialLines(credentials) : []
+  if (lines.length === 0) return []
   return [
     'install -d -m 0755 /etc/ts-cloud',
     `install -d -m 0700 ${WILDCARD_DNS_CREDENTIALS_DIR}`,
     ...writeFileHeredoc(
       path,
-      `PORKBUN_API_KEY=${credentials.porkbunApiKey}\nPORKBUN_SECRET_KEY=${credentials.porkbunSecretKey}`,
+      lines.join('\n'),
       'TS_CLOUD_DNS_CREDENTIALS_EOF',
       '0600',
     ),
@@ -559,6 +608,8 @@ export interface BuildRpxConfigOptions {
   mail?: ResolvedMailService
   /** Proxy config from `infrastructure.compute.proxy`. */
   proxy: ComputeProxyConfig
+  /** `infrastructure.dns.provider`: where wildcard certificates answer their dns-01 challenge. */
+  dnsProvider?: string
   /** Directory static sites are shipped to. @default '/var/www' */
   wwwRoot?: string
   /**
@@ -633,6 +684,7 @@ function buildRpxConfigInternal(
   // Wildcard aliases: routed, given a certificate name, but never part of the
   // http-01 set or the on-demand allowlist (see SiteConfig.aliases).
   const wildcards = new Map<string, WildcardCert>()
+  const dnsProvider = wildcardDnsProvider(options.dnsProvider)
 
   for (const [name, site] of Object.entries(sites)) {
     if (!site || !site.domain) continue
@@ -650,7 +702,7 @@ function buildRpxConfigInternal(
           proxies.push({ ...route, to: alias, id: deriveRouteId(alias, route.path) })
         if (isWildcardHost(alias)) {
           if (!wildcards.has(alias))
-            wildcards.set(alias, { domain: alias, dnsEnvFile: `${wwwRoot}/${installSlug}-${name}/shared/.env` })
+            wildcards.set(alias, { domain: alias, ...(dnsProvider ? { dnsProvider } : {}), dnsEnvFile: `${wwwRoot}/${installSlug}-${name}/shared/.env` })
         }
         else {
           domains.add(alias)
@@ -1529,9 +1581,10 @@ export function certDomainsForConfig(config: RpxGatewayConfig): string[] {
  * within 30 days of expiry, like the http-01 ones above it.
  *
  * http-01 cannot prove control of a wildcard, so these need the DNS
- * provider's API. Its two keys come from `credentialsFile`, the project's
- * root-only file the deploy writes ({@link wildcardDnsCredentialsPath}), and
- * are set for the tlsx command alone. A box an older client deployed has no
+ * provider's API: the one the project declares, else Cloudflare when the box
+ * holds a token for it, else Porkbun. The keys come from `credentialsFile`, the
+ * project's root-only file the deploy writes ({@link wildcardDnsCredentialsPath}),
+ * and are set for the tlsx command alone. For Porkbun, a box an older client deployed has no
  * such file and keeps the keys in the site's own env file, so that is read
  * when the first does not hold both - as a pair, never one key from each -
  * and nothing else in either file is loaded. A wildcard with keys in neither
@@ -1543,7 +1596,7 @@ export function certDomainsForConfig(config: RpxGatewayConfig): string[] {
 export function wildcardCertLines(certs: WildcardCert[], credentialsFile: string = wildcardDnsCredentialsPath()): string[] {
   if (certs.length === 0) return []
   const lines = [
-    '# Wildcards: dns-01 (Porkbun). Keys come from the project\'s root-only file, else',
+    '# Wildcards: dns-01 (Porkbun or Cloudflare). Keys come from the project\'s root-only file, else',
     '# (boxes deployed by older clients) the site\'s env file, for tlsx alone.',
     `DNS_CREDENTIALS='${credentialsFile.replace(/'/g, '')}'`,
     'dns_env() {',
@@ -1553,7 +1606,23 @@ export function wildcardCertLines(certs: WildcardCert[], credentialsFile: string
     'wildcard() {',
     '  apex="$1"',
     '  envfile="$2"',
+    '  provider="$3"',
     '  name="*.$apex"',
+    '  token=$(dns_env "$DNS_CREDENTIALS" CLOUDFLARE_API_TOKEN)',
+    '  if [ -z "$provider" ] && [ -n "$token" ]; then provider=cloudflare; fi',
+    '  if [ "$provider" = cloudflare ]; then',
+    '    if [ -z "$token" ]; then',
+    '      echo "wildcard $name skipped: no CLOUDFLARE_API_TOKEN in $DNS_CREDENTIALS (non-fatal)"',
+    '      return 0',
+    '    fi',
+    '    zone=$(dns_env "$DNS_CREDENTIALS" CLOUDFLARE_ZONE_ID)',
+    '    if [ ! -s "$CERTS/_wildcard.$apex.crt" ]; then',
+    '      CLOUDFLARE_API_TOKEN="$token" CLOUDFLARE_ZONE_ID="$zone" $TLSX acme:issue -d "$name" --method dns-01 --dns-provider cloudflare --dir "$CERTS" --prod --email "$EMAIL" || echo "issue $name failed (non-fatal)"',
+    '    else',
+    '      CLOUDFLARE_API_TOKEN="$token" CLOUDFLARE_ZONE_ID="$zone" $TLSX acme:renew --domains "$name" --method dns-01 --dns-provider cloudflare --dir "$CERTS" --days 30 --prod --email "$EMAIL" || echo "renew $name failed (non-fatal)"',
+    '    fi',
+    '    return 0',
+    '  fi',
     '  key=$(dns_env "$DNS_CREDENTIALS" PORKBUN_API_KEY)',
     '  secret=$(dns_env "$DNS_CREDENTIALS" PORKBUN_SECRET_KEY)',
     '  if [ -z "$key" ] || [ -z "$secret" ]; then',
@@ -1573,7 +1642,7 @@ export function wildcardCertLines(certs: WildcardCert[], credentialsFile: string
   ]
   for (const cert of certs) {
     const apex = cert.domain.replace(/^\*\./, '')
-    lines.push(`wildcard '${apex}' '${cert.dnsEnvFile.replace(/'/g, '')}'`)
+    lines.push(`wildcard '${apex}' '${cert.dnsEnvFile.replace(/'/g, '')}' '${cert.dnsProvider ?? ''}'`)
   }
   return lines
 }

@@ -390,7 +390,7 @@ export class HetznerDriver implements CloudDriver {
       mailProxy?.engine === 'rpx'
         ? buildRpxProvisionScript({
             proxy: mailProxy,
-            config: buildRpxConfig(sites, { proxy: mailProxy, slug: config.project.slug, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) }),
+            config: buildRpxConfig(sites, { proxy: mailProxy, dnsProvider: config.infrastructure?.dns?.provider, slug: config.project.slug, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) }),
             slug: config.project.slug,
             bunBin: compute.runtime === 'node' || compute.runtime === 'deno' ? undefined : '/usr/local/bin/bun',
           })

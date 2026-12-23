@@ -22,7 +22,7 @@ import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
 import { resolveNotifications, sendNotifications } from './notifications'
 import { buildPhpFpmPoolScript, phpFpmPoolListen } from './php-fpm-pool'
 import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
-import type { WildcardDnsCredentials } from './rpx-gateway'
+import type { WildcardCert, WildcardDnsCredentials } from './rpx-gateway'
 import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
 import { buildTypesenseEnv, buildTypesenseProvisionScript, typesenseReconcileTimeoutSeconds } from './typesense-provision'
@@ -508,7 +508,8 @@ export interface DeployAllSitesOptions {
    * DNS provider keys for the box's wildcard certificate renewals. Written to
    * a root-only file per project, outside every site's `.env`, and only when
    * a site declares a wildcard alias. Defaults to the deploying process's own
-   * `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`, so a site's `env` never has to
+   * `CLOUDFLARE_API_TOKEN` or `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`,
+   * following `infrastructure.dns.provider`, so a site's `env` never has to
    * carry them.
    */
   dnsCredentials?: WildcardDnsCredentials
@@ -516,11 +517,11 @@ export interface DeployAllSitesOptions {
 
 /** The keys to hand the box, or none: a project without a wildcard is never sent any. */
 function wildcardDnsCredentialsFor(
-  rpxConfig: { wildcardCerts?: unknown[] },
+  rpxConfig: { wildcardCerts?: WildcardCert[] },
   explicit: WildcardDnsCredentials | undefined,
 ): WildcardDnsCredentials | undefined {
   if (!rpxConfig.wildcardCerts?.length) return undefined
-  return explicit ?? resolveWildcardDnsCredentials()
+  return explicit ?? resolveWildcardDnsCredentials(process.env, rpxConfig.wildcardCerts[0]?.dnsProvider)
 }
 
 function shellSingleQuote(value: string): string {
@@ -1226,7 +1227,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
   // them here would silently strip the local CA from a working box on its
   // next deploy and leave it serving a certificate nothing trusts.
   const lan = await resolveDeployLan(config, stackName, options.cwd)
-  const rpxConfig = buildRpxConfig(sites, { proxy, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) })
+  const rpxConfig = buildRpxConfig(sites, { proxy, dnsProvider: config.infrastructure?.dns?.provider, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) })
   if (rpxConfig.proxies.length === 0) {
     logger.warn('rpx gateway: no server sites with a domain to route — skipping gateway reload.')
     return true
@@ -1304,7 +1305,7 @@ export async function renewRpxCertificates(
   const proxy = resolveMailProxy(routeSource, { environment }) ?? resolveMailProxy(config, { environment })
   if (proxy?.engine !== 'rpx' || !proxy.onDemandTls) return true
 
-  const rpxConfig = buildRpxConfig(routeSource.sites || {}, { proxy, slug: config.project.slug, mail: resolveMailService(config, { environment }) })
+  const rpxConfig = buildRpxConfig(routeSource.sites || {}, { proxy, dnsProvider: config.infrastructure?.dns?.provider, slug: config.project.slug, mail: resolveMailService(config, { environment }) })
   if (rpxConfig.proxies.length === 0) return true
   const certDomains = certDomainsForConfig(rpxConfig)
   if (certDomains.length === 0) return true

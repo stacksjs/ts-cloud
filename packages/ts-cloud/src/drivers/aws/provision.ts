@@ -175,7 +175,7 @@ export function buildAwsUserData(config: CloudConfig, environment?: string): str
     compute.proxy?.engine === 'rpx'
       ? buildRpxProvisionScript({
           proxy: compute.proxy,
-          config: buildRpxConfig(config.sites ?? {}, { proxy: compute.proxy, slug: config.project.slug, mail: resolveMailService(config, { environment }) }),
+          config: buildRpxConfig(config.sites ?? {}, { proxy: compute.proxy, dnsProvider: config.infrastructure?.dns?.provider, slug: config.project.slug, mail: resolveMailService(config, { environment }) }),
           slug: config.project.slug,
           bunBin: compute.runtime === 'node' || compute.runtime === 'deno' ? undefined : '/usr/local/bin/bun',
         })

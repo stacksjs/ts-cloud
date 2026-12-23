@@ -271,6 +271,7 @@ export type {
   RpxLbAppBox,
   RpxRoute,
   WildcardDnsCredentials,
+  WildcardDnsProvider,
 } from './shared/rpx-gateway'
 export {
   buildCloudFrontOriginConfig,

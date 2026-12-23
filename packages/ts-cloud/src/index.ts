@@ -504,6 +504,7 @@ export type {
   SshTransport,
   SshTransportOptions,
   WildcardDnsCredentials,
+  WildcardDnsProvider,
 } from './drivers'
 export {
   dashboardActions,

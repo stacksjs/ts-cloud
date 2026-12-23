@@ -1763,14 +1763,17 @@ export interface SiteConfig {
    * A literal alias (`app.example.com`) joins the site's normal http-01
    * certificates. A wildcard (`*.example.com`) is one Let's Encrypt
    * wildcard certificate, which only the dns-01 challenge can issue, so the
-   * domain must be at Porkbun. The deploy takes `PORKBUN_API_KEY` /
-   * `PORKBUN_SECRET_KEY` from its own environment (the keys it already
-   * reconciles DNS with) and writes them to a root-only file on the box,
+   * zone must be served by Porkbun or Cloudflare. Say which with
+   * `infrastructure.dns.provider`: a registrar's keys do nothing for a zone
+   * whose nameservers have moved. The deploy takes `PORKBUN_API_KEY` /
+   * `PORKBUN_SECRET_KEY`, or `CLOUDFLARE_API_TOKEN` (`Zone / DNS / Edit`, plus
+   * `CLOUDFLARE_ZONE_ID` if it cannot look the zone up), from its own
+   * environment (the keys it already reconciles DNS with) and writes them to a root-only file on the box,
    * `/etc/ts-cloud/dns-credentials/<slug>.env`, which the renewal unit
    * reads. They do not belong in the site's `env`: the running app has no
    * use for keys that can rewrite its DNS zone. A box last deployed by an
    * older client has no such file, and there the unit still reads the two
-   * keys (and only those) from the site's shared `.env`. Wildcards are never
+   * Porkbun keys (and only those) from the site's shared `.env`. Wildcards are never
    * issued on demand.
    *
    * Under nginx they are extra `server_name`s on the same vhost.
