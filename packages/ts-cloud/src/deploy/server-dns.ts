@@ -94,6 +94,51 @@ export async function removeStaleServerAddressRecords(
 }
 
 /**
+ * The AAAA records of a hostname that is about to move to a box without a
+ * published IPv6 address. Call this BEFORE writing the new A record.
+ *
+ * Skipping the AAAA pass for such a box used to leave the previous server's
+ * AAAA in place, so visitors and proxies that prefer IPv6 kept reaching the
+ * old machine after a move that otherwise looked complete.
+ *
+ * Only a move counts: the name has A records and none is `ipv4`. A driver may
+ * simply not know the address of a dual-stack box, so an AAAA beside an
+ * unchanged A record is left alone.
+ */
+export async function ipv6RecordsLeftByMove(
+  provider: DnsProvider,
+  zone: string,
+  hostname: string,
+  ipv4: string,
+): Promise<DnsRecordResult[]> {
+  if (typeof provider?.listRecords !== 'function') return []
+  const listed = await provider.listRecords(zone)
+  if (!listed?.success || !Array.isArray(listed.records)) return []
+
+  const own = listed.records.filter(record => matchesHostname(record, zone, hostname))
+  const current = own.filter(record => record.type === 'A')
+  if (current.length === 0 || current.some(record => record.content === ipv4)) return []
+  return own.filter(record => record.type === 'AAAA')
+}
+
+/** Delete the records {@link ipv6RecordsLeftByMove} found, once the new A record is in place. */
+export async function removeIpv6LeftByMove(
+  provider: DnsProvider,
+  zone: string,
+  hostname: string,
+  records: DnsRecordResult[],
+): Promise<string[]> {
+  const messages: string[] = []
+  for (const record of records) {
+    const result = await provider.deleteRecord(zone, record)
+    messages.push(result.success
+      ? `${hostname} moved to a server without IPv6: removed the previous server's AAAA ${record.content}`
+      : `${hostname} moved, but its AAAA ${record.content} still points at the previous server and could not be removed: ${result.message || 'unknown provider error'}`)
+  }
+  return messages
+}
+
+/**
  * Delete every A and AAAA record for exactly one hostname, as when a preview
  * environment is removed. Records for any other name - the apex, a sibling,
  * a host the hostname is a prefix of - are left alone, matched the same way
@@ -252,6 +297,8 @@ export async function reconcileAddressRecords(
   report.removedParking = parking.removed
   report.warnings.push(...parking.warnings.map(warning => `${zone} parking cleanup: ${warning}`))
 
+  const leftIpv6 = families.length === 1 ? await ipv6RecordsLeftByMove(provider, zone, fqdn, ipv4) : []
+
   for (const { type, content } of families) {
     const result = await provider.upsertRecord(zone, { name: fqdn, type, content, ttl })
     if (result?.success === false) {
@@ -267,7 +314,10 @@ export async function reconcileAddressRecords(
       ),
     )
 
-    if (await verifyAddressRecord(provider, zone, fqdn, content, type)) report.published.push({ fqdn, type, content })
+    if (await verifyAddressRecord(provider, zone, fqdn, content, type)) {
+      report.published.push({ fqdn, type, content })
+      if (type === 'A') report.warnings.push(...await removeIpv6LeftByMove(provider, zone, fqdn, leftIpv6))
+    }
     else
       report.warnings.push(
         `${fqdn} → ${content} reported success at ${provider.name} but no matching ${type} record exists — create it manually: ${type} ${fqdn} → ${content}`,

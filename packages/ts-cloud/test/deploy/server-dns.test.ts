@@ -335,3 +335,62 @@ describe('registrar parking records', () => {
     expect(records.map(r => r.id)).toEqual(['3', '4', 'n2'])
   })
 })
+
+describe('moving a hostname to a server without IPv6', () => {
+  /** A zone that starts with `records` and applies every write. */
+  function zoneWith(records: DnsRecordResult[], refuse?: 'write' | 'delete') {
+    const state = [...records]
+    const provider = {
+      name: 'test',
+      listRecords: async () => ({ success: true, records: [...state] }),
+      upsertRecord: async (_zone: string, record: DnsRecord) => {
+        if (refuse === 'write') return { success: false, message: 'refused' }
+        const at = state.findIndex(r => r.name === record.name && r.type === record.type)
+        if (at === -1) state.push({ ...record })
+        else state[at] = { ...state[at], ...record }
+        return { success: true }
+      },
+      deleteRecord: async (_zone: string, record: DnsRecord) => {
+        if (refuse === 'delete') return { success: false, message: 'refused' }
+        state.splice(state.findIndex(r => r.name === record.name && r.type === record.type && r.content === record.content), 1)
+        return { success: true }
+      },
+    } as unknown as DnsProvider
+    return { provider, addresses: () => state.map(r => `${r.name} ${r.type} ${r.content}`) }
+  }
+  const old = (name: string): DnsRecordResult[] => [
+    { name, type: 'A', content: '192.0.2.1' },
+    { name, type: 'AAAA', content: '2001:db8::1' },
+  ]
+  const move = (provider: DnsProvider, extra = {}) =>
+    reconcileAddressRecords({ provider, zone: 'example.com', fqdn: 'app.example.com', ipv4: '192.0.2.9', ...extra })
+
+  it('removes the previous server\'s AAAA, says so, and leaves other names alone', async () => {
+    const zone = zoneWith([...old('app.example.com'), ...old('www.example.com')])
+    const report = await move(zone.provider)
+    expect(zone.addresses()).toEqual(['app.example.com A 192.0.2.9', 'www.example.com A 192.0.2.1', 'www.example.com AAAA 2001:db8::1'])
+    expect(report.warnings).toEqual(['app.example.com moved to a server without IPv6: removed the previous server\'s AAAA 2001:db8::1'])
+  })
+
+  it('keeps an AAAA beside an unchanged A record, whose server may well have IPv6', async () => {
+    const zone = zoneWith(old('app.example.com'))
+    const report = await move(zone.provider, { ipv4: '192.0.2.1' })
+    expect(zone.addresses()).toContain('app.example.com AAAA 2001:db8::1')
+    expect(report.warnings).toEqual([])
+  })
+
+  it('updates the AAAA instead when the new server has IPv6', async () => {
+    const zone = zoneWith(old('app.example.com'))
+    await move(zone.provider, { ipv6: '2001:db8::9' })
+    expect(zone.addresses()).toEqual(['app.example.com A 192.0.2.9', 'app.example.com AAAA 2001:db8::9'])
+  })
+
+  it('keeps the AAAA when the new A record could not be written, and reports one it cannot remove', async () => {
+    const unwritten = zoneWith(old('app.example.com'), 'write')
+    await move(unwritten.provider)
+    expect(unwritten.addresses()).toEqual(['app.example.com A 192.0.2.1', 'app.example.com AAAA 2001:db8::1'])
+
+    const report = await move(zoneWith(old('app.example.com'), 'delete').provider)
+    expect(report.warnings.join()).toContain('AAAA 2001:db8::1 still points at the previous server and could not be removed: refused')
+  })
+})

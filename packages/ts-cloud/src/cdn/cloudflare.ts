@@ -24,7 +24,7 @@
 import type { CloudflareProvider, CloudflareRule } from '../dns/cloudflare'
 import type { CloudflareCacheRuleSettings } from './cloudflare-rules'
 import type { CloudflareZoneSettings } from './cloudflare-settings'
-import { hostAcceptsIpv6 } from '../deploy/server-dns'
+import { hostAcceptsIpv6, ipv6RecordsLeftByMove, removeIpv6LeftByMove } from '../deploy/server-dns'
 import { buildOriginGuardRule, buildStaticSiteCacheRules } from './cloudflare-rules'
 import { STATIC_SITE_ZONE_SETTINGS, toCloudflareZoneSettings } from './cloudflare-settings'
 import { probeOriginTls } from './origin-tls'
@@ -326,6 +326,10 @@ export async function reconcileCloudflareCdn(
     const families: Array<{ type: 'A' | 'AAAA', content: string }> = [{ type: 'A', content: ipv4 }]
     if (ipv6 && hostAcceptsIpv6(host)) families.push({ type: 'AAAA', content: ipv6 })
 
+    // The proxy reaches an origin over every address the name has, so an AAAA
+    // left by a move sends part of the traffic to the old server.
+    const leftIpv6 = families.length === 1 ? await ipv6RecordsLeftByMove(provider, zone, host, ipv4) : []
+
     for (const { type, content } of families) {
       const result = await provider.upsertRecord(zone, {
         name: host,
@@ -335,7 +339,10 @@ export async function reconcileCloudflareCdn(
         proxied: hostProxied,
       })
 
-      if (result.success) report.records.push({ host, type, content, proxied: hostProxied })
+      if (result.success) {
+        report.records.push({ host, type, content, proxied: hostProxied })
+        if (type === 'A') report.warnings.push(...await removeIpv6LeftByMove(provider, zone, host, leftIpv6))
+      }
       else report.warnings.push(`${host} ${type} → ${content} failed: ${result.message || 'unknown provider error'}`)
     }
   }
