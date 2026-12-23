@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.6...v0.17.7)
+
+## ✨ Features
+
+- **core**: type dns.purgeOnDeploy, which buddy deploy already reads ([345b1f5](https://github.com/stacksjs/ts-cloud/commit/345b1f5)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.7 ([a19ffa5](https://github.com/stacksjs/ts-cloud/commit/a19ffa5)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.5...v0.17.6)
 
 ## 🐛 Bug Fixes
