@@ -261,6 +261,19 @@ describe('reaping', () => {
     expect(report.terminated).toEqual([])
   })
 
+  it('reports a run whose record cannot be read once its machine is gone, and not before', async () => {
+    const key = jobRunKeys(job(), 'garbled').status
+    const store = memoryStore({ [key]: '{"state": "RUNNING"}\n0:00"}\n' })
+    const events: Array<{ runId: string, reason: string }> = []
+    const notify = async (event: { runId: string, reason: string }) => { events.push(event) }
+    const live = await reapJobMachines(fake({ store, instances: [machine('garbled', 0.1)] }).api, [job()], notify)
+    expect([live.terminated, events]).toEqual([[], []])
+    for (let pass = 0; pass < 2; pass++)
+      await reapJobMachines(fake({ store }).api, [job()], notify)
+    expect(events).toMatchObject([{ runId: 'garbled', reason: 'the machine is gone without a final status' }])
+    expect(JSON.parse(store.objects.get(key)!)).toMatchObject({ state: 'FAILED', runId: 'garbled' })
+  })
+
   it('removes leaked security groups and key pairs, not those of a live run', async () => {
     const tagged = (runId: string) => [{ Key: JOB_TAG, Value: 'index-build' }, { Key: JOB_RUN_TAG, Value: runId }]
     const store = memoryStore(Object.fromEntries([record('live', 'RUNNING', 2)]))
@@ -317,7 +330,7 @@ describe('the runner', () => {
  * upload (keeping the last status record), `shutdown` records its arguments,
  * and `setsid` swallows the heartbeat so the run is deterministic.
  */
-function runRunner(jobScript: string): { status: JobStatus, uploads: string[], shutdowns: string[] } {
+function runRunner(jobScript: string, options: { heartbeat?: boolean } = {}): { status: JobStatus, uploads: string[], shutdowns: string[], unreadable: string[] } {
   const root = mkdtempSync(join(tmpdir(), 'ts-cloud-job-runner-'))
   try {
     const home = join(root, 'home'), bin = join(root, 'bin')
@@ -327,13 +340,22 @@ function runRunner(jobScript: string): { status: JobStatus, uploads: string[], s
     command('curl', `for a in "$@"; do case "$a" in https://*) echo "$a" >> '${root}/uploads';; esac; done; [ -f status.json ] && cp status.json '${root}/status.json'; exit 0`)
     command('shutdown', `echo "$*" >> '${root}/shutdowns'`)
     command('setsid', 'exit 0')
+    if (options.heartbeat) {
+      // A heartbeat that hardly rests, an upload that takes a while, and every record checked as it goes up.
+      command('setsid', 'exec "$@"')
+      command('sleep', 'exec /bin/sleep 0.01')
+      command('flock', `exec perl -e 'use Fcntl ":flock"; open(my $f, ">&=", $ARGV[0]) or die; flock($f, LOCK_EX) or die' "$1"`)
+      command('curl', `case "$*" in *status.json*) python3 -m json.tool status.json >/dev/null 2>&1 || cat status.json >> '${root}/unreadable'; /bin/sleep 0.03; cp status.json '${root}/status.json';; esac; exit 0`)
+    }
     writeFileSync(join(home, 'runner.sh'), buildJobRunnerScript({ maxAgeHours: 1, instanceStore: false }).replaceAll('/root/ts-cloud-job', home))
     writeFileSync(join(home, 'job.sh'), jobScript)
     writeFileSync(join(home, 'job.env'), [`JOB_NAME='index-build'`, `JOB_RUN_ID='r1'`, `JOB_S3_ENDPOINT='https://s3.example'`, `JOB_S3_REGION='us-west-2'`, `JOB_BUCKET='b'`, `JOB_ACCESS_KEY_ID='AK'`, `JOB_SECRET_ACCESS_KEY='SK'`, `JOB_STATUS_KEY='p/_runs/r1/status.json'`, `JOB_LOG_KEY='p/_runs/r1/job.log'`, `JOB_PREFLIGHT_KEY='p/_runs/r1/preflight'`, `JOB_ARTIFACT_PREFIX='p/r1/'`].join('\n'))
     const result = Bun.spawnSync(['bash', join(home, 'runner.sh')], { env: { PATH: `${bin}:/usr/bin:/bin` } })
     expect(result.exitCode).toBe(0)
+    // A report that was waiting its turn behind the final one.
+    if (options.heartbeat) Bun.sleepSync(400)
     const lines = (file: string) => existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8').trim().split('\n') : []
-    return { status: JSON.parse(readFileSync(join(root, 'status.json'), 'utf8')), uploads: lines('uploads'), shutdowns: lines('shutdowns') }
+    return { status: JSON.parse(readFileSync(join(root, 'status.json'), 'utf8')), uploads: lines('uploads'), shutdowns: lines('shutdowns'), unreadable: lines('unreadable') }
   }
   finally { rmSync(root, { recursive: true, force: true }) }
 }
@@ -352,6 +374,14 @@ describe('the runner, executed', () => {
     ])
     expect(run.shutdowns).toEqual(['-P +60', '-h +1'])
   })
+
+  it('keeps every record whole, and the final one last, while the heartbeat reports beside it', () => {
+    for (let i = 0; i < 5; i++) {
+      const run = runRunner('/bin/sleep 0.2\n', { heartbeat: true })
+      expect(run.unreadable).toEqual([])
+      expect(run.status).toMatchObject({ state: 'DONE', line: 'finished' })
+    }
+  }, 30_000)
 
   it('reports FAILED with the step and the log tail when the job fails, and still shuts down', () => {
     const run = runRunner('echo about to fail\nexit 3\n')

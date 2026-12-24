@@ -158,8 +158,14 @@ put() { # file key content-type
     -H "Content-Type: $3" -T "$1" "\${JOB_S3_ENDPOINT}/\${JOB_BUCKET}/$2" >/dev/null
 }
 
-report() { # state [line]
-  python3 - "$1" "\${2:-}" > status.json.tmp <<'TS_CLOUD_JOB_STATUS'
+# The runner and the heartbeat both report. One at a time, each from a file of
+# its own: sharing one mixed two records into text no reader could parse. A
+# RUNNING that waited behind the final state is dropped, or it would replace it.
+report() { ( # state [line]
+  exec 9> status.lock
+  if command -v flock >/dev/null; then flock 9; fi
+  if [ "$1" = RUNNING ] && [ -f STATUS ]; then exit 0; fi
+  python3 - "$1" "\${2:-}" > "status.json.$1.$$" <<'TS_CLOUD_JOB_STATUS'
 import json, os, sys, datetime
 def read(path):
     try:
@@ -172,9 +178,9 @@ print(json.dumps({
     'tail': tail, 'updatedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }))
 TS_CLOUD_JOB_STATUS
-  mv status.json.tmp status.json
+  mv "status.json.$1.$$" status.json
   put status.json "\${JOB_STATUS_KEY}" application/json
-}
+) }
 
 upload_artifacts() {
   ( cd "$JOB_ARTIFACT_DIR" && find . -type f -print0 | while IFS= read -r -d '' file; do
@@ -534,8 +540,11 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
   for (const job of jobs) {
     const prefix = `${job.artifact.prefix ? `${job.artifact.prefix}/` : ''}_runs/`
     for (const key of (await api.store.list(prefix)).filter(key => key.endsWith('/status.json'))) {
-      const status = await readStatus(api.store, key)
-      if (!status || status.reportedAt) continue
+      const recorded = await readStatus(api.store, key)
+      // A record that cannot be read still names its run, by its key: once the
+      // machine is gone nobody will write a better one.
+      const status: JobStatus = recorded ?? { state: 'RUNNING', job: job.name, runId: key.slice(prefix.length, -'/status.json'.length), tail: [], updatedAt: new Date(now).toISOString() }
+      if (status.reportedAt) continue
       let event: JobReapEvent | null = null
       if (status.state === 'DONE') event = { job: job.name, runId: status.runId, outcome: 'succeeded', reason: 'finished', tail: [] }
       else if (status.state === 'FAILED') event = { job: job.name, runId: status.runId, outcome: 'failed', reason: status.line ?? 'failed', tail: status.tail ?? [] }
