@@ -1741,7 +1741,6 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     '    attempt=$((attempt + 1))',
     '  done',
     '}',
-    'before=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     `for d in ${spaced}; do`,
     '  if [ ! -s "$CERTS/$d.crt" ]; then',
     '    if wait_for_dns "$d"; then',
@@ -1755,6 +1754,11 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     `    [ -s "$CERTS/$d.crt" ] && systemctl restart ${RPX_SERVICE_NAME}`,
     '  fi',
     'done',
+    // Read only now: the restarts above already loaded what was issued, and
+    // counting that as a change below would cut every site on the box off a
+    // second time. The chain copies go first, since they are never served.
+    'rm -f "$CERTS"/*.chain.crt',
+    'before=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     '$TLSX acme:renew --domains "$DOMAINS" --method http-01 --webroot "$WEBROOT" --dir "$CERTS" --days 30 --prod --email "$EMAIL" || echo "renew: some domains failed (non-fatal)"',
     ...wildcardCertLines(wildcardCerts, wildcardDnsCredentialsPath(slug)),
     'rm -f "$CERTS"/*.chain.crt',
@@ -1916,6 +1920,17 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
         'Description=rpx reverse-proxy gateway (managed by ts-cloud)',
         'After=network.target network-online.target',
         'Wants=network-online.target',
+        // Without a start limit, a gateway that cannot bind restarts forever.
+        // A production box was found mid-crash-loop at restart 65: an orphaned
+        // predecessor held :443, every new instance died on EADDRINUSE, and
+        // systemd reported the unit as `activating` the whole time while the
+        // orphan served a stale route table. Bounded, it lands in `failed`,
+        // which is visible to both an operator and a monitor.
+        //
+        // These belong to [Unit]. In [Service] systemd ignores the interval,
+        // and its 10s default can never see five starts that are 5s apart.
+        'StartLimitIntervalSec=120',
+        'StartLimitBurst=5',
         '',
         '[Service]',
         'Type=simple',
@@ -1949,19 +1964,13 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
         'OOMPolicy=stop',
         'Restart=always',
         'RestartSec=5',
-        // Without a start limit, a gateway that cannot bind restarts forever.
-        // A production box was found mid-crash-loop at restart 65: an orphaned
-        // predecessor held :443, every new instance died on EADDRINUSE, and
-        // systemd reported the unit as `activating` the whole time while the
-        // orphan served a stale route table. Bounded, it lands in `failed`,
-        // which is visible to both an operator and a monitor.
-        'StartLimitIntervalSec=120',
-        'StartLimitBurst=5',
         // `systemctl disable --now` on a predecessor does not kill a process
         // whose unit is already inactive, and that is precisely the case that
         // wedged the box. Clear the ports from whatever actually holds them
-        // before binding. `|| true` so a clean boot is not a startup failure.
-        'ExecStartPre=/bin/sh -c \'for p in 80 443; do fuser -k -n tcp "$p" 2>/dev/null || true; done; sleep 1\'',
+        // before binding, and wait only when something did hold them: every
+        // site on the box is unreachable until this returns. The `if` also
+        // keeps a clean boot from counting as a startup failure.
+        'ExecStartPre=/bin/sh -c \'k=; for p in 80 443; do if fuser -k -n tcp "$p" 2>/dev/null; then k=1; fi; done; if [ -n "$k" ]; then sleep 1; fi\'',
         'LimitNOFILE=1048576',
         'AmbientCapabilities=CAP_NET_BIND_SERVICE',
         '',

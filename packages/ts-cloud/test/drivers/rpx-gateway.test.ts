@@ -1,6 +1,6 @@
 import type { ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -968,6 +968,60 @@ describe('managed TLS (acmeChallengeWebroot + cert renewal)', () => {
     // The full provision script wires it in AFTER the gateway is (re)started.
     const script = buildRpxProvisionScript({ proxy: tlsProxy, config }).join('\n')
     expect(script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`)).toBeLessThan(script.indexOf('acme:renew'))
+  })
+
+  // Every restart takes every site on the box offline for a moment, so the
+  // script itself is run here with stand-ins for tlsx, bun and systemctl.
+  function runRenewal(setup: (certs: string) => void, tlsx: string): number {
+    const dir = mkdtempSync(join(tmpdir(), 'rpx-renew-'))
+    try {
+      const certs = join(dir, 'certs')
+      mkdirSync(certs)
+      setup(certs)
+      const cmds = buildCertManagementCommands({ proxy: tlsProxy, config: buildRpxConfig({ web: { domain: 'a.com', root: '.out', start: 'bun run a', port: 3000 } }, { proxy: tlsProxy }) })
+      const lines = cmds.join('\n').split('\n')
+      const script = lines.slice(lines.indexOf('#!/bin/sh'), lines.indexOf('TS_CLOUD_RENEW_EOF')).join('\n')
+        .replace(/^CERTS=.*$/m, `CERTS='${certs}'`)
+        .replace(/^TLSX=.*$/m, 'TLSX=tlsx')
+        .replace(/^BUN=.*$/m, 'BUN=true')
+      const log = join(dir, 'restarts')
+      writeFileSync(log, '')
+      const stubs = `systemctl() { echo "$@" >> '${log}'; }\nsha256sum() { cksum; }\ntlsx() {\n${tlsx}\n}\n`
+      const result = Bun.spawnSync(['sh', '-c', stubs + script], { stdout: 'pipe', stderr: 'pipe' })
+      expect(result.exitCode).toBe(0)
+      return readFileSync(log, 'utf8').split('\n').filter(line => line === `restart ${RPX_SERVICE_NAME}`).length
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const issue = 'if [ "$1" = acme:issue ]; then echo new > "$CERTS/$3.crt"; echo chain > "$CERTS/$3.chain.crt"; fi'
+
+  it('restarts the gateway once for a new certificate, not twice', () => {
+    // www.a.com has its certificate already, so only a.com is issued.
+    expect(runRenewal(certs => writeFileSync(join(certs, 'www.a.com.crt'), 'old'), issue)).toBe(1)
+  })
+
+  it('restarts the gateway once for a renewed certificate, and not at all when nothing changed', () => {
+    const existing = (certs: string) => ['a.com', 'www.a.com'].forEach(name => writeFileSync(join(certs, `${name}.crt`), 'old'))
+    expect(runRenewal(existing, 'if [ "$1" = acme:renew ]; then echo renewed > "$CERTS/a.com.crt"; fi')).toBe(1)
+    expect(runRenewal(existing, ':')).toBe(0)
+  })
+
+  it('puts the start limit where systemd reads it, and waits only for ports it had to clear', () => {
+    const lines = buildRpxProvisionScript({ proxy: rpxProxy, config: buildRpxConfig(sites, { proxy: rpxProxy }) }).join('\n').split('\n')
+    const unit = lines.slice(lines.indexOf('Description=rpx reverse-proxy gateway (managed by ts-cloud)'))
+    const service = unit.indexOf('[Service]')
+    expect(unit.slice(0, service)).toContain('StartLimitIntervalSec=120')
+    expect(unit.slice(0, service)).toContain('StartLimitBurst=5')
+    expect(unit.slice(service).join('\n')).not.toContain('StartLimit')
+
+    const pre = /^ExecStartPre=\/bin\/sh -c '(.*)'$/.exec(unit.find(line => line.startsWith('ExecStartPre='))!)![1]
+    const run = (fuser: number) => Bun.spawnSync(['sh', '-c', `fuser() { return ${fuser}; }; sleep() { echo waited; }; ${pre}`])
+    expect(run(1).stdout.toString()).toBe('')
+    expect(run(1).exitCode).toBe(0)
+    expect(run(0).stdout.toString()).toBe('waited\n')
   })
 
   it('is a no-op without onDemandTls (no cert machinery in the script)', () => {
