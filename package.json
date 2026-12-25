@@ -45,6 +45,7 @@
     "fresh": "bun x rimraf node_modules/ bun.lock && bun i",
     "prepublishOnly": "bun --bun run build && bun run compile:all && bun run zip",
     "check:vitess-upstream": "bun scripts/check-vitess-upstream.ts",
+    "check:cloudflare-ips": "bun scripts/check-cloudflare-ips.ts",
     "test": "bun test",
     "lint": "bun x --bun pickier run . --mode lint --config pickier.config.ts --max-warnings 0",
     "lint:fix": "bun x --bun pickier run . --mode lint --config pickier.config.ts --fix --max-warnings 0",

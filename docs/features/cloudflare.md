@@ -258,6 +258,57 @@ being guarded with the wrong value — which would reject every request and take
 working host down. The mismatch is logged by the gateway assembler.
 :::
 
+## Telling your app who the visitor is
+
+The gateway tells each upstream who connected, in `X-Forwarded-For` and
+`X-Real-IP`. Behind Cloudflare that is a Cloudflare address, so rate limits, IP
+allowlists and logs in your app see Cloudflare instead of the visitor. Turn on
+`trustedProxies` to pass on the visitor's address:
+
+```ts
+cdn: {
+  provider: 'cloudflare',
+  trustedProxies: true,
+}
+```
+
+`true` reads `CF-Connecting-IP`, and only on connections from
+[Cloudflare's published ranges](https://www.cloudflare.com/ips/). A connection
+from anywhere else is still reported by its own address, and its copy of the
+header is dropped, so nobody can claim to be someone else by finding the box.
+
+It applies to every proxied route (`start`, `proxyTo`) of the fronted hosts,
+aliases included. Static sites and redirects have no upstream to tell. Leave it
+out and nothing changes.
+
+The box needs an rpx release that supports `trustedProxies`. An older one
+ignores the setting and keeps reporting Cloudflare's address. On a shared box
+(`cloud.attachTo`) the project that owns the box upgrades rpx, so check what
+your app receives before you rely on it.
+
+### Where the ranges come from
+
+ts-cloud ships a copy of Cloudflare's list and a weekly check compares it with
+the published one. An update arrives with a ts-cloud release and reaches the box
+on your next deploy. Until then, visitors who come through a new range are
+reported by Cloudflare's address. To use a list of your own, give both values:
+
+```ts
+import { CLOUDFLARE_IP_RANGES } from '@stacksjs/ts-cloud'
+
+cdn: {
+  provider: 'cloudflare',
+  trustedProxies: {
+    header: 'CF-Connecting-IP',
+    ranges: [...CLOUDFLARE_IP_RANGES, '192.0.2.0/24'],
+  },
+}
+```
+
+List only ranges the CDN controls: anyone who can connect from one can claim to
+be any visitor. An invalid range or header name stops the deploy before anything
+is sent to the box.
+
 ## Declaring records (mail, verification, third-party)
 
 A deploy can derive the address records for your sites, but not the rest of the

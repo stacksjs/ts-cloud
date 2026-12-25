@@ -19,10 +19,11 @@
  * It replaces the old Caddyfile generation — pantry/stacks use rpx (their own
  * tooling), so the gateway is rpx, not Caddy.
  */
-import type { CloudConfig, ComputeProxyConfig, ResolvedMailService, RpxLoadBalancerConfig, SiteConfig, SiteRedirectConfig } from '@ts-cloud/core'
+import type { CdnTrustedProxiesConfig, CloudConfig, ComputeProxyConfig, ResolvedMailService, RpxLoadBalancerConfig, SiteConfig, SiteRedirectConfig } from '@ts-cloud/core'
 import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { isManagementDashboardSiteName, mailWebmailSites } from '@ts-cloud/core'
+import { resolveCdnTrustedProxies } from '../../cdn/trusted-proxies'
 import { resolveProxyUpstreams, resolveSiteKind } from '../../deploy/site-target'
 import { renderCertCoverageCheck, RPX_CERT_COVERAGE_WARN_DAYS } from './cert-coverage'
 import { memorySwapMaxDirective } from './memory-swap'
@@ -203,6 +204,13 @@ export interface RpxRoute {
    * is an array — rpx ignores it for a single-upstream route.
    */
   loadBalancer?: RpxLoadBalancerConfig
+  /**
+   * CDN ranges allowed to name the visitor in a header (from
+   * `proxy.cdn.trustedProxies`). It sits on the route because that is the only
+   * place every assembler passes on: routes are copied whole, while a top-level
+   * fragment key is dropped. An rpx without the setting ignores it.
+   */
+  trustedProxies?: CdnTrustedProxiesConfig
   /** Stable id used when rpx registers the route. Derived from `to`+`path`. */
   id: string
 }
@@ -594,6 +602,17 @@ export function isWildcardHost(host: string): boolean {
 }
 
 /**
+ * Can a request for one of these hosts be a request for the other? True for
+ * the same name, and for a wildcard and a name under it, whichever side the
+ * wildcard is on.
+ */
+function hostsOverlap(a: string, b: string): boolean {
+  const [x, y] = [a, b].map(host => host.trim().toLowerCase().replace(/\.$/, ''))
+  const covers = (wildcard: string, host: string): boolean => wildcard.startsWith('*.') && host.endsWith(wildcard.slice(1))
+  return x === y || covers(x, y) || covers(y, x)
+}
+
+/**
  * The gateway config as rpx reads it: without the keys that are ts-cloud's
  * own bookkeeping, which rpx would at best ignore and at worst reject.
  */
@@ -806,6 +825,17 @@ function buildRpxConfigInternal(
       if (domains.has(wwwDomain)) continue
       proxies.push({ to: wwwDomain, redirect: { to: `https://${domain}` }, id: deriveRouteId(wwwDomain) })
       domains.add(wwwDomain)
+    }
+  }
+
+  // CDN in front: let its addresses name the visitor on every proxied route of a
+  // fronted host. Done once all routes exist, so aliases are covered too.
+  const trustedProxies = resolveCdnTrustedProxies(options.proxy.cdn)
+  if (trustedProxies) {
+    const fronted = options.proxy.cdn?.frontedHosts
+    for (const route of proxies) {
+      if (route.from !== undefined && (!fronted?.length || fronted.some(host => hostsOverlap(host, route.to))))
+        route.trustedProxies = trustedProxies
     }
   }
 

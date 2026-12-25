@@ -11,6 +11,7 @@ export type {
   ReconcileCloudflareCdnOptions,
 } from './cloudflare'
 export { reconcileCloudflareCdn, universalSslCovers, waitForEdgeCertificate } from './cloudflare'
+export { CLOUDFLARE_CLIENT_IP_HEADER, CLOUDFLARE_IP_RANGES } from './cloudflare-ips'
 export type {
   CloudflareCdnPlan,
   EnvLookup,
@@ -36,3 +37,4 @@ export type {
   CdnPurgeResult,
 } from './purge'
 export { createCdnPurgeAdapter } from './purge'
+export { resolveCdnTrustedProxies } from './trusted-proxies'

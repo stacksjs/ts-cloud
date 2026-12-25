@@ -6008,6 +6008,25 @@ export interface RpxLoadBalancerConfig {
   }
 }
 
+/**
+ * Which connections may name the visitor, and in which header. Mirrors rpx's
+ * own `TrustedProxiesConfig`, for the reason {@link RpxLoadBalancerConfig} does.
+ */
+export interface CdnTrustedProxiesConfig {
+  /**
+   * Request header holding the visitor's address, as exactly one address. The
+   * CDN must overwrite it on every request, which rules out `X-Forwarded-For`
+   * on most CDNs: they append to what the visitor sent.
+   */
+  header: string
+  /**
+   * IPv4 and IPv6 addresses or CIDR ranges the CDN connects from. List only
+   * addresses the CDN controls: whoever connects from one can claim to be
+   * any visitor.
+   */
+  ranges: string[]
+}
+
 /** CDN-in-front-of-gateway configuration (see {@link ComputeProxyConfig.cdn}). */
 export interface CdnFrontConfig {
   /**
@@ -6042,6 +6061,24 @@ export interface CdnFrontConfig {
   secret?: string
   /** Header name carrying {@link secret}. @default 'X-Origin-Verify' */
   secretHeader?: string
+  /**
+   * Tell upstreams the visitor's address instead of the CDN's.
+   *
+   * The gateway forwards the address that connected to it as `X-Forwarded-For`
+   * and `X-Real-IP`, and behind a CDN that is the CDN. With this set, a
+   * connection from one of the CDN's ranges may name the visitor in a header.
+   * It applies to the proxied routes of {@link frontedHosts}. Connections from
+   * anywhere else are treated as before, and their copy of the header is
+   * dropped.
+   *
+   * `true` needs {@link provider} to be `'cloudflare'`: it uses
+   * `CF-Connecting-IP` and the ranges Cloudflare publishes, as shipped with
+   * this version of ts-cloud. For another CDN, give the header and ranges.
+   *
+   * Needs an rpx on the box that knows `trustedProxies`; an older one ignores
+   * it. An invalid value stops the deploy. @default false
+   */
+  trustedProxies?: boolean | CdnTrustedProxiesConfig
   /** Enable CloudFront Origin Shield for the gateway origin. @default false */
   originShield?: boolean
   /** AWS region used by Origin Shield. Required when {@link originShield} is enabled. */

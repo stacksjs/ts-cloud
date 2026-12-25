@@ -1,5 +1,6 @@
 import type { CloudConfig, SiteConfig, SiteDeployTarget } from '@ts-cloud/core'
 import { deploymentCoexistenceError, resolveDeploymentMode } from '@ts-cloud/core'
+import { resolveCdnTrustedProxies } from '../cdn/trusted-proxies'
 
 /**
  * The resolved deployment kinds for a site:
@@ -171,6 +172,15 @@ export function validateDeploymentConfig(
   // (serverless Lambda). Surface it up front as a hard error.
   const coexistence = deploymentCoexistenceError(config)
   if (coexistence) errors.push(coexistence)
+
+  // One gateway serves every project on a shared box, and an invalid range would
+  // stop it. The route builder refuses it too; this reports it before the build.
+  try {
+    resolveCdnTrustedProxies(config.infrastructure?.compute?.proxy?.cdn)
+  }
+  catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error))
+  }
 
   // Track ports across server-app sites to catch collisions on a shared box.
   const portOwners = new Map<number, string>()

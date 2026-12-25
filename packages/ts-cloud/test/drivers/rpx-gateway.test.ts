@@ -1,8 +1,9 @@
-import type { ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
+import type { CdnFrontConfig, ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { CLOUDFLARE_IP_RANGES } from '../../src/cdn/cloudflare-ips'
 import {
   buildCertManagementCommands,
   buildRpxConfig,
@@ -219,6 +220,89 @@ describe('buildRpxConfig', () => {
       cdn: { originDomain: 'origin.x.com', frontedHosts: ['x.com'] },
     }
     expect(buildRpxConfig(sites, { proxy }).originGuard).toBeUndefined()
+  })
+
+  describe('proxy.cdn.trustedProxies', () => {
+    const fronted: Record<string, SiteConfig> = {
+      app: { domain: 'example.com', root: '.', start: 'bun run server.ts', port: 3000, aliases: ['example.org', '*.example.com'] },
+      docs: { domain: 'example.com', path: '/docs', deploy: 'server', root: 'dist' },
+      pool: { domain: 'pool.example.com', proxyTo: '127.0.0.1:7700' },
+      old: { domain: 'old.example.com', redirect: 'https://example.com' },
+    }
+    const build = (cdn: CdnFrontConfig, from = fronted) => buildRpxConfig(from, { proxy: { engine: 'rpx', cdn }, slug: 'demo' })
+    const trusting = (cdn: CdnFrontConfig, from = fronted) =>
+      build(cdn, from).proxies.filter(route => route.trustedProxies).map(route => route.to).sort()
+
+    it('trusts Cloudflare on every proxied route, aliases included', () => {
+      const cdn: CdnFrontConfig = { provider: 'cloudflare', trustedProxies: true }
+      expect(trusting(cdn)).toEqual(['*.example.com', 'example.com', 'example.org', 'pool.example.com'])
+      // Static and redirect routes have no upstream to tell.
+      expect(build(cdn).proxies.filter(route => route.trustedProxies && (route.static || route.redirect))).toEqual([])
+      expect(build(cdn).proxies.find(route => route.to === 'pool.example.com')?.trustedProxies).toEqual({
+        header: 'CF-Connecting-IP',
+        ranges: [...CLOUDFLARE_IP_RANGES],
+      })
+    })
+
+    it('covers only the frontedHosts when they are listed', () => {
+      const only = (...frontedHosts: string[]) => trusting({ provider: 'cloudflare', trustedProxies: true, frontedHosts })
+      expect(only('Pool.example.com')).toEqual(['*.example.com', 'pool.example.com'])
+      expect(only('example.org')).toEqual(['example.org'])
+      expect(only('*.example.com')).toEqual(['*.example.com', 'pool.example.com'])
+      expect(only('elsewhere.net')).toEqual([])
+    })
+
+    it('takes an explicit header and ranges for another CDN', () => {
+      const config = build({ provider: 'cloudfront', trustedProxies: { header: ' X-Client ', ranges: [' 192.0.2.0/24', '2001:db8::1'] } })
+      expect(config.proxies.find(route => route.to === 'pool.example.com')?.trustedProxies)
+        .toEqual({ header: 'X-Client', ranges: ['192.0.2.0/24', '2001:db8::1'] })
+    })
+
+    it('covers a load-balanced route', () => {
+      const config = buildRpxLbConfig(fronted, [{ privateIp: '10.0.0.2' }, { privateIp: '10.0.0.3' }] as Parameters<typeof buildRpxLbConfig>[1], {
+        proxy: { engine: 'rpx', cdn: { provider: 'cloudflare', trustedProxies: true } },
+      })
+      const route = config.proxies.find(entry => entry.to === 'example.com' && entry.from)
+      expect(route?.from).toEqual(['10.0.0.2:3000', '10.0.0.3:3000'])
+      expect(route?.trustedProxies?.header).toBe('CF-Connecting-IP')
+    })
+
+    it('refuses what would stop the gateway', () => {
+      const ranges = (...list: unknown[]) => () => build({ trustedProxies: { header: 'X-Client', ranges: list as string[] } })
+      for (const bad of ['10.0.0.0/33', '2001:db8::/129', '10.0.0.0/', '10.0.0.0/8/8', '10.0.0', 'cloudflare', 'fe80::1%eth0', '', 7, null])
+        expect(ranges('192.0.2.1', bad)).toThrow('is not an IP address or CIDR range')
+      expect(ranges()).toThrow('at least one')
+      for (const header of ['', 'X Client', 'X-Client:', 'X-Client\r\nX-Other'])
+        expect(() => build({ trustedProxies: { header, ranges: ['192.0.2.1'] } })).toThrow('.header must name')
+      expect(() => build({ trustedProxies: 'yes' as unknown as true })).toThrow('must be true or')
+    })
+
+    it('has a short form for Cloudflare only', () => {
+      expect(() => build({ trustedProxies: true })).toThrow("needs provider: 'cloudflare'")
+      expect(() => build({ provider: 'cloudfront', trustedProxies: true })).toThrow("needs provider: 'cloudflare'")
+    })
+
+    it('changes nothing when it is off', () => {
+      const cdn: CdnFrontConfig = { provider: 'cloudflare', secret: 'shh' }
+      const pool = { pool: fronted.pool! }
+      expect(JSON.stringify(build(cdn, pool))).toBe(
+        '{"proxies":[{"to":"pool.example.com","from":"127.0.0.1:7700","id":"pool.example.com"}],'
+        + '"productionCerts":{"certsDir":"/etc/rpx/certs","certsDirServerNames":["pool.example.com"]},'
+        + '"https":true,"hostsManagement":false,"cleanup":{"hosts":false,"certs":false},'
+        + '"originGuard":{"header":"X-Origin-Verify","value":"shh","hosts":["pool.example.com"]}}',
+      )
+      expect(JSON.stringify(build({ ...cdn, trustedProxies: false }))).toBe(JSON.stringify(build(cdn)))
+      // Turned on, the routes gain the one key and nothing else moves.
+      const on = build({ ...cdn, trustedProxies: true })
+      for (const route of on.proxies) delete route.trustedProxies
+      expect(JSON.stringify(on)).toBe(JSON.stringify(build(cdn)))
+    })
+
+    it('reaches rpx through the fragment merge', () => {
+      const merged = mergeRpxFragments([build({ provider: 'cloudflare', trustedProxies: true }), build({}, { other: { domain: 'other.net', proxyTo: '127.0.0.1:9' } })])
+      expect(merged.proxies.find(route => route.to === 'pool.example.com')?.trustedProxies?.ranges).toContain('173.245.48.0/20')
+      expect(merged.proxies.find(route => route.to === 'other.net')).not.toHaveProperty('trustedProxies')
+    })
   })
 
   it('skips a server-app without a port (not routable)', () => {
