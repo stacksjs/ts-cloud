@@ -44,8 +44,10 @@ describe.skipIf(process.platform === 'win32')('effective gateway HTTP/2 policy',
     const config = buildRpxConfig({}, { proxy })
     const command = buildRpxHttp2PolicyCheck(false)
     const owner = buildRpxProvisionScript({ config, proxy })
-    expect(owner.indexOf(command)).toBeGreaterThan(owner.indexOf('systemctl daemon-reload'))
-    expect(owner.indexOf(command)).toBeLessThan(owner.indexOf('systemctl disable --now bun-gateway.service 2>/dev/null || true'))
+    // Checked twice: before keeping an unchanged gateway, and before starting a new one.
+    expect(owner.indexOf(command)).toBeLessThan(owner.indexOf('else'))
+    expect(owner.lastIndexOf(command)).toBeGreaterThan(owner.indexOf('systemctl daemon-reload'))
+    expect(owner.lastIndexOf(command)).toBeLessThan(owner.indexOf('systemctl disable --now bun-gateway.service 2>/dev/null || true'))
     expect(buildRpxProvisionScript({ config, proxy, tenant: true })).not.toContain(command)
   })
 })

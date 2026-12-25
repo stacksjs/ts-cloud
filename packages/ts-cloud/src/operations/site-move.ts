@@ -33,6 +33,7 @@
  * @see https://github.com/stacksjs/ts-cloud/issues/167
  */
 import type { OperationPlan, OperationStep } from './plan'
+import { RPX_SERVICE_NAME, RPX_SITES_DIR, rpxReloadFunction } from '../drivers/shared/rpx-gateway'
 
 /** Where a snapshot archive is staged on both boxes. */
 export function siteMoveArchivePath(slug: string, siteName: string): string {
@@ -195,7 +196,8 @@ export function buildDrainSourceScript(slug: string, siteName: string): string {
     '  systemctl disable --now "$unit" 2>/dev/null || true',
     'done',
     `rm -f /etc/rpx/sites.d/${slug}.json 2>/dev/null || true`,
-    'systemctl reload rpx-gateway.service 2>/dev/null || systemctl restart rpx-gateway.service 2>/dev/null || true',
+    ...rpxReloadFunction(),
+    `__tsc_rpx_reload ${RPX_SITES_DIR}/${slug}.json '' || { [ "$?" = 1 ] || systemctl restart ${RPX_SERVICE_NAME} 2>/dev/null || true; }`,
   ].join('\n')
 }
 

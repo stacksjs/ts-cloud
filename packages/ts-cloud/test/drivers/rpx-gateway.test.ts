@@ -594,7 +594,7 @@ describe('buildRpxProvisionScript', () => {
     // The launcher must be renamed into place BEFORE the gateway is (re)started,
     // or the restart reads a stale/absent launcher.
     expect(script.lastIndexOf(`mv -f "$__tsc_tmp" ${RPX_LAUNCHER_PATH}`)).toBeLessThan(
-      script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`),
+      script.indexOf(`\nsystemctl restart ${RPX_SERVICE_NAME}`),
     )
   })
 
@@ -757,19 +757,20 @@ describe('buildRpxProvisionScript for an attached tenant', () => {
 
     expect(script).toContain(`__tsc_rpx_before="$(sha256sum ${RPX_SITES_DIR}/wildloop.json 2>/dev/null | cut -d' ' -f1 || true)"`)
     expect(script).toContain(`__tsc_rpx_after="$(sha256sum ${RPX_SITES_DIR}/wildloop.json 2>/dev/null | cut -d' ' -f1 || true)"`)
-    expect(script).toContain('if [ "$__tsc_rpx_before" != "$__tsc_rpx_after" ]')
+    expect(script).toContain('elif [ "$__tsc_rpx_before" = "$__tsc_rpx_after" ]; then')
 
-    // The restart is inside that guard, never on its own line.
+    // One for a dead gateway, one for a change it cannot take live. Both sit
+    // inside a guard, never on their own line.
     const restartLines = script.split('\n').filter(line => line.includes(`systemctl restart ${RPX_SERVICE_NAME}`))
-    expect(restartLines).toHaveLength(1)
-    expect(restartLines[0].startsWith('  ')).toBe(true)
+    expect(restartLines).toHaveLength(2)
+    expect(restartLines.every(line => line.startsWith('  '))).toBe(true)
   })
 
   // An unchanged fragment must never be a reason to leave a dead gateway dead.
   it('restarts anyway when the gateway is not currently serving', () => {
     const script = tenantScript()
 
-    expect(script).toContain(`|| ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then`)
+    expect(script).toContain(`if ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then\n  systemctl restart ${RPX_SERVICE_NAME}`)
   })
 
   it('fails loudly when the owner has not provisioned a gateway yet', () => {
@@ -830,10 +831,11 @@ systemctl() {
     *) return 2 ;;
   esac
 }
+flock() { :; }
 `
     function refresh(port: number, active = true) {
       const config = buildRpxConfig({ ...sites, main: { ...sites.main, port } }, { proxy: rpxProxy })
-      const commands = buildRpxFragmentRefreshScript({ config, slug: 'my-app' }).join('\n').replaceAll(RPX_SITES_DIR, directory)
+      const commands = buildRpxFragmentRefreshScript({ config, slug: 'my-app' }).join('\n').replaceAll(RPX_SITES_DIR, directory).replaceAll('/etc/rpx', directory)
       const outcome = Bun.spawnSync(['bash', '-c', gatewayCommand + commands], {
         env: { ...process.env, GATEWAY_ACTIVE: active ? 'yes' : 'no' },
         stderr: 'pipe',
@@ -1083,7 +1085,7 @@ describe('per-app gateway registry (independent deploys)', () => {
     try {
       const proxy = { engine: 'rpx', onDemandTls: true } as const
       const site = (domain: string) => ({ web: { domain, port: 3000, root: '.output', start: 'bun api.ts' } })
-      const script = renderRpxAssembler(dir).replace("import { startProxies } from '@stacksjs/rpx'", `
+      const script = renderRpxAssembler(dir, undefined, join(dir, 'status')).replace("import { startProxies } from '@stacksjs/rpx'", `
 const startProxies = config => {
   const tls = config.onDemandTls
   const hosts = ['example.com', 'held.example.com', 'live.example.com']
@@ -1206,7 +1208,7 @@ const startProxies = config => {
     expect(script).toContain(`verbose: process.env.RPX_VERBOSE !== 'false'`)
     // Written as part of the launcher heredoc, before the unit starts it.
     expect(script.indexOf(`verbose: process.env.RPX_VERBOSE !== 'false'`)).toBeLessThan(
-      script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`),
+      script.indexOf(`\nsystemctl restart ${RPX_SERVICE_NAME}`),
     )
   })
 })

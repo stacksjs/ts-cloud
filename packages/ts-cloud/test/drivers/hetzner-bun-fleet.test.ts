@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { HetznerClient } from '../../src/drivers/hetzner/client'
 import { HetznerDriver } from '../../src/drivers/hetzner/driver'
 import { driverStatePath } from '../../src/drivers/hetzner/state'
+import { readUserData } from './user-data'
 
 const TEST_PUBLIC_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYBODY test@ts-cloud'
 
@@ -202,7 +203,7 @@ describe('HetznerDriver bun+rpx fleet', () => {
 
     const createServerCalls = (client.createServer as any).mock.calls as Array<[any]>
     const lbCreateCall = createServerCalls.find(([opts]) => opts.labels?.['ts-cloud/role'] === 'lb')!
-    const lbUserData: string = lbCreateCall[0].userData
+    const lbUserData: string = readUserData(lbCreateCall[0].userData)
 
     expect(lbUserData).toContain('rpx-gateway.service')
     // The private IPs of both app boxes must be baked into the LB's launcher.
@@ -237,7 +238,7 @@ describe('HetznerDriver bun+rpx fleet', () => {
     await driver.provisionComputeInfrastructure!({ config, environment: 'production', holdPublicTls: true })
 
     const calls = (client.createServer as any).mock.calls as Array<[any]>
-    const gateway = calls.find(([opts]) => fleet ? opts.labels?.['ts-cloud/role'] === 'lb' : true)?.[0].userData
+    const gateway = readUserData(calls.find(([opts]) => fleet ? opts.labels?.['ts-cloud/role'] === 'lb' : true)![0].userData)
     expect(gateway).toContain('rpx-gateway.service')
     expect(gateway).toContain('"acmeChallengeWebroot"')
     expect(gateway).not.toContain('"onDemandTls"')

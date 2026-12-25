@@ -722,8 +722,14 @@ What provisioning does on the box (idempotent, re-runnable):
    gateway on `:80`/`:443`.
 
 On every subsequent `buddy deploy`, after shipping the sites, ts-cloud
-regenerates the route config and restarts the gateway — so new
-server-app/server-static sites appear automatically. Leaving `proxy` unset
+regenerates the route config and has the running gateway take it, so new
+server-app/server-static sites appear automatically. The gateway swaps its
+routes without closing its listeners, so other sites on the box are not
+interrupted. It restarts only for what a running process cannot change: a new
+or renewed certificate, a different gateway runtime or service setting, or an
+installed rpx that predates live reloads. If the gateway refuses the new routes,
+the deploy fails, the previous routes are put back, and every site keeps
+serving. Leaving `proxy` unset
 keeps the prior behavior (no gateway installed; you run your own).
 
 ### Ports on a shared box

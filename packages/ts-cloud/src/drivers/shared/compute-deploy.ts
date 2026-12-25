@@ -23,7 +23,7 @@ import { resolveNotifications, sendNotifications } from './notifications'
 import { buildPhpFpmPoolScript, phpFpmPoolListen } from './php-fpm-pool'
 import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
 import type { WildcardCert, WildcardDnsCredentials } from './rpx-gateway'
-import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands } from './rpx-gateway'
+import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands, RPX_SERVICE_NAME, RPX_SITES_DIR, rpxReloadFunction } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
 import { buildTypesenseEnv, buildTypesenseProvisionScript, typesenseReconcileTimeoutSeconds } from './typesense-provision'
 
@@ -574,7 +574,8 @@ export function buildManagementDashboardServiceReconciliationScript(
           process.stdout.write('1')
         `)})`,
         'if [ "$TS_CLOUD_DASHBOARD_ROUTES_CHANGED" = 1 ]; then',
-        '  systemctl restart rpx-gateway.service',
+        ...rpxReloadFunction(),
+        `__tsc_rpx_reload ${RPX_SITES_DIR}/${slug}.json "$(sha256sum ${RPX_SITES_DIR}/${slug}.json | cut -d' ' -f1)" || { [ "$?" = 1 ] || systemctl restart ${RPX_SERVICE_NAME}; }`,
         'fi',
       ]
     : []
