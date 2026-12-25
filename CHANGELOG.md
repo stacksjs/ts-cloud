@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.8...v0.17.9)
+
+## 🐛 Bug Fixes
+
+- **rpx**: change routes on the shared gateway without restarting it ([9c61b44](https://github.com/stacksjs/ts-cloud/commit/9c61b44)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.9 ([e3e0571](https://github.com/stacksjs/ts-cloud/commit/e3e0571)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.7...v0.17.8)
 
 ## 🐛 Bug Fixes
