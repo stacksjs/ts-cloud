@@ -4480,6 +4480,8 @@ export interface ComputeConfig {
   /**
    * Automatic unattended security/system updates (Forge's "maintenance"). When
    * enabled, installs `unattended-upgrades` and enables daily auto-updates.
+   * Off leaves the image's own setting, and Ubuntu's images have them on. Either
+   * way services are restarted one at a time after an update, not all at once.
    * @default true for PHP boxes
    */
   autoUpdates?: boolean

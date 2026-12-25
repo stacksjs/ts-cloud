@@ -149,6 +149,33 @@ export function buildStaggeredRestartInstallScript(): string[] {
 }
 
 /**
+ * What a deploy runs. Ubuntu's own images come with unattended upgrades and
+ * needrestart switched on, whatever `autoUpdates` says, so a box ts-cloud
+ * never enabled updates on restarts everything at once all the same: a libc
+ * update took a shared box's search engine, Redis and every app down in the
+ * same second. A deploy therefore puts the staggered restart on every box that
+ * has needrestart.
+ *
+ * It is host state, so a project `attached` to somebody else's box only fills
+ * a gap: where the staggered restart is installed, or needrestart was told
+ * how to restart by hand, it changes nothing.
+ */
+export function buildStaggeredRestartDeployScript(options: { attached?: boolean } = {}): string[] {
+  const wanted = ['command -v needrestart >/dev/null 2>&1', '[ -d /etc/systemd/system ]']
+  if (options.attached) {
+    wanted.push(
+      `[ ! -e ${NEEDRESTART_CONF_PATH} ]`,
+      `! grep -qsE '^[[:space:]]*\\$nrconf\\{restart\\}' /etc/needrestart/needrestart.conf /etc/needrestart/conf.d/*.conf`,
+    )
+  }
+  return [
+    `if ${wanted.join(' && ')}; then`,
+    ...buildStaggeredRestartInstallScript(),
+    'fi',
+  ]
+}
+
+/**
  * Build the commands that enable automatic security updates. Idempotent.
  * Returns `[]` when disabled.
  */

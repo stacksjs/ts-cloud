@@ -837,6 +837,34 @@ disabling the unit, and survives reprovisioning: the env file is only written
 when absent, so a redeploy will not silently switch updates back on for a box
 someone deliberately pinned.
 
+## Restarts after library updates
+
+Ubuntu's images install security updates by themselves, and its `needrestart`
+then restarts every service that uses an updated library, all in the same
+second. On a box with many apps, a libc update takes all of them down together,
+the database and the search engine included.
+
+Every deploy to a box that has `needrestart` replaces that. Updates still go in,
+but `needrestart` only lists the services, and
+`ts-cloud-staggered-restart.timer` restarts them one at a time at 07:30 (the
+box's time zone), each once the one before it is up and the load has settled.
+This does not depend on `compute.autoUpdates`. A project attached to another
+project's box installs it only where there is none, and never over a
+`$nrconf{restart}` someone set by hand.
+
+A service on the list is still restarted, once a day at most. One that takes
+minutes to load its data, such as a large Typesense, is away for that long, so
+the app needs an answer without it. To keep a service from being restarted, add
+an override to `/etc/needrestart/conf.d/`; it then runs with the old library,
+security fixes included, until someone restarts it:
+
+```perl
+$nrconf{override_rc}{qr(^ts-cloud-typesense)} = 0;
+```
+
+See what the next run would do with
+`/usr/local/sbin/ts-cloud-staggered-restart --dry-run`.
+
 ## Host disk cleanup
 
 Box hosts (the Hetzner and ssh providers, and EC2 boxes deployed over SSM)
