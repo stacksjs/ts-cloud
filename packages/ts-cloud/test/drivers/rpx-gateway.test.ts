@@ -615,7 +615,8 @@ describe('buildRpxProvisionScript', () => {
     expect(script).toContain('rpx gateway assembler')
     expect(script).toContain('/opt/rpx-gateway')
     expect(script).toContain('ln -sfn /opt/rpx-gateway/node_modules /etc/rpx/node_modules')
-    expect(script).toContain('bun build --production --compile --outfile /etc/rpx/gateway.next /etc/rpx/gateway.ts')
+    // rpx's optional malware scanner is not on the host, so the bundler must not look for it.
+    expect(script).toContain('bun build --production --compile --external @zig-utils/anti-virus --outfile /etc/rpx/gateway.next /etc/rpx/gateway.ts')
     expect(script).toContain('ExecStart=/etc/rpx/gateway')
     expect(script).toContain('Environment=APP_ENV=production')
     expect(script).toContain('Environment=NODE_ENV=production')
@@ -1677,6 +1678,7 @@ describe('gateway package-only upgrades', () => {
     const commands = buildRpxUpgradeScript({ version: '0.11.61' })
     const script = commands.join('\n')
     expect(script).toContain('add @stacksjs/rpx@0.11.61')
+    expect(script).toContain('build --production --compile --external @zig-utils/anti-virus --outfile')
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.indexOf('mv /opt/rpx-gateway'))
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.lastIndexOf('systemctl restart'))
     expect(script).not.toContain('sites.d')

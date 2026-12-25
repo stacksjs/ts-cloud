@@ -1022,6 +1022,12 @@ export function usesRpxProxy(compute?: { webServer?: string; proxy?: { engine?: 
 /** Default install location for the gateway launcher + config on the box. */
 export const RPX_DIR = '/etc/rpx'
 export const RPX_INSTALL_DIR = '/opt/rpx-gateway'
+/**
+ * What rpx imports only for a route that scans uploads, and installs only as an
+ * optional peer. Left to the bundler, a published rpx that names it outright
+ * (0.11.67 and 0.11.68) does not compile, so no new host could get a gateway.
+ */
+export const RPX_OPTIONAL_EXTERNALS = '--external @zig-utils/anti-virus'
 export const RPX_LAUNCHER_PATH = '/etc/rpx/gateway.ts'
 export const RPX_BINARY_PATH = '/etc/rpx/gateway'
 const RPX_PUBLIC_TLS_HOLD_PROOF = '/etc/rpx/public-tls-hold.sha256'
@@ -1669,7 +1675,7 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     'mkdir "$__rpx_stage/replacement"',
     `(cd "$__rpx_stage/replacement" && ${bun} add @stacksjs/rpx@${options.version})`,
     `cp ${RPX_LAUNCHER_PATH} "$__rpx_stage/replacement/gateway.ts"`,
-    `${bun} build --production --compile --outfile "$__rpx_stage/gateway" "$__rpx_stage/replacement/gateway.ts"`,
+    `${bun} build --production --compile ${RPX_OPTIONAL_EXTERNALS} --outfile "$__rpx_stage/gateway" "$__rpx_stage/replacement/gateway.ts"`,
     'chmod 0755 "$__rpx_stage/gateway"',
     `cp -p ${RPX_BINARY_PATH} "$__rpx_stage/previous-gateway"`,
     `mv ${RPX_INSTALL_DIR} "$__rpx_stage/previous-install"`,
@@ -2182,7 +2188,7 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     // gateway process. The command runs before the unit is rewritten or
     // restarted, so a failed compile leaves the currently-running gateway
     // untouched.
-    `${bunBin} build --production --compile --outfile ${RPX_BINARY_PATH}.next ${RPX_LAUNCHER_PATH}`,
+    `${bunBin} build --production --compile ${RPX_OPTIONAL_EXTERNALS} --outfile ${RPX_BINARY_PATH}.next ${RPX_LAUNCHER_PATH}`,
     `chmod 0755 ${RPX_BINARY_PATH}.next`,
     `mv -f ${RPX_BINARY_PATH}.next ${RPX_BINARY_PATH}`,
     ...writePublicTlsHoldProof(),
