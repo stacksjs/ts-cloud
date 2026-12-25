@@ -278,6 +278,22 @@ describe('zero-downtime cutover, executed', () => {
     expect(b.current()).toBe('old111')
   })
 
+  it('retires the first copy of a commit only once its second copy serves', () => {
+    const b = box([{ releaseId: 'new222', behaviour: 'ok' }], { releaseId: 'new222-redeploy', behaviour: 'ok' })
+    expect(b.run('new222-redeploy', '/health').code).toBe(0)
+    expect(b.state(`${UNIT_BASE}@new222-redeploy.service`)).toBe('active')
+    expect(b.state(NEW)).toBe('inactive')
+    expect(b.current()).toBe('new222-redeploy')
+  })
+
+  it('keeps the first copy of a commit serving when its second copy crashes', () => {
+    const b = box([{ releaseId: 'new222', behaviour: 'ok' }], { releaseId: 'new222-redeploy', behaviour: 'crash' })
+    expect(b.run('new222-redeploy', '/health').code).toBe(1)
+    expect(b.stopped()).not.toContain(NEW)
+    expect(b.state(NEW)).toBe('active')
+    expect(b.current()).toBe('new222')
+  })
+
   it('says so when a first deploy fails and there is nothing to restore', () => {
     const b = box([], { releaseId: 'new222', behaviour: 'crash' })
     const result = b.run('new222', '/health')
@@ -408,6 +424,15 @@ describe('rollback, executed', () => {
     expect(result.code).toBe(0)
     expect(b.current()).toBe('old111')
     expect(b.state(OLD)).toBe('active')
+  })
+
+  it('--only-if-live knows a commit that is live under its second name', () => {
+    const b = box([{ releaseId: 'old111', behaviour: 'ok' }], { releaseId: 'new222-redeploy', behaviour: 'ok' })
+    expect(b.run('new222-redeploy', '/health').code).toBe(0)
+    const guard = buildOnlyIfLiveGuard(join(b.base, 'current'), 'web', 'new222f00dfeed')
+    const result = b.exec([...guard, 'echo went on'])
+    expect(result.stdout).toContain('went on')
+    expect(result.stdout).not.toContain('left alone')
   })
 
   it('--only-if-live leaves alone a site this commit never switched', () => {

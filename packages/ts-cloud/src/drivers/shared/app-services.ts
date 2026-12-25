@@ -20,6 +20,7 @@
  */
 import type { SiteConfig } from '@ts-cloud/core'
 import type { RollbackBackground } from './releases'
+import { SELECTED_RELEASE_ID } from './releases'
 import { buildClearAutoMemoryHigh } from './deploy-script'
 import { memorySwapMaxDirective } from './memory-swap'
 import { runtimeIsolationDirectives, runtimeIsolationUser } from './runtime-isolation'
@@ -71,18 +72,25 @@ export function backgroundRecipeDirectory(slug: string, siteName: string): strin
   return `/etc/ts-cloud/background/${slug}/${siteName}`
 }
 
-/** Keep root-executed recipes outside the application-owned release tree. */
-export function buildRecordBackgroundRecipe(options: SiteServicesOptions & { appBase: string; releaseId: string }): string[] {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(options.releaseId)) throw new Error('Invalid background release ID')
+/** Stands for the release id inside a recipe until the box, which chooses it, writes the file. */
+const RECIPE_RELEASE_ID = 'TS_CLOUD_SELECTED_RELEASE'
+
+/**
+ * Keep root-executed recipes outside the application-owned release tree.
+ *
+ * Runs after `buildSelectRelease`: the recipe is named after, and points at,
+ * the folder this deploy really went into.
+ */
+export function buildRecordBackgroundRecipe(options: Omit<SiteServicesOptions, 'releaseId'> & { appBase: string }): string[] {
   const directory = backgroundRecipeDirectory(options.slug, options.siteName)
-  const file = `${directory}/${options.releaseId}.sh`
-  const body = ['#!/bin/bash', `# background-services: ${siteHasServices(options.site) ? 'yes' : 'no'}`, 'set -euo pipefail', ...buildSiteServicesScript(options, { verifyStartup: true })]
+  const file = `${directory}/${SELECTED_RELEASE_ID}.sh`
+  const body = ['#!/bin/bash', `# background-services: ${siteHasServices(options.site) ? 'yes' : 'no'}`, 'set -euo pipefail', ...buildSiteServicesScript({ ...options, releaseId: RECIPE_RELEASE_ID }, { verifyStartup: true })]
   let delimiter = 'TS_CLOUD_BACKGROUND_RECIPE_EOF'
   while (body.join('\n').split('\n').includes(delimiter)) delimiter += '_'
   return [
     `install -d -m 0700 ${directory}`,
     `TS_CLOUD_BG_TMP=$(mktemp ${directory}/.recipe.XXXXXX)`,
-    `cat > "$TS_CLOUD_BG_TMP" <<'${delimiter}'`,
+    `sed "s|${RECIPE_RELEASE_ID}|${SELECTED_RELEASE_ID}|g" > "$TS_CLOUD_BG_TMP" <<'${delimiter}'`,
     ...body,
     delimiter,
     `mv -Tf "$TS_CLOUD_BG_TMP" ${file}`,

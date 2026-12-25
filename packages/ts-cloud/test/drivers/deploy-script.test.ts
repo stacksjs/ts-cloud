@@ -62,17 +62,17 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
     // Tarball goes into THIS release dir, never the live one.
     // Extraction goes to $TS_CLOUD_STAGED, which is the release dir itself
     // unless that dir is the one currently being served (see buildResetReleaseDir).
-    expect(joined).toContain('tar xzf /tmp/my-app-web-abc123-release.tar.gz --no-same-owner -C "$TS_CLOUD_STAGED"')
-    expect(joined).toContain('rm -rf /var/www/web/releases/abc123.incoming')
+    expect(joined).toContain('tar xzf /tmp/my-app-web-abc123-release.tar.gz --no-same-owner -C /var/www/web/releases/${TS_CLOUD_RELEASE_ID}')
+    expect(joined).toContain('rm -rf /var/www/web/releases/${TS_CLOUD_RELEASE_ID}')
     // .env persists in shared/ and is symlinked into the release.
     expect(joined).toContain('/var/www/web/shared/.env')
-    expect(joined).toContain('ln -sfn /var/www/web/shared/.env /var/www/web/releases/abc123/.env')
+    expect(joined).toContain('ln -sfn /var/www/web/shared/.env /var/www/web/releases/${TS_CLOUD_RELEASE_ID}/.env')
     // Templated unit pinned to its release dir so old + new can overlap.
     expect(joined).toContain('/etc/systemd/system/my-app-web@.service')
     expect(joined).toContain('WorkingDirectory=/var/www/web/releases/%i')
     expect(joined).toContain('EnvironmentFile=/var/www/web/releases/%i/.env')
     expect(joined).toContain('Environment=PORT=3000')
-    expect(joined).toContain('systemctl restart my-app-web@abc123.service')
+    expect(joined).toContain('systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     // Only the release-scoped instance is restarted. The shared legacy unit is
     // never bluntly restarted in the zero-downtime path.
     expect(joined).not.toContain('systemctl restart my-app-web.service')
@@ -191,7 +191,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
 
   it('resets the implicit template slice so it cannot cap the service', () => {
     /*
-     * systemd puts `my-app-web@abc123.service` into `system-my\x2dapp\x2dweb.slice`
+     * systemd puts `my-app-web@${TS_CLOUD_RELEASE_ID}.service` into `system-my\x2dapp\x2dweb.slice`
      * on its own. Nothing here asks for that slice and nothing used to write to
      * it, so any value it picked up - stale, hand-set during an incident, or
      * left by an older release - silently capped the service, because the
@@ -225,7 +225,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
      */
     const script = buildSiteDeployScript(opts)
     const reconcile = script.findIndex(l => l.includes('MemoryHigh=infinity'))
-    const start = script.findIndex(l => l === 'systemctl restart my-app-web@abc123.service')
+    const start = script.findIndex(l => l === 'systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
 
     expect(reconcile).toBeGreaterThan(-1)
     expect(start).toBeGreaterThan(-1)
@@ -251,7 +251,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
   it('health-gates the new instance BEFORE stopping the old one', () => {
     const script = buildSiteDeployScript(opts)
     const captureIdx = script.findIndex(l => l.startsWith('TS_CLOUD_OLD_UNITS='))
-    const startIdx = script.findIndex(l => l === 'systemctl restart my-app-web@abc123.service')
+    const startIdx = script.findIndex(l => l === 'systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     const gateIdx = script.findIndex(l => l.startsWith('TS_CLOUD_GATE_OK=1'))
     const activateIdx = script.findIndex(l => l === 'mv -Tf /var/www/web/current.tmp /var/www/web/current')
     const stopOldIdx = script.findIndex(l => l.startsWith('for TS_CLOUD_U in ${TS_CLOUD_OLD_UNITS}'))
@@ -299,7 +299,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
   // check has to come first or the old release answers for the new one.
   it('waits for the new instance to hold the port before trusting a response', () => {
     const joined = buildSiteDeployScript({ ...opts, healthCheckPath: 'health' }).join('\n')
-    expect(joined).toContain('systemctl show -p MainPID --value my-app-web@abc123.service')
+    expect(joined).toContain('systemctl show -p MainPID --value my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     expect(joined).toContain('grep "pid=$TS_CLOUD_NEW_PID," >/dev/null')
     expect(joined.indexOf('TS_CLOUD_BOUND')).toBeLessThan(joined.indexOf('TS_CLOUD_HEALTHY'))
   })
@@ -343,7 +343,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
     // the grep — without it, grep exits 1 on "nothing to prune" and kills the
     // script at the very last step, after the new release is already live.
     expect(joined).toContain(
-      '| { grep -Fxv -- "my-app-web@abc123.service" || true; } | while read -r TS_CLOUD_U',
+      '| { grep -Fxv -- "my-app-web@${TS_CLOUD_RELEASE_ID}.service" || true; } | while read -r TS_CLOUD_U',
     )
     // `find` on a tree with no enablement directory exits non-zero too.
     expect(joined).toContain('-name "my-app-web@*.service" 2>/dev/null || true; }')
@@ -359,11 +359,11 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
       preStartCommands: ['bun install --frozen-lockfile', 'bun run build'],
     })
     const joined = script.join('\n')
-    expect(joined).toContain('cd /var/www/web/releases/abc123')
+    expect(joined).toContain('cd /var/www/web/releases/${TS_CLOUD_RELEASE_ID}')
     const extractIdx = script.findIndex((l) => l.includes('tar xzf'))
     const installIdx = script.findIndex((l) => l === 'bun install --frozen-lockfile')
     const toolsIdx = script.findIndex((l) => l.includes('cd /opt/pantry && pantry env'))
-    const startIdx = script.findIndex((l) => l === 'systemctl restart my-app-web@abc123.service')
+    const startIdx = script.findIndex((l) => l === 'systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     expect(extractIdx).toBeLessThan(installIdx)
     expect(toolsIdx).toBeGreaterThan(extractIdx)
     expect(toolsIdx).toBeLessThan(installIdx)
@@ -372,7 +372,7 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
 
   it('removes artifact env files before linking the resolved runtime env', () => {
     const script = buildSiteDeployScript(opts)
-    const removeIdx = script.findIndex(line => line.startsWith('find /var/www/web/releases/abc123 '))
+    const removeIdx = script.findIndex(line => line.startsWith('find /var/www/web/releases/${TS_CLOUD_RELEASE_ID} '))
     const linkIdx = script.findIndex(line => line.includes('ln -sfn /var/www/web/shared/.env'))
 
     expect(removeIdx).toBeGreaterThan(-1)
@@ -522,8 +522,8 @@ describe('buildStaticSiteDeployScript (zero-downtime atomic release)', () => {
   it('unpacks into a release dir and swaps current atomically — no empty-docroot window, no restart', () => {
     const script = buildStaticSiteDeployScript(opts)
     const joined = script.join('\n')
-    expect(joined).toContain('tar xzf /tmp/docs-rel9-release.tar.gz --no-same-owner -C "$TS_CLOUD_STAGED"')
-    expect(joined).toContain('rm -rf /var/www/docs/releases/rel9.incoming')
+    expect(joined).toContain('tar xzf /tmp/docs-rel9-release.tar.gz --no-same-owner -C /var/www/docs/releases/${TS_CLOUD_RELEASE_ID}')
+    expect(joined).toContain('rm -rf /var/www/docs/releases/${TS_CLOUD_RELEASE_ID}')
     expect(joined).toContain('mv -Tf /var/www/docs/current.tmp /var/www/docs/current')
     // No destructive wipe of the live docroot, and no systemd (static).
     expect(joined).not.toContain('find /var/www/docs -mindepth')
@@ -615,30 +615,20 @@ describe('deploy concurrency and re-deploys of a live release', () => {
 
     // Before the first destructive step, or it is not a guard.
     const lockIdx = script.findIndex(line => line.includes('flock -w'))
-    const destructiveIdx = script.findIndex(line => line.includes('rm -rf /var/www/web/releases/abc123'))
+    const destructiveIdx = script.findIndex(line => line.includes('rm -rf /var/www/web/releases/${TS_CLOUD_RELEASE_ID}'))
     expect(lockIdx).toBeGreaterThanOrEqual(0)
     expect(destructiveIdx).toBeGreaterThan(lockIdx)
   })
 
-  it('never deletes the release the site is currently serving', () => {
-    const joined = buildSiteDeployScript(opts).join('\n')
-
-    // The unconditional wipe is gone: the delete is now inside the branch that
-    // runs only when `current` points somewhere else.
-    // Both sides resolved before comparing — see the behaviour test for why a
-    // literal comparison here silently deleted the live release.
-    expect(joined).toContain('TS_CLOUD_LIVE_PATH="$(readlink -f /var/www/web/current 2>/dev/null || true)"')
-    expect(joined).toContain('if [ "$TS_CLOUD_IS_LIVE" = "yes" ]; then')
-    expect(joined).toContain('TS_CLOUD_STAGED=/var/www/web/releases/abc123.incoming')
-    expect(joined).toMatch(/else\n\s*rm -rf \/var\/www\/web\/releases\/abc123/)
-  })
-
-  it('swaps a staged release into place with renames, not a delete-then-extract', () => {
-    const joined = buildSiteDeployScript(opts).join('\n')
-
-    expect(joined).toContain('mv /var/www/web/releases/abc123 /var/www/web/releases/abc123.previous')
-    expect(joined).toContain('mv /var/www/web/releases/abc123.incoming /var/www/web/releases/abc123')
-    expect(joined).toContain('rm -rf /var/www/web/releases/abc123.previous')
+  it('chooses the release folder under the lock, before anything uses it', () => {
+    for (const script of [buildSiteDeployScript(opts), buildStaticSiteDeployScript(opts2)]) {
+      const lock = script.findIndex(line => line.startsWith('flock -w'))
+      const choice = script.findIndex(line => line.startsWith('TS_CLOUD_RELEASE_ID='))
+      const firstUse = script.findIndex(line => line.includes('${TS_CLOUD_RELEASE_ID}'))
+      expect(lock).toBeGreaterThanOrEqual(0)
+      expect(choice).toBeGreaterThan(lock)
+      expect(firstUse).toBeGreaterThan(choice)
+    }
   })
 
   it('locks the static-site path too', () => {
@@ -708,7 +698,7 @@ describe('liveness watchdog', () => {
     const joined = buildSiteDeployScript(base).join('\n')
 
     expect(joined).toContain(`list-units --plain --no-legend --type=service --state=active 'my-app-web@*.service'`)
-    expect(joined).not.toContain('systemctl restart my-app-web@abc123.service"')
+    expect(joined).not.toContain('systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service"')
   })
 
   it('leaves a unit systemd already considers down to Restart=always', () => {

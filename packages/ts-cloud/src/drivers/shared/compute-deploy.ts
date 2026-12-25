@@ -22,7 +22,7 @@ import { buildManagedServicesProbeScript, declaredManagedServices, formatMissing
 import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
 import { resolveNotifications, sendNotifications } from './notifications'
 import { buildPhpFpmPoolScript, phpFpmPoolListen } from './php-fpm-pool'
-import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
+import { buildDeployHistoryHeader, buildRemoveTwinRelease, buildSiteOwnerGuard, releasePaths } from './releases'
 import type { WildcardCert, WildcardDnsCredentials } from './rpx-gateway'
 import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands, RPX_SERVICE_NAME, RPX_SITES_DIR, rpxReloadFunction } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
@@ -276,6 +276,9 @@ export async function deploySiteRelease(
         ...sslScript,
         ...servicesScript,
         ...healthCheckScript,
+        // Last: until php-fpm and the workers restarted, they were still
+        // loading classes from a redeployed commit's previous folder.
+        ...buildRemoveTwinRelease(releasePaths(appBase, sha)),
         ...staggeredRestart,
         ...hostCleanup,
       ],
@@ -335,7 +338,7 @@ export async function deploySiteRelease(
   // Background services must stop/drain on their existing release before its
   // files can be pruned, including the selected private runtime and job assets.
   // An empty desired set must still stop and remove units from earlier releases.
-  const servicesScript = buildRecordBackgroundRecipe({ slug, siteName, site, appBase, releaseId: sha })
+  const servicesScript = buildRecordBackgroundRecipe({ slug, siteName, site, appBase })
   const baseScript =
     kind === 'server-static'
       ? buildStaticSiteDeployScript({

@@ -38,6 +38,17 @@ symlink. The serverless deployer also snapshots each release
 (`releases/{slug}/{env}/current.json` in the artifact bucket) so a rollback
 restores the prior code **and** environment, not just the binary.
 
+### Deploying the same commit twice
+
+A release is named after its commit. Deploying the commit that is already live,
+for example by rerunning a finished deploy, unpacks it into
+`releases/<sha>-redeploy` and starts it beside the running copy, so visitors are
+served throughout. The next redeploy of that commit takes the plain name again.
+
+The copy it replaced is removed afterwards. It does not count as a previous
+release: `cloud deploy:rollback` still goes back to the last different commit,
+and `--to <sha>` finds a commit under either name.
+
 ## Programmatic stack control
 
 For custom tooling, drive CloudFormation directly with `CloudFormationClient`

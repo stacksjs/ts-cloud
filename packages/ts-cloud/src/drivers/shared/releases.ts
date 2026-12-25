@@ -285,29 +285,86 @@ export function buildDeployLock(paths: ReleasePaths, waitSeconds = 900): string[
 }
 
 /**
- * Clear the release directory, unless it is the one currently being served.
+ * What a commit's second release folder is called: `releases/<sha>` and
+ * `releases/<sha>-redeploy` are the same commit, deployed twice.
+ */
+export const REDEPLOY_SUFFIX = '-redeploy'
+
+/**
+ * The release id as the box chose it. Use this shell expansion, never the bare
+ * commit, for anything after {@link buildSelectRelease}: the folder, the
+ * systemd instance and the background recipe all carry it.
+ */
+export const SELECTED_RELEASE_ID = '${TS_CLOUD_RELEASE_ID}'
+
+/**
+ * Choose the folder this deploy unpacks into, so that it is never the one
+ * being served.
  *
- * Re-deploying a release id that is already live — the same commit twice, a
- * retry after an interrupted run — used to `rm -rf` the directory `current`
- * points at, so the site was serving a half-deleted tree until the new
- * extraction finished. The replacement is staged beside it and swapped in with
- * two renames, which is atomic enough that no request lands mid-swap.
+ * A release is named after its commit, and deploying the commit that is
+ * already live (a rerun of a finished deploy, a config change without a new
+ * commit) used to reuse the live folder. The new files were renamed over it
+ * while the old process was still reading them, before the release had been
+ * built, and then that same process was restarted, because the old and the new
+ * release were the same systemd instance. Visitors got errors for as long as
+ * the build and the boot took.
+ *
+ * So a commit has two names, and a redeploy takes the one that is not live.
+ * From there it is an ordinary deploy: its own folder, its own instance beside
+ * the running one, and a live release that a failure never touches. A commit
+ * that is not live keeps the plain name, which is what every tool that reads
+ * `current` expects to see.
+ *
+ * Decided on the box, under the deploy lock, because only there is it certain
+ * what is live. Compares names rather than paths, so a symlinked ancestor
+ * (`/var/www` moved onto a data volume) cannot make the live release look like
+ * another one.
+ *
+ * Sets `TS_CLOUD_RELEASE_ID`, and `TS_CLOUD_TWIN` to this commit's other
+ * folder, whether or not that exists.
+ */
+export function buildSelectRelease(base: string, commitId: string): string[] {
+  const { current, releases } = releasePaths(base, commitId)
+  return [
+    `TS_CLOUD_RELEASE_ID=${commitId}`,
+    `TS_CLOUD_TWIN=${releases}/${commitId}${REDEPLOY_SUFFIX}`,
+    `if [ "$(basename "$(readlink -f ${current} 2>/dev/null || true)")" = "${commitId}" ]; then`,
+    `  TS_CLOUD_RELEASE_ID=${commitId}${REDEPLOY_SUFFIX}`,
+    `  TS_CLOUD_TWIN=${releases}/${commitId}`,
+    `  echo "[ts-cloud] ${commitId} is already live; deploying it again beside the running copy"`,
+    'fi',
+  ]
+}
+
+/**
+ * Remove this commit's other folder once nothing uses it any more.
+ *
+ * It holds the same code as the release that just went live, so keeping it
+ * would only take a rollback slot from a different version. The pause lets a
+ * request that resolved `current` just before the switch finish reading.
+ */
+export function buildRemoveTwinRelease(paths: ReleasePaths): string[] {
+  return [
+    'if [ -d "$TS_CLOUD_TWIN" ]; then',
+    '  sleep 1',
+    `  [ "$(readlink -f "$TS_CLOUD_TWIN")" = "$(readlink -f ${paths.current})" ] || rm -rf "$TS_CLOUD_TWIN"`,
+    'fi',
+  ]
+}
+
+/**
+ * Empty the release directory, refusing to when it is the one being served.
+ *
+ * {@link buildSelectRelease} never hands out the live folder. This is the
+ * check behind it: deleting the tree a site is served from is not something to
+ * get wrong twice.
  */
 export function buildResetReleaseDir(paths: ReleasePaths): string[] {
-  const staging = `${paths.release}.incoming`
-
   return [
-    `rm -rf ${staging}`,
-    `mkdir -p ${staging}`,
     ...buildIsReleaseLive(paths),
-    'if [ "$TS_CLOUD_IS_LIVE" = "yes" ]; then',
-    `  TS_CLOUD_STAGED=${staging}`,
-    'else',
-    `  rm -rf ${paths.release}`,
-    `  mkdir -p ${paths.release}`,
-    `  rmdir ${staging}`,
-    `  TS_CLOUD_STAGED=${paths.release}`,
-    'fi',
+    `if [ "$TS_CLOUD_IS_LIVE" = "yes" ]; then echo "[ts-cloud] refusing to unpack over the live release ${paths.release}" >&2; exit 1; fi`,
+    `rm -rf ${paths.release}`,
+    `mkdir -p ${paths.release}`,
   ]
 }
 
@@ -344,27 +401,6 @@ export function buildIsReleaseLive(paths: ReleasePaths): string[] {
     `TS_CLOUD_LIVE_PATH="$(readlink -f ${paths.current} 2>/dev/null || true)"`,
     `TS_CLOUD_RELEASE_PATH="$(readlink -f ${paths.release} 2>/dev/null || echo ${paths.release})"`,
     'if [ -n "$TS_CLOUD_LIVE_PATH" ] && [ "$TS_CLOUD_LIVE_PATH" = "$TS_CLOUD_RELEASE_PATH" ]; then TS_CLOUD_IS_LIVE=yes; else TS_CLOUD_IS_LIVE=no; fi',
-  ]
-}
-
-/**
- * Move a staged release into place, if it was staged (see
- * {@link buildResetReleaseDir}). A no-op when the deploy extracted directly.
- */
-export function buildPromoteStagedRelease(paths: ReleasePaths): string[] {
-  const staging = `${paths.release}.incoming`
-
-  // Plain `mv`, not `mv -T`: both destinations are removed first, so there is
-  // no directory for `mv` to move *into* and the rename is unambiguous. `-T`
-  // would say the same thing but is GNU-only, which silently makes this
-  // untestable anywhere with a BSD userland.
-  return [
-    `if [ "$TS_CLOUD_STAGED" = "${staging}" ]; then`,
-    `  rm -rf ${paths.release}.previous`,
-    `  mv ${paths.release} ${paths.release}.previous`,
-    `  mv ${staging} ${paths.release}`,
-    `  rm -rf ${paths.release}.previous`,
-    'fi',
   ]
 }
 
@@ -480,18 +516,20 @@ export function previousReleasePath(base: string): string {
 /**
  * Record the release `prevVar` (a shell variable holding the old `current`
  * link target) as the one this deploy replaced. Nothing is written when there
- * was none, or when it is the release being activated (a redeploy).
+ * was none, or when it is the same commit (a redeploy): a rollback has to go
+ * to different code, so the release recorded before it still stands.
  */
 export function buildRecordPreviousRelease(paths: ReleasePaths, prevVar = 'TS_CLOUD_PREV_CURRENT'): string[] {
   const file = previousReleasePath(paths.base)
   return [
-    `if [ -n "\${${prevVar}:-}" ] && [ -d "\$${prevVar}" ] && [ "$(readlink -f "\$${prevVar}")" != "$(readlink -f ${paths.release})" ]; then mkdir -p ${deployMetaDir(paths.base)}; basename "\$${prevVar}" > ${file}; fi`,
+    `if [ -n "\${${prevVar}:-}" ] && [ -d "\$${prevVar}" ] && [ "$(readlink -f "\$${prevVar}")" != "$(readlink -f ${paths.release})" ] && [ "$(basename "\$${prevVar}")" != "$(basename "\${TS_CLOUD_TWIN:-}")" ]; then mkdir -p ${deployMetaDir(paths.base)}; basename "\$${prevVar}" > ${file}; fi`,
   ]
 }
 
 /**
  * Pick the release a rollback goes to, into `TS_CLOUD_RB_TARGET`, without
- * changing anything. `to` when given; else the release the last deploy
+ * changing anything. `to` when given, under either of the names its commit can
+ * have (see {@link buildSelectRelease}); else the release the last deploy
  * recorded replacing; else the newest release dir that is not current.
  */
 function buildRollbackTarget(paths: ReleasePaths, to?: string): string[] {
@@ -500,7 +538,10 @@ function buildRollbackTarget(paths: ReleasePaths, to?: string): string[] {
   return [
     `TS_CLOUD_CURRENT=$(readlink -f ${paths.current} 2>/dev/null || true)`,
     ...(to
-      ? [`TS_CLOUD_RB_TARGET=${paths.releases}/${to}`]
+      ? [
+          `TS_CLOUD_RB_TARGET=${paths.releases}/${to}`,
+          `if [ ! -d "$TS_CLOUD_RB_TARGET" ] && [ -d "$TS_CLOUD_RB_TARGET${REDEPLOY_SUFFIX}" ]; then TS_CLOUD_RB_TARGET="$TS_CLOUD_RB_TARGET${REDEPLOY_SUFFIX}"; fi`,
+        ]
       : [
           'TS_CLOUD_RB_TARGET=',
           `if [ -f ${recorded} ]; then TS_CLOUD_REC="${paths.releases}/$(cat ${recorded})"; if [ -d "$TS_CLOUD_REC" ] && [ "$(readlink -f "$TS_CLOUD_REC")" != "$TS_CLOUD_CURRENT" ]; then TS_CLOUD_RB_TARGET="$TS_CLOUD_REC"; fi; fi`,
@@ -642,7 +683,8 @@ export function buildRollbackScript(paths: ReleasePaths, options: { to?: string;
 
 /**
  * Remove all but the newest `keep` releases (by mtime). `current` always points
- * at the newest, so it is never pruned.
+ * at the newest, so it is never pruned. The live commit's other folder is not
+ * counted: {@link buildRemoveTwinRelease} removes it once it is out of use.
  */
 export function buildPruneReleases(paths: ReleasePaths, keep: number = DEFAULT_KEEP_RELEASES): string[] {
   const n = Math.max(1, keep)
@@ -651,7 +693,7 @@ export function buildPruneReleases(paths: ReleasePaths, keep: number = DEFAULT_K
     // mtime got bumped — losing the live release would take the site down.
     `TS_CLOUD_CURRENT=$(readlink -f ${paths.current} 2>/dev/null || true)`,
     // ls -1dt: dirs newest-first; keep the newest N; delete the rest except current.
-    `ls -1dt ${paths.releases}/*/ 2>/dev/null | sed 's#/$##' | tail -n +${n + 1} | while read -r TS_CLOUD_OLD; do`,
+    `ls -1dt ${paths.releases}/*/ 2>/dev/null | sed 's#/$##' | { grep -Fxv -- "\${TS_CLOUD_TWIN:-}" || true; } | tail -n +${n + 1} | while read -r TS_CLOUD_OLD; do`,
     '  [ "$(readlink -f "$TS_CLOUD_OLD")" = "$TS_CLOUD_CURRENT" ] || rm -rf "$TS_CLOUD_OLD"',
     'done',
   ]
@@ -723,7 +765,7 @@ export function buildDeployHistoryHeader(base: string, options: DeployHistoryOpt
     'ts_cloud_record_deploy() {',
     '  TS_CLOUD_RC=$?',
     '  if [ "$TS_CLOUD_RC" -eq 0 ]; then TS_CLOUD_ST=success; else TS_CLOUD_ST=failed; fi',
-    `  printf '%s\\t%s\\t%s\\t%s\\trc=%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${options.releaseId}" "${commit}" "$TS_CLOUD_ST" "$TS_CLOUD_RC" >> ${history}`,
+    `  printf '%s\\t%s\\t%s\\t%s\\trc=%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\${TS_CLOUD_RELEASE_ID:-${options.releaseId}}" "${commit}" "$TS_CLOUD_ST" "$TS_CLOUD_RC" >> ${history}`,
     '}',
     'trap ts_cloud_record_deploy EXIT',
     // Keep only the most recent N per-deploy logs.

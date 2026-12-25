@@ -9,7 +9,7 @@ import {
   renewRpxCertificates,
 } from '../../src/drivers/shared/compute-deploy'
 import { buildAttachedHostCleanupDeployScript } from '../../src/drivers/shared/host-cleanup'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -138,7 +138,7 @@ describe('deploySiteRelease', () => {
     expect(deployCall.commands.join('\n')).toContain(
       'aws s3 cp "s3://my-app-production-deploy/releases/web/abc123.tar.gz"',
     )
-    expect(deployCall.commands.join('\n')).toContain('systemctl restart my-app-web@abc123.service')
+    expect(deployCall.commands.join('\n')).toContain('systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     expect(deployCall.commands.join('\n')).toContain('/var/www/my-app-web/.ts-cloud/deploy-history.log')
     expect(deployCall.commands.join('\n')).toContain('ts_cloud_record_deploy')
   })
@@ -1300,7 +1300,7 @@ describe('deployAllComputeSites attach-mode database ensure', () => {
     expect(ensure.comment).toBe('ts-cloud ensure database training/training')
     // The ensure strictly precedes the site deploy so the app's first boot
     // already finds its database.
-    expect(calls[3][0].commands.join('\n')).toContain('systemctl restart training-web@abc.service')
+    expect(calls[3][0].commands.join('\n')).toContain('systemctl restart training-web@${TS_CLOUD_RELEASE_ID}.service')
   })
 
   it('honors the deprecated infrastructure.compute.database alias (bughq shape)', async () => {
@@ -1647,7 +1647,7 @@ describe('compute release background lifecycle', () => {
       expect(prune).toBeGreaterThan(restart)
       expect(commands.filter(line => line === command)).toHaveLength(1)
     }
-    expect(commands.join('\n')).toContain(selected ? 'ExecStart=/var/www/my-app-background/releases/abc123/runtime/bin/bun' : 'ExecStart=/usr/local/bin/bun')
+    expect(commands.join('\n')).toContain(selected ? 'ExecStart=/var/www/my-app-background/releases/TS_CLOUD_SELECTED_RELEASE/runtime/bin/bun' : 'ExecStart=/usr/local/bin/bun')
   })
 })
 
@@ -1669,7 +1669,51 @@ describe('removing all managed background services', () => {
 })
 
 
-describe('background drain before a same-ID directory replacement', () => {
+describe('a commit deployed again', () => {
+  it('a background recipe names the folder the box chose', async () => {
+    const driver = createMockDriver()
+    const site: SiteConfig = { root: '.', deploy: 'server', start: 'bun server.ts', port: 3000, scheduler: true, backgroundBun: 'runtime/bin/bun' }
+    await deploySiteRelease(driver, { config, environment: 'production', siteName: 'background', site, slug: 'my-app', sha: 'abc123', runtime: 'bun', localTarballPath: '/tmp/fixture-release.tar.gz' })
+    const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
+    const from = commands.findIndex(line => line.startsWith('sed "s|TS_CLOUD_SELECTED_RELEASE|'))
+    const to = commands.indexOf('TS_CLOUD_BACKGROUND_RECIPE_EOF', from)
+    expect(from).toBeGreaterThan(-1)
+    expect(to).toBeGreaterThan(from)
+
+    const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-recipe-'))
+    try {
+      const recipe = join(dir, 'recipe.sh')
+      const script = ['set -euo pipefail', 'TS_CLOUD_RELEASE_ID=abc123-redeploy', `TS_CLOUD_BG_TMP=${recipe}`, ...commands.slice(from, to + 1)].join('\n')
+      expect(Bun.spawnSync(['bash', '-c', script]).exitCode).toBe(0)
+      const written = readFileSync(recipe, 'utf8')
+      expect(written).toContain('ExecStart=/var/www/my-app-background/releases/abc123-redeploy/runtime/bin/bun')
+      expect(written).not.toContain('TS_CLOUD_SELECTED_RELEASE')
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a PHP site keeps the replaced copy until php-fpm and its workers restarted', async () => {
+    const driver = createMockDriver()
+    const site: SiteConfig = { root: '.', deploy: 'server', type: 'laravel', domain: 'app.test', repository: { url: 'git@github.com:acme/app.git' }, queues: [{ queue: 'default' }] }
+    const result = await deploySiteRelease(driver, { config, environment: 'production', siteName: 'web', site, slug: 'my-app', sha: 'abc123', runtime: 'bun', localTarballPath: '/tmp/unused.tar.gz' })
+    expect(result.success).toBe(true)
+    const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
+    const chosen = commands.indexOf('TS_CLOUD_RELEASE_ID=abc123')
+    const wiped = commands.indexOf('rm -rf /var/www/my-app-web/releases/${TS_CLOUD_RELEASE_ID}')
+    const fpm = commands.findIndex(line => line.includes('pantry restart php-fpm'))
+    const worker = commands.findIndex(line => line.startsWith('systemctl restart my-app-web-queue-'))
+    const removed = commands.findIndex(line => line.includes('rm -rf "$TS_CLOUD_TWIN"'))
+    expect(chosen).toBeGreaterThan(-1)
+    expect(wiped).toBeGreaterThan(chosen)
+    expect(fpm).toBeGreaterThan(wiped)
+    expect(worker).toBeGreaterThan(fpm)
+    expect(removed).toBeGreaterThan(worker)
+  })
+})
+
+describe('background drain before an existing release directory is replaced', () => {
   for (const kind of ['app', 'static'] as const) for (const selected of [false, true]) it(`${kind} drains existing units before reset with runtime option ${selected}`, async () => {
     const driver = createMockDriver()
     const site: SiteConfig = { root: '.', deploy: 'server', scheduler: true, ...(kind === 'app' ? { start: 'bun server.ts', port: 3000 } : {}), ...(selected ? { backgroundBun: 'runtime/bin/bun' } : {}) }
@@ -1677,8 +1721,8 @@ describe('background drain before a same-ID directory replacement', () => {
     expect(result.success).toBe(true)
     const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
     const stop = commands.findIndex(line => line.includes('systemctl stop "$unit"'))
-    const reset = commands.indexOf('rm -rf /var/www/my-app-background/releases/abc123.incoming')
-    const guard = commands.findIndex(line => line.startsWith("if [ -e '/var/www/my-app-background/releases/abc123' ]"))
+    const reset = commands.indexOf('rm -rf /var/www/my-app-background/releases/${TS_CLOUD_RELEASE_ID}')
+    const guard = commands.findIndex(line => line.startsWith('if [ -e "/var/www/my-app-background/releases/${TS_CLOUD_RELEASE_ID}" ]'))
     expect(guard).toBeGreaterThan(-1)
     expect(stop).toBeGreaterThan(guard)
     expect(reset).toBeGreaterThan(stop)

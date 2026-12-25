@@ -12,7 +12,7 @@ import { resolveSiteKind, siteInstallBase } from '../../deploy/site-target'
 import { backgroundRollbackOptions } from './app-services'
 import { buildBackupRestoreScript } from './backups'
 import { PANTRY_PROJECT_DIR } from './package-manager'
-import { buildDeployLock, buildRollbackPlanScript, buildRollbackScript, deployHistoryPath, releasePaths } from './releases'
+import { buildDeployLock, buildRollbackPlanScript, buildRollbackScript, deployHistoryPath, REDEPLOY_SUFFIX, releasePaths } from './releases'
 import { buildServerRecipeScript } from './server-recipes'
 
 export interface ComputeOpsLogger {
@@ -138,12 +138,14 @@ export async function rollbackComputeSite(
 
 /**
  * Stop the script (successfully) unless the site's live release is `release`.
- * Release dirs are named by a short sha, so `release` may be the full one.
+ * Release dirs are named by a short sha, so `release` may be the full one, and
+ * a commit that was deployed twice may be live under its second name.
  */
 export function buildOnlyIfLiveGuard(current: string, siteName: string, release: string): string[] {
   const want = release.replace(/[^0-9A-Za-z._-]/g, '')
   return [
     `TS_CLOUD_LIVE_ID=$(basename "$(readlink -f ${current} 2>/dev/null)" 2>/dev/null || true)`,
+    `TS_CLOUD_LIVE_ID="\${TS_CLOUD_LIVE_ID%${REDEPLOY_SUFFIX}}"`,
     `if [ -z "$TS_CLOUD_LIVE_ID" ] || [ "$TS_CLOUD_LIVE_ID" = "." ]; then echo "${siteName}: no live release here; left alone"; exit 0; fi`,
     `case "${want}" in "$TS_CLOUD_LIVE_ID"*) ;; *) echo "${siteName} serves $TS_CLOUD_LIVE_ID, not ${want}; left alone"; exit 0 ;; esac`,
   ]

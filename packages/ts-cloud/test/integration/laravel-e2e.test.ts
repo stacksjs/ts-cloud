@@ -145,9 +145,9 @@ describe('Laravel end-to-end: app deploy', () => {
     const cmd = driver.runRemoteDeploy.mock.calls[0][0].commands.join('\n')
     // git clone into an atomic release
     expect(cmd).toContain(
-      "git clone -q --depth 1 --branch 'main' 'git@github.com:acme/app.git' /var/www/acme-main/releases/deadbeef",
+      "git clone -q --depth 1 --branch 'main' 'git@github.com:acme/app.git' /var/www/acme-main/releases/${TS_CLOUD_RELEASE_ID}",
     )
-    expect(cmd).toContain('ln -sfn /var/www/acme-main/shared/storage /var/www/acme-main/releases/deadbeef/storage')
+    expect(cmd).toContain('ln -sfn /var/www/acme-main/shared/storage /var/www/acme-main/releases/${TS_CLOUD_RELEASE_ID}/storage')
     // Laravel build steps with the versioned php binary
     expect(cmd).toContain('composer install --no-interaction --prefer-dist --optimize-autoloader --no-dev')
     expect(cmd).toContain('php artisan migrate --force')

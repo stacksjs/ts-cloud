@@ -18,7 +18,7 @@ import type { SiteConfig, SiteCredentialsConfig } from '@ts-cloud/core'
 import { formatEnvFile } from './env-file'
 import { buildGitCheckoutScript } from './git-deploy'
 import { PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
-import { buildActivateRelease, buildDeployHistoryHeader, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPruneReleases, DEFAULT_KEEP_RELEASES, DEFAULT_SHARED_PATHS, releasePaths } from './releases'
+import { buildActivateRelease, buildDeployHistoryHeader, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPruneReleases, buildSelectRelease, DEFAULT_KEEP_RELEASES, DEFAULT_SHARED_PATHS, releasePaths, SELECTED_RELEASE_ID } from './releases'
 import { sqliteSharedPaths } from './sqlite-shared-path'
 
 export const MACRO_CREATE_RELEASE = '$CREATE_RELEASE'
@@ -142,7 +142,7 @@ export function buildLaravelDeployScript(options: LaravelDeployOptions): string[
   // versioned `phpX.Y` binaries as with apt/ondrej. The requested version is
   // pinned at install time (php.net@<version>), not in the deploy command.
   const phpBin = 'php'
-  const paths = releasePaths(base, releaseId)
+  const paths = releasePaths(base, SELECTED_RELEASE_ID)
   const declaredSharedPaths = site.sharedPaths ?? DEFAULT_SHARED_PATHS
   // Share the app's SQLite database automatically when the env names one inside
   // the release — see `./sqlite-shared-path`. A `database/*.sqlite` left out of
@@ -174,6 +174,9 @@ export function buildLaravelDeployScript(options: LaravelDeployOptions): string[
       keepLogs: keepReleases,
     }),
   )
+
+  // The checkout below empties its folder first, so it must not be the live one.
+  out.push(...buildSelectRelease(base, releaseId))
 
   // Ensure the releases/shared skeleton exists, then write the shared .env so
   // it's in place before the new release symlinks it in.
