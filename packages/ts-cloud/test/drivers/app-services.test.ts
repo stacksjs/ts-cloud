@@ -72,6 +72,31 @@ describe('buildSiteServicesScript — Stacks (default framework)', () => {
     expect(script).not.toContain('pantry env')
   })
 
+  it('hands each worker the memory it may use before it restarts', () => {
+    const site: SiteConfig = { root: '.', queues: [{ queue: 'emails', memory: 256 }, { queue: 'default', memory: 300.5 }] }
+    const started = buildSiteServicesScript({ ...base, site }).join('\n').match(/^ExecStart=.*$/gm)
+    expect(started).toHaveLength(2)
+    expect(started![0]).toEndWith('--queue=emails --sleep=3 --tries=3 --timeout=60 --memory=256')
+    // The worker refuses a fraction and exits, which systemd would repeat for ever.
+    expect(started![1]).toEndWith(' --memory=301')
+  })
+
+  it('sets no worker memory limit of its own: the 128 MB default is sized for PHP', () => {
+    for (const worker of [{ queue: 'default' }, { queue: 'default', memory: 0 }]) {
+      const script = buildSiteServicesScript({ ...base, site: { root: '.', queues: [worker] } }).join('\n')
+      expect(script).not.toContain('--memory')
+      expect(script).toContain('MemoryHigh=2G')
+    }
+  })
+
+  it('keeps the unit limits separate from the restart limit', () => {
+    const site: SiteConfig = { root: '.', queues: [{ queue: 'default', memory: 256, memoryHigh: '384M', memoryMax: '512M' }] }
+    const script = buildSiteServicesScript({ ...base, site }).join('\n')
+    expect(script).toContain(' --memory=256\n')
+    expect(script).toContain('\nMemoryHigh=384M\n')
+    expect(script).toContain('\nMemoryMax=512M\n')
+  })
+
   it('honors an explicit framework: laravel override (cron scheduler)', () => {
     const site: SiteConfig = { root: '.', framework: 'laravel', scheduler: true }
     const script = buildSiteServicesScript({ ...base, site }).join('\n')

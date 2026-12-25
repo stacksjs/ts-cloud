@@ -2028,7 +2028,14 @@ export interface QueueWorkerConfig {
   maxJobs?: number
   /** `--max-time`: restart the worker after N seconds (0 = unlimited). */
   maxTime?: number
-  /** `--memory`: restart the worker when it exceeds N MB. @default 128 */
+  /**
+   * `--memory`: restart the worker, between jobs, once it uses more than N MB.
+   * It bounds nothing while a job runs: that is {@link memoryHigh} and
+   * {@link memoryMax}, which should be higher.
+   *
+   * Laravel defaults to 128. A Stacks worker has no default, and needs
+   * Stacks 0.75.891 or later; earlier versions ignore it.
+   */
   memory?: number
   /** Seconds to wait for in-flight jobs to finish on stop/restart. @default 90 */
   stopWaitSecs?: number

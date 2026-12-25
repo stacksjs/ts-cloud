@@ -16,7 +16,8 @@ process.env.NODE_ENV ||= 'production'
  * every five seconds, and nothing on the queue ever ran (commshq's
  * confirmation emails, for one). Like stacks-scheduler, this goes straight to
  * the action in the active release. The action reads `--queue`, `--sleep`,
- * `--tries` and `--timeout` from argv itself, so the flags pass through as is.
+ * `--tries`, `--timeout` and `--memory` from argv itself, so the flags pass
+ * through as is.
  */
 async function main(): Promise<void> {
   validateBackgroundBunRuntime()

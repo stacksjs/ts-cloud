@@ -549,6 +549,11 @@ sites: {
 }
 ```
 
+A queue worker's `memory` is a different limit, in megabytes: the worker
+finishes its job and restarts once it uses more than that. Set it below
+`memoryHigh`, so a worker that grows slowly is replaced before the kernel
+slows it down. A Stacks app needs Stacks 0.75.891 or later for it.
+
 Each queue process and each daemon process gets the declared values in its own
 unit. A declared value also clears a hand-set `systemctl set-property` override
 for that limit, which would otherwise outrank the unit file.
