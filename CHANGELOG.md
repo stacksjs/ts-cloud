@@ -1,3 +1,14 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.10...v0.17.11)
+
+## 🐛 Bug Fixes
+
+- **deploy**: redeploy the live commit beside the running copy ([074064f](https://github.com/stacksjs/ts-cloud/commit/074064f)) _(by Chris <chris@stacksjs.com>)_
+- **maintenance**: install the staggered restart on every box with needrestart ([29cc0e0](https://github.com/stacksjs/ts-cloud/commit/29cc0e0)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.9...v0.17.10)
 
 ## ✨ Features
