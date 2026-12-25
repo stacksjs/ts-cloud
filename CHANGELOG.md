@@ -1,3 +1,20 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.7...v0.17.8)
+
+## 🐛 Bug Fixes
+
+- **queue**: hand a Stacks worker its memory limit ([7bae703](https://github.com/stacksjs/ts-cloud/commit/7bae703)) _(by Chris <chris@stacksjs.com>)_
+- **host-cleanup**: clean a shared box that no owner deploys to ([bde9b60](https://github.com/stacksjs/ts-cloud/commit/bde9b60)) _(by Chris <chris@stacksjs.com>)_
+- **rpx**: keep the shared gateway's restarts short, and to one per certificate ([8fdd450](https://github.com/stacksjs/ts-cloud/commit/8fdd450)) _(by Chris <chris@stacksjs.com>)_ ([#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **jobs**: keep a job machine's status record whole, and its final state last ([337c060](https://github.com/stacksjs/ts-cloud/commit/337c060)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.8 ([7092a3f](https://github.com/stacksjs/ts-cloud/commit/7092a3f)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.6...v0.17.7)
 
 ## ✨ Features
