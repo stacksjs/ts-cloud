@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.9...v0.17.10)
+
+## ✨ Features
+
+- **cdn**: tell upstreams the visitor's address behind a CDN ([968a483](https://github.com/stacksjs/ts-cloud/commit/968a483)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.17.10 ([70e5426](https://github.com/stacksjs/ts-cloud/commit/70e5426)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.8...v0.17.9)
 
 ## 🐛 Bug Fixes
