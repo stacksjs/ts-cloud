@@ -16,6 +16,7 @@ import { readDriverState } from './driver-state'
 import { buildFleetServicesEnv } from './fleet'
 import { buildLinkCheckScript, buildLinkInterfaceScript, buildLinkKeyScript, buildLinkServicesScript, parseLinkPublicKey } from './private-link'
 import { buildAttachedHostCleanupDeployScript, buildHostCleanupDeployScript } from './host-cleanup'
+import { buildStaggeredRestartDeployScript } from './maintenance'
 import { buildHealthCheckScript, buildLaravelDeployScript } from './laravel-deploy'
 import { buildManagedServicesProbeScript, declaredManagedServices, formatMissingManagedServicesError, parseMissingManagedServices } from './managed-services-probe'
 import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
@@ -165,6 +166,7 @@ export async function deploySiteRelease(
   const hostCleanup = !config.cloud?.attachTo
     ? buildHostCleanupDeployScript(compute?.hostCleanup)
     : compute?.hostCleanup === false ? [] : buildAttachedHostCleanupDeployScript()
+  const staggeredRestart = buildStaggeredRestartDeployScript({ attached: !!config.cloud?.attachTo })
   // rpx reaches every server-app over loopback. Default the process bind to
   // loopback too, so an application cannot accidentally bypass TLS, route
   // authentication, or proxy policy by listening on the public interface.
@@ -274,6 +276,7 @@ export async function deploySiteRelease(
         ...sslScript,
         ...servicesScript,
         ...healthCheckScript,
+        ...staggeredRestart,
         ...hostCleanup,
       ],
       comment: `ts-cloud deploy ${slug}/${siteName}@${sha}`,
@@ -425,6 +428,7 @@ export async function deploySiteRelease(
     ...baseScript,
     ...staticVhost,
     ...staticSsl,
+    ...staggeredRestart,
     // Refreshes the cleanup timer, then cleans once now (#195).
     ...hostCleanup,
   ]
