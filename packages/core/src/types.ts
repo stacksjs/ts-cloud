@@ -4523,7 +4523,8 @@ export interface ComputeConfig {
    * `pressure.highWaterPercent` it prunes on shorter windows and warns.
    *
    * The box owner configures this setting. Attached projects leave the
-   * owner's cleanup script and timer in place. On the owner, `false` turns
+   * owner's cleanup script and timer in place, and install the default one on
+   * a box that has none, as when no owner ever deploys. On the owner, `false` turns
    * the whole mechanism off, including a timer an earlier deploy installed.
    * Omit for the defaults.
    */

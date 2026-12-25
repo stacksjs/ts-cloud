@@ -32,6 +32,11 @@ const ALERT_STATE_PATH = '/var/lib/ts-cloud/host-cleanup.alert'
 /** Touched at the end of every completed run, so a deploy can tell how recently one ran. */
 const LAST_RUN_PATH = '/var/lib/ts-cloud/host-cleanup.last'
 
+/** Present while the installed cleanup is the default one an attached project put there: no owner has. */
+const ATTACHED_MARK_PATH = '/var/lib/ts-cloud/host-cleanup.attached'
+/** Left by an owner that turned cleanup off, so an attached project does not turn it back on. */
+const OFF_MARK_PATH = '/var/lib/ts-cloud/host-cleanup.off'
+
 /** Fully resolved retention windows. */
 export type ResolvedHostCleanupRetention = Required<HostCleanupRetention>
 
@@ -400,7 +405,7 @@ export function buildHostCleanupInstallScript(config?: boolean | ComputeHostClea
 }
 
 /**
- * What a deploy runs: install or refresh the cleanup and its timer, then kick
+ * What a deploy of the box's owner runs: install or refresh the cleanup and its timer, then kick
  * off a run. Empty when `hostCleanup: false`, except for removing a timer an
  * earlier deploy installed.
  *
@@ -415,6 +420,34 @@ export function buildHostCleanupInstallScript(config?: boolean | ComputeHostClea
  * nothing the first run left.
  */
 export function buildHostCleanupDeployScript(config?: boolean | ComputeHostCleanupConfig): string[] {
+  return [
+    // The cleanup is the owner's from here on, whoever installed it before.
+    ...(resolveHostCleanupConfig(config).enabled
+      ? [`rm -f ${ATTACHED_MARK_PATH} ${OFF_MARK_PATH} 2>/dev/null || true`]
+      : [`rm -f ${ATTACHED_MARK_PATH} 2>/dev/null || true`, `mkdir -p /var/lib/ts-cloud 2>/dev/null && touch ${OFF_MARK_PATH} 2>/dev/null || true`]),
+    ...installAndRun(config),
+  ]
+}
+
+/**
+ * What a deploy of a project attached to somebody else's box runs. The
+ * cleanup is the owner's to configure, so one the owner installed or turned
+ * off is left alone. A box can also have no owner that deploys: a server
+ * provisioned by hand, or one that only attached projects use. Nothing cleaned
+ * there, and the artifact cache alone grew by 3 GB a day until the disk was
+ * 91% full. So where there is no cleanup, the default one goes in, and
+ * attached deploys keep it current and run it until an owner's deploy does.
+ */
+export function buildAttachedHostCleanupDeployScript(): string[] {
+  return [
+    `if [ ! -e ${OFF_MARK_PATH} ] && { [ ! -e ${HOST_CLEANUP_SCRIPT_PATH} ] || [ -e ${ATTACHED_MARK_PATH} ]; }; then`,
+    `mkdir -p /var/lib/ts-cloud 2>/dev/null && touch ${ATTACHED_MARK_PATH} 2>/dev/null || true`,
+    ...installAndRun(),
+    'fi',
+  ]
+}
+
+function installAndRun(config?: boolean | ComputeHostCleanupConfig): string[] {
   const install = buildHostCleanupInstallScript(config)
   const resolved = resolveHostCleanupConfig(config)
   if (!resolved.enabled) return install

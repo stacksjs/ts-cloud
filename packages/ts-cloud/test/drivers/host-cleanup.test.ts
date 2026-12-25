@@ -9,6 +9,7 @@ import {
   buildPublishUploadScript,
 } from '../../src/drivers/shared/deploy-script'
 import {
+  buildAttachedHostCleanupDeployScript,
   buildHostCleanupDeployScript,
   buildHostCleanupExecutable,
   buildHostCleanupInstallScript,
@@ -393,6 +394,7 @@ describe('the installed cleanup and its timer (#195)', () => {
       buildHostCleanupExecutable(config as any),
       buildHostCleanupInstallScript(config as any),
       buildHostCleanupDeployScript(config as any),
+      buildAttachedHostCleanupDeployScript(),
     ])
       expect(bashParses(`set -euo pipefail\n${lines.join('\n')}\n`)).toEqual({ ok: true, error: '' })
   })
@@ -464,6 +466,60 @@ describe('the installed cleanup and its timer (#195)', () => {
     expect(result.stdout).not.toContain('[ts-cloud] host-cleanup {')
     expect(host.calls()).toContain('systemctl start --no-block ts-cloud-host-cleanup.service')
     expect(buildHostCleanupDeployScript(false).join('\n')).not.toContain(`if [ -x ${HOST_CLEANUP_SCRIPT_PATH} ]`)
+  })
+
+  describe('on a box attached projects share', () => {
+    const files = (host: ReturnType<typeof fakeHost>) => ({
+      executable: join(host.root, 'usr/local/bin/ts-cloud-host-cleanup.sh'),
+      timer: join(host.root, 'etc/systemd/system/ts-cloud-host-cleanup.timer'),
+    })
+
+    it('an attached deploy installs the default where no owner ever deployed, and cleans a full disk before going on', () => {
+      const host = fakeHost()
+      const old = host.file(`var/ts-cloud/artifacts/${'a'.repeat(64)}.tar.gz`, 4 * DAY)
+      const fresh = host.file(`var/ts-cloud/artifacts/${'b'.repeat(64)}.tar.gz`, 0)
+      host.setDisk(91)
+      const result = host.run(buildAttachedHostCleanupDeployScript())
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('"tier":"pressure"')
+      expect(existsSync(old)).toBe(false)
+      expect(existsSync(fresh)).toBe(true)
+      expect(readFileSync(files(host).timer, 'utf8')).toContain('OnCalendar=daily')
+
+      // The next attached deploy goes on running it.
+      host.setDisk(60)
+      age(join(host.root, 'var/lib/ts-cloud/host-cleanup.last'), 45)
+      expect(host.run(buildAttachedHostCleanupDeployScript()).stdout).toContain('host cleanup started in the background')
+    })
+
+    it('an attached deploy leaves the cleanup an owner installed as it is, and does not run it', () => {
+      const host = fakeHost()
+      // The owner takes over what an attached deploy put there first.
+      host.run(buildAttachedHostCleanupDeployScript())
+      host.run(buildHostCleanupDeployScript({ schedule: 'hourly', retention: { artifactMaxAgeDays: 9 } }))
+      const { executable, timer } = files(host)
+      const owned = [executable, timer].map(path => readFileSync(path, 'utf8'))
+      expect(owned[1]).toContain('OnCalendar=hourly')
+
+      host.resetCalls()
+      host.setDisk(91)
+      const result = host.run(buildAttachedHostCleanupDeployScript())
+      expect(result).toEqual({ status: 0, stdout: '', stderr: '' })
+      expect(host.calls()).toBe('')
+      expect([executable, timer].map(path => readFileSync(path, 'utf8'))).toEqual(owned)
+    })
+
+    it('an attached deploy does not turn back on what the owner turned off, until the owner does', () => {
+      const host = fakeHost()
+      host.run(buildAttachedHostCleanupDeployScript())
+      host.run(buildHostCleanupDeployScript(false))
+      const { executable, timer } = files(host)
+      host.run(buildAttachedHostCleanupDeployScript())
+      expect([existsSync(executable), existsSync(timer)]).toEqual([false, false])
+
+      host.run(buildHostCleanupDeployScript())
+      expect([existsSync(executable), existsSync(timer)]).toEqual([true, true])
+    })
   })
 
   it('without the systemd unit, detaches the run itself', async () => {

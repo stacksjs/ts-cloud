@@ -197,6 +197,7 @@ export type {
   ProvisionedBox,
 } from './shared/box-provision'
 export {
+  buildAttachedHostCleanupDeployScript,
   buildHostCleanupDeployScript,
   buildHostCleanupExecutable,
   buildHostCleanupInstallScript,

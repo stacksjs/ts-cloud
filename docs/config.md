@@ -126,7 +126,8 @@ project's sites, and adds its own additive rpx `sites.d/<slug>.json` fragment pl
 DNS. It never touches the owner's box lifecycle, firewall, or other tenants: the
 owner provisions and manages the shared box, attachers only deploy onto it.
 The box owner also controls `compute.hostCleanup`, including its deploy-time
-run and timer.
+run and timer. On a box where no owner has installed or turned off the cleanup,
+an attached deploy installs the default one and runs it, until the owner deploys.
 
 ### It widens what your CI credential can reach
 

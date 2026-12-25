@@ -8,6 +8,7 @@ import {
   reloadRpxGateway,
   renewRpxCertificates,
 } from '../../src/drivers/shared/compute-deploy'
+import { buildAttachedHostCleanupDeployScript } from '../../src/drivers/shared/host-cleanup'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -464,11 +465,15 @@ describe('deploySiteRelease host cleanup', () => {
     expect(script).toContain('systemctl disable --now ts-cloud-host-cleanup.timer')
   })
 
-  it('leaves the owner’s cleanup script and timer alone on attached deployments', async () => {
+  it('installs only the default cleanup on attached deployments, and only where the owner has none', async () => {
     const driver = createMockDriver()
-    await deploy(driver, undefined, 'owner')
+    await deploy(driver, { schedule: 'hourly', retention: { artifactMaxAgeDays: 1 } }, 'owner')
     expect(calls(driver)).toHaveLength(1)
-    expect(calls(driver)[0].commands.join('\n')).not.toContain('ts-cloud-host-cleanup')
+    const script = calls(driver)[0].commands.join('\n')
+    const cleanup = buildAttachedHostCleanupDeployScript().join('\n')
+    expect(script).toEndWith(cleanup)
+    expect(script.slice(0, -cleanup.length)).not.toContain('ts-cloud-host-cleanup')
+    expect(script).not.toContain('OnCalendar=hourly')
   })
 
   it('leaves host cleanup alone when an attached deployment fails with cleanup disabled', async () => {

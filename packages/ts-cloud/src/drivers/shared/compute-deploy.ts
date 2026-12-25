@@ -15,7 +15,7 @@ import { buildAwsArtifactFetch, buildLocalArtifactFetch, buildSiteDeployScript, 
 import { readDriverState } from './driver-state'
 import { buildFleetServicesEnv } from './fleet'
 import { buildLinkCheckScript, buildLinkInterfaceScript, buildLinkKeyScript, buildLinkServicesScript, parseLinkPublicKey } from './private-link'
-import { buildHostCleanupDeployScript } from './host-cleanup'
+import { buildAttachedHostCleanupDeployScript, buildHostCleanupDeployScript } from './host-cleanup'
 import { buildHealthCheckScript, buildLaravelDeployScript } from './laravel-deploy'
 import { buildManagedServicesProbeScript, declaredManagedServices, formatMissingManagedServicesError, parseMissingManagedServices } from './managed-services-probe'
 import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
@@ -159,9 +159,12 @@ export async function deploySiteRelease(
   const mailEnv = buildMailEnv(resolveMailService(config, { environment }))
   const compute = config.infrastructure?.compute
   const typesenseEnv = buildTypesenseEnv(compute?.managedServices?.typesense, outputs.servicesPrivateIp)
-  // Cleanup changes shared host state, including the owner's script and timer.
-  // Only resolve and run it for the project that owns the box.
-  const hostCleanup = config.cloud?.attachTo ? [] : buildHostCleanupDeployScript(compute?.hostCleanup)
+  // Cleanup changes shared host state, so only the project that owns the box
+  // configures it. An attached one installs the default where there is none,
+  // unless it sets `false` and will have nothing to do with it.
+  const hostCleanup = !config.cloud?.attachTo
+    ? buildHostCleanupDeployScript(compute?.hostCleanup)
+    : compute?.hostCleanup === false ? [] : buildAttachedHostCleanupDeployScript()
   // rpx reaches every server-app over loopback. Default the process bind to
   // loopback too, so an application cannot accidentally bypass TLS, route
   // authentication, or proxy policy by listening on the public interface.

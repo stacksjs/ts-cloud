@@ -438,6 +438,7 @@ export {
   generateUbuntuAppCloudInit,
   wrapCloudInitUserData,
   buildHostCleanupScript,
+  buildAttachedHostCleanupDeployScript,
   buildHostCleanupDeployScript,
   buildHostCleanupInstallScript,
   resolveHostCleanupConfig,
