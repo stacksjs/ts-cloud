@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.11...v0.17.12)
+
+## ✨ Features
+
+- **cdn**: pass on the visitor's address behind Cloudflare without a setting ([8444d36](https://github.com/stacksjs/ts-cloud/commit/8444d36)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.12 ([9da0518](https://github.com/stacksjs/ts-cloud/commit/9da0518)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.10...v0.17.11)
 
 ## 🐛 Bug Fixes
