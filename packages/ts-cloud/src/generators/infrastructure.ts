@@ -1459,7 +1459,9 @@ export class InfrastructureGenerator {
           ContainerDefinitions: [
             {
               Name: name,
-              Image: { 'Fn::Sub': `\${AWS::AccountId}.dkr.ecr.\${AWS::Region}.amazonaws.com/${slug}:latest` },
+              Image: containerConfig.image || {
+                'Fn::Sub': `\${AWS::AccountId}.dkr.ecr.\${AWS::Region}.amazonaws.com/${slug}:latest`,
+              },
               Essential: true,
               PortMappings: [
                 {

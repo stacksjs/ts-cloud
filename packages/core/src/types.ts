@@ -3775,6 +3775,13 @@ export interface InstanceConfig {
  * }
  */
 export interface ContainerItemConfig {
+  /**
+   * The image the container runs, as `docker pull` takes it. A deploy that
+   * pushes a tag of its own names it here, so the stack update rolls the
+   * service to exactly that image.
+   * @default the `latest` tag of the ECR repository named after the project's slug
+   */
+  image?: string
   cpu?: number
   memory?: number
   port?: number

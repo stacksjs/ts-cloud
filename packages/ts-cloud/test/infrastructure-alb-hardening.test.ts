@@ -108,6 +108,19 @@ const containerApp = (overrides: {
   },
 } as CloudConfig)
 
+describe('InfrastructureGenerator container image', () => {
+  const imageOf = (config: CloudConfig) =>
+    resourcesOf(generate(config).template, 'AWS::ECS::TaskDefinition').map(([, task]) => task.Properties.ContainerDefinitions[0].Image)
+
+  it('runs the image the config names, and the latest tag of the project repository otherwise', () => {
+    const uri = '123456789012.dkr.ecr.us-east-1.amazonaws.com/my-app-production-api:1766780000-ab12cd34'
+    const named = containerApp()
+    named.infrastructure!.containers!.api!.image = uri
+    expect(imageOf(named)).toEqual([uri])
+    expect(imageOf(containerApp())).toEqual([{ 'Fn::Sub': '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/my-app:latest' }])
+  })
+})
+
 describe('InfrastructureGenerator ALB hardening (stacksjs/stacks#3622)', () => {
   it('leaves WAF, access logs, and deletion protection off by default', () => {
     const { template } = generate(containerApp())
