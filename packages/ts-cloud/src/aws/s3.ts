@@ -815,29 +815,54 @@ export class S3Client {
   }
 
   /**
-   * Delete multiple objects from S3
+   * Delete any number of objects from S3, in requests of 1,000 keys.
+   *
+   * S3 answers 200 for a request it could only partly carry out and lists the
+   * keys it refused in the body, so those are read and thrown: a delete that
+   * left objects behind used to look like one that removed them all.
    */
   async deleteObjects(bucket: string, keys: string[]): Promise<void> {
-    const deleteXml = `<?xml version="1.0" encoding="UTF-8"?>
+    const refused: Array<{ key: string; code: string; message: string }> = []
+
+    for (let offset = 0; offset < keys.length; offset += 1000) {
+      const batch = keys.slice(offset, offset + 1000)
+      const deleteXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Delete>
-  ${keys.map((key) => `<Object><Key>${this.escapeXml(key)}</Key></Object>`).join('\n  ')}
+  <Quiet>true</Quiet>
+  ${batch.map((key) => `<Object><Key>${this.escapeXml(key)}</Key></Object>`).join('\n  ')}
 </Delete>`
 
-    // S3 DeleteObjects requires Content-MD5 header
-    const contentMd5 = crypto.createHash('md5').update(deleteXml).digest('base64')
+      // S3 DeleteObjects requires Content-MD5 header
+      const contentMd5 = crypto.createHash('md5').update(deleteXml).digest('base64')
 
-    await this.client.request({
-      service: 's3',
-      region: this.region,
-      method: 'POST',
-      path: `/${bucket}`,
-      queryParams: { delete: '' },
-      body: deleteXml,
-      headers: {
-        'Content-Type': 'application/xml',
-        'Content-MD5': contentMd5,
-      },
-    })
+      const result = await this.client.request({
+        service: 's3',
+        region: this.region,
+        method: 'POST',
+        path: `/${bucket}`,
+        queryParams: { delete: '' },
+        body: deleteXml,
+        headers: {
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+        },
+      })
+
+      // parseXmlResponse strips the <DeleteResult> wrapper, and a single
+      // <Error> is an object rather than a list.
+      const errors = (result?.DeleteResult ?? result)?.Error
+      for (const error of errors ? [errors].flat() : [])
+        refused.push({ key: String(error.Key), code: String(error.Code), message: String(error.Message ?? '') })
+    }
+
+    if (refused.length > 0) {
+      const shown = refused.slice(0, 5).map((error) => `${error.key} (${error.code})`).join(', ')
+      const more = refused.length > 5 ? ` and ${refused.length - 5} more` : ''
+      throw Object.assign(new Error(`S3 did not delete ${refused.length} of ${keys.length} object(s) in ${bucket}: ${shown}${more}`), {
+        code: refused[0]!.code,
+        errors: refused,
+      })
+    }
   }
 
   /**

@@ -137,7 +137,9 @@ export function createObjectStorageAdapter(config: ObjectStorageAdapterConfig = 
       },
       deleteObject: (bucket, key) => gcs.deleteObject(bucket, key),
       async deleteObjects(bucket, keys) {
-        await gcs.deleteObjects(bucket, keys)
+        const { failed } = await gcs.deleteObjects(bucket, keys)
+        if (failed.length > 0)
+          throw new Error(`GCS did not delete ${failed.length} of ${keys.length} object(s) in ${bucket}: ${failed.slice(0, 5).map(({ key, error }) => `${key} (${error})`).join(', ')}`)
       },
       getSignedUrl: async opts => gcs.getSignedUrl(opts),
     }
