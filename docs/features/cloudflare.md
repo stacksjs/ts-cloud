@@ -294,6 +294,11 @@ command asks each of them for a page before and after, and puts the old gateway
 back if any answers worse. On a server another project owns (`cloud.attachTo`),
 add `--shared` to confirm that you mean the gateway all of its sites use.
 
+The command also brings the gateway's route loader up to date, even when rpx is
+already the newest. With a current one, a deploy that changes routes no longer
+restarts the gateway. A deploy says so when the loader is too old for that. A
+loader you wrote yourself is kept.
+
 ### Where the ranges come from
 
 ts-cloud ships a copy of Cloudflare's list and a weekly check compares it with

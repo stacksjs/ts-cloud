@@ -29,7 +29,7 @@ This page groups the surface by area; the deep dives live in the feature pages.
 | `cloud deploy:container` | Build + deploy a container to ECS. |
 | `cloud deploy:rollback --env <env>` | Roll back the last deploy. |
 | `cloud deploy:history` / `deploy:status` | Deployment history / current status. |
-| `cloud gateway:upgrade [version] [--shared]` | Upgrade the rpx gateway; undone if any site answers worse. |
+| `cloud gateway:upgrade [version] [--shared]` | Upgrade the rpx gateway and its route loader; undone if any site answers worse. |
 | `cloud deploy:security-scan [--source <dir>] [--fail-on <sev>]` | Secret scan only. |
 | `cloud diff` · `cloud destroy` · `cloud stack:delete <name>` | Preview · tear down a single server · delete a CFN stack. |
 
