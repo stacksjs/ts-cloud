@@ -1,3 +1,17 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.12...v0.17.13)
+
+## ✨ Features
+
+- **rpx**: bring the gateway's route loader up to date with gateway:upgrade ([4aa06ff](https://github.com/stacksjs/ts-cloud/commit/4aa06ff)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.13 ([fb53623](https://github.com/stacksjs/ts-cloud/commit/fb53623)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.11...v0.17.12)
 
 ## ✨ Features
