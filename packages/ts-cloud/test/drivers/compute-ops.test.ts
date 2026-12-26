@@ -1,6 +1,6 @@
 import type { CloudDriver } from '@ts-cloud/core'
 import { describe, expect, it, mock } from 'bun:test'
-import { getComputeDeployHistory, rollbackComputeSite, runComputeRecipe } from '../../src/drivers/shared/compute-ops'
+import { getComputeDeployHistory, latestRpxVersion, rollbackComputeSite, runComputeRecipe, upgradeRpxGateway } from '../../src/drivers/shared/compute-ops'
 
 function mockDriver(targets = [{ id: 'srv-1', publicIp: '203.0.113.1', status: 'running' }]) {
   return {
@@ -112,5 +112,29 @@ describe('runComputeRecipe', () => {
     const cmd = (driver.runRemoteDeploy as any).mock.calls[0][0].commands.join('\n')
     expect(cmd).toContain('__TS_CLOUD_RECIPE_BEGIN__ clear-cache (user=www-data)')
     expect(cmd).toContain('php artisan cache:clear')
+  })
+})
+
+describe('upgradeRpxGateway', () => {
+  it('leaves a gateway others share alone unless told', async () => {
+    const driver = mockDriver()
+    const refused = await upgradeRpxGateway({ ...ctx(driver), attachTo: 'shared' }, { version: '0.11.70' })
+    expect(refused).toMatchObject({ success: false, error: expect.stringContaining("belongs to 'shared'") })
+    expect(driver.runRemoteDeploy).not.toHaveBeenCalled()
+
+    expect((await upgradeRpxGateway({ ...ctx(driver), attachTo: 'shared' }, { version: '0.11.70', shared: true })).success).toBe(true)
+    expect((await upgradeRpxGateway(ctx(driver), { version: '0.11.70' })).success).toBe(true)
+    expect((driver.runRemoteDeploy as any).mock.calls[0][0].commands.join('\n')).toContain('@stacksjs/rpx@0.11.70')
+  })
+
+  it('takes an exact version only, and finds the newest one', async () => {
+    expect(upgradeRpxGateway(ctx(mockDriver()), { version: 'latest' })).rejects.toThrow('exact published version')
+    const npm = (body: object, status = 200) => (async () => Response.json(body, { status })) as unknown as typeof fetch
+    expect(await latestRpxVersion(npm({ version: '0.11.70' }))).toBe('0.11.70')
+    expect(latestRpxVersion(npm({}, 503))).rejects.toThrow('HTTP 503')
+  })
+
+  it('reports a server it cannot find', async () => {
+    expect(await upgradeRpxGateway(ctx(mockDriver([])), { version: '0.11.70' })).toMatchObject({ success: false, error: expect.stringContaining('No \'app\' servers') })
   })
 })

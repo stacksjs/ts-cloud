@@ -31,12 +31,14 @@ function isAddressOrRange(range: string): boolean {
 }
 
 /**
- * The header and ranges to trust, or `undefined` when the project did not ask.
- * Throws, naming the field and the value, when the setting is invalid.
+ * The header and ranges to trust. Behind Cloudflare that needs no setting: its
+ * addresses are known, and only a connection from one of them can name the
+ * visitor. `undefined` when it is turned off, or the CDN is one we know nothing
+ * about. Throws, naming the field and the value, when the setting is invalid.
  */
 export function resolveCdnTrustedProxies(cdn: CdnFrontConfig | undefined): CdnTrustedProxiesConfig | undefined {
-  const setting = cdn?.trustedProxies
-  if (setting === undefined || setting === false) return undefined
+  const setting = cdn?.trustedProxies ?? cdn?.provider === 'cloudflare'
+  if (setting === false) return undefined
 
   if (setting === true) {
     if (cdn?.provider !== 'cloudflare') {

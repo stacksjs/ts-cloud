@@ -13,6 +13,7 @@ import { backgroundRollbackOptions } from './app-services'
 import { buildBackupRestoreScript } from './backups'
 import { PANTRY_PROJECT_DIR } from './package-manager'
 import { buildDeployLock, buildRollbackPlanScript, buildRollbackScript, deployHistoryPath, REDEPLOY_SUFFIX, releasePaths } from './releases'
+import { buildRpxUpgradeScript } from './rpx-gateway'
 import { buildServerRecipeScript } from './server-recipes'
 
 export interface ComputeOpsLogger {
@@ -233,5 +234,38 @@ export async function restoreDatabaseBackup(
   })
   if (!result.success) logger.error(`Restore failed: ${result.error || 'unknown error'}`)
   else logger.success(`Restored ${options.database.name}.`)
+  return { success: result.success, error: result.error, perInstance: result.perInstance }
+}
+
+/** The newest published rpx, as the exact version an upgrade has to name. */
+export async function latestRpxVersion(request: typeof fetch = fetch): Promise<string> {
+  const response = await request('https://registry.npmjs.org/@stacksjs/rpx/latest', { signal: AbortSignal.timeout(15_000) })
+  const { version } = response.ok ? await response.json() as { version?: unknown } : {}
+  if (typeof version !== 'string') throw new Error(`npm did not name the latest rpx (HTTP ${response.status}). Give a version instead.`)
+  return version
+}
+
+/**
+ * Upgrade the rpx gateway on this project's servers. Every site on a server is
+ * cut off for a moment while the gateway restarts, and the old one comes back
+ * if any of them answers worse afterwards. A project on somebody else's server
+ * has to say `shared`, because those sites are not its own.
+ */
+export async function upgradeRpxGateway(ctx: ComputeOpsContext, options: { version: string, shared?: boolean }): Promise<ComputeOpsResult> {
+  if (ctx.attachTo && !options.shared)
+    return { success: false, error: `This server belongs to '${ctx.attachTo}', and every site on it goes through the same gateway. Pass --shared to upgrade it for all of them.` }
+  const commands = buildRpxUpgradeScript({ version: options.version })
+  const targets = await findTargets(ctx)
+  if (targets.length === 0)
+    return { success: false, error: `No '${ctx.role || 'app'}' servers found for ${ctx.attachTo || ctx.slug}/${ctx.environment}.` }
+  ;(ctx.logger || noopLogger).step(`Upgrading the gateway to rpx ${options.version} on ${targets.length} server(s)...`)
+  const result = await ctx.driver.runRemoteDeploy({
+    region: ctx.region,
+    targets,
+    commands,
+    comment: `ts-cloud gateway upgrade ${options.version}`,
+    timeoutSeconds: 600,
+    tags: { Project: ctx.slug, Environment: ctx.environment, Role: ctx.role || 'app' },
+  })
   return { success: result.success, error: result.error, perInstance: result.perInstance }
 }

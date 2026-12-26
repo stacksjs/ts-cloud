@@ -261,30 +261,38 @@ working host down. The mismatch is logged by the gateway assembler.
 ## Telling your app who the visitor is
 
 The gateway tells each upstream who connected, in `X-Forwarded-For` and
-`X-Real-IP`. Behind Cloudflare that is a Cloudflare address, so rate limits, IP
-allowlists and logs in your app see Cloudflare instead of the visitor. Turn on
-`trustedProxies` to pass on the visitor's address:
+`X-Real-IP`. Behind Cloudflare the one who connects is Cloudflare, so with
+`provider: 'cloudflare'` the gateway passes on the visitor's address instead.
+There is nothing to turn on: rate limits, IP allowlists and logs in your app see
+the visitor.
 
-```ts
-cdn: {
-  provider: 'cloudflare',
-  trustedProxies: true,
-}
-```
-
-`true` reads `CF-Connecting-IP`, and only on connections from
+It reads `CF-Connecting-IP`, and only on connections from
 [Cloudflare's published ranges](https://www.cloudflare.com/ips/). A connection
 from anywhere else is still reported by its own address, and its copy of the
 header is dropped, so nobody can claim to be someone else by finding the box.
 
 It applies to every proxied route (`start`, `proxyTo`) of the fronted hosts,
-aliases included. Static sites and redirects have no upstream to tell. Leave it
-out and nothing changes.
+aliases included. Static sites and redirects have no upstream to tell. To keep
+passing on Cloudflare's own address, set `trustedProxies: false`:
 
-The box needs an rpx release that supports `trustedProxies`. An older one
-ignores the setting and keeps reporting Cloudflare's address. On a shared box
-(`cloud.attachTo`) the project that owns the box upgrades rpx, so check what
-your app receives before you rely on it.
+```ts
+cdn: {
+  provider: 'cloudflare',
+  trustedProxies: false,
+}
+```
+
+The gateway needs rpx 0.11.68 or later. An older one keeps reporting
+Cloudflare's address, and the deploy says so. To upgrade it:
+
+```sh
+cloud gateway:upgrade
+```
+
+Every site on the server is cut off for a moment while the gateway restarts. The
+command asks each of them for a page before and after, and puts the old gateway
+back if any answers worse. On a server another project owns (`cloud.attachTo`),
+add `--shared` to confirm that you mean the gateway all of its sites use.
 
 ### Where the ranges come from
 

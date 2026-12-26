@@ -6073,12 +6073,14 @@ export interface CdnFrontConfig {
    * anywhere else are treated as before, and their copy of the header is
    * dropped.
    *
-   * `true` needs {@link provider} to be `'cloudflare'`: it uses
+   * On by default when {@link provider} is `'cloudflare'`: it uses
    * `CF-Connecting-IP` and the ranges Cloudflare publishes, as shipped with
-   * this version of ts-cloud. For another CDN, give the header and ranges.
+   * this version of ts-cloud. `false` turns it off. For another CDN, give the
+   * header and ranges.
    *
-   * Needs an rpx on the box that knows `trustedProxies`; an older one ignores
-   * it. An invalid value stops the deploy. @default false
+   * Needs rpx 0.11.68 or later on the box. A deploy says so when the gateway is
+   * older, and `cloud gateway:upgrade` upgrades it. An invalid value stops the
+   * deploy. @default true for Cloudflare, false otherwise
    */
   trustedProxies?: boolean | CdnTrustedProxiesConfig
   /** Enable CloudFront Origin Shield for the gateway origin. @default false */

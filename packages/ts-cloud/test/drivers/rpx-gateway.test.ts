@@ -1,6 +1,7 @@
 import type { CdnFrontConfig, ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CLOUDFLARE_IP_RANGES } from '../../src/cdn/cloudflare-ips'
@@ -234,7 +235,7 @@ describe('buildRpxConfig', () => {
       build(cdn, from).proxies.filter(route => route.trustedProxies).map(route => route.to).sort()
 
     it('trusts Cloudflare on every proxied route, aliases included', () => {
-      const cdn: CdnFrontConfig = { provider: 'cloudflare', trustedProxies: true }
+      const cdn: CdnFrontConfig = { provider: 'cloudflare' }
       expect(trusting(cdn)).toEqual(['*.example.com', 'example.com', 'example.org', 'pool.example.com'])
       // Static and redirect routes have no upstream to tell.
       expect(build(cdn).proxies.filter(route => route.trustedProxies && (route.static || route.redirect))).toEqual([])
@@ -282,8 +283,38 @@ describe('buildRpxConfig', () => {
       expect(() => build({ provider: 'cloudfront', trustedProxies: true })).toThrow("needs provider: 'cloudflare'")
     })
 
+    it('is on for Cloudflare alone, and can be turned off', () => {
+      expect(JSON.stringify(build({ provider: 'cloudflare' }))).toBe(JSON.stringify(build({ provider: 'cloudflare', trustedProxies: true })))
+      expect(trusting({ provider: 'cloudflare', trustedProxies: false })).toEqual([])
+      expect(trusting({ provider: 'cloudfront' })).toEqual([])
+      expect(trusting({})).toEqual([])
+    })
+
+    it('says so when the gateway is too old for it', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'rpx-old-'))
+      const notice = async (version: string, cdn: CdnFrontConfig) => {
+        await mkdir(join(root, 'node_modules/@stacksjs/rpx'), { recursive: true })
+        await writeFile(join(root, 'node_modules/@stacksjs/rpx/package.json'), JSON.stringify({ name: '@stacksjs/rpx', version }, null, 2))
+        const script = buildRpxFragmentRefreshScript({ config: build(cdn), slug: 'demo' })
+        const from = script.findIndex(line => line.startsWith('__tsc_rpx_version='))
+        if (from < 0) return undefined
+        const child = Bun.spawn(['bash', '-c', ['set -euo pipefail', ...script.slice(from)].join('\n').replaceAll('/opt/rpx-gateway', root)], { stdout: 'pipe' })
+        const said = await new Response(child.stdout).text()
+        expect(await child.exited).toBe(0)
+        return said.trim()
+      }
+      try {
+        expect(await notice('0.11.65', { provider: 'cloudflare' })).toMatch(/^\[ts-cloud\] the gateway runs rpx 0\.11\.65, .*cloud gateway:upgrade$/)
+        for (const version of ['0.11.68', '0.11.70', '0.12.0']) expect(await notice(version, { provider: 'cloudflare' })).toBe('')
+        expect(await notice('0.11.65', { provider: 'cloudflare', trustedProxies: false })).toBeUndefined()
+      }
+      finally { await rm(root, { recursive: true, force: true }) }
+      for (const tenant of [true, false])
+        expect(buildRpxProvisionScript({ proxy: rpxProxy, config: build({ provider: 'cloudflare' }), slug: 'demo', tenant }).join('\n')).toContain('cloud gateway:upgrade')
+    })
+
     it('changes nothing when it is off', () => {
-      const cdn: CdnFrontConfig = { provider: 'cloudflare', secret: 'shh' }
+      const cdn: CdnFrontConfig = { provider: 'cloudflare', secret: 'shh', trustedProxies: false }
       const pool = { pool: fronted.pool! }
       expect(JSON.stringify(build(cdn, pool))).toBe(
         '{"proxies":[{"to":"pool.example.com","from":"127.0.0.1:7700","id":"pool.example.com"}],'
@@ -291,7 +322,6 @@ describe('buildRpxConfig', () => {
         + '"https":true,"hostsManagement":false,"cleanup":{"hosts":false,"certs":false},'
         + '"originGuard":{"header":"X-Origin-Verify","value":"shh","hosts":["pool.example.com"]}}',
       )
-      expect(JSON.stringify(build({ ...cdn, trustedProxies: false }))).toBe(JSON.stringify(build(cdn)))
       // Turned on, the routes gain the one key and nothing else moves.
       const on = build({ ...cdn, trustedProxies: true })
       for (const route of on.proxies) delete route.trustedProxies
@@ -1681,7 +1711,8 @@ describe('gateway package-only upgrades', () => {
     expect(script).toContain('build --production --compile --external @zig-utils/anti-virus --outfile')
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.indexOf('mv /opt/rpx-gateway'))
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.lastIndexOf('systemctl restart'))
-    expect(script).not.toContain('sites.d')
+    // It reads the routes to check them, and writes none.
+    expect(script).not.toContain('sites.d/')
     expect(script).not.toContain('/etc/systemd/system')
     expect(script).not.toContain('daemon-reload')
     expect(script).not.toContain('acme:')

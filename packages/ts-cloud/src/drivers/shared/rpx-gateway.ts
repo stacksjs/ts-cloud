@@ -1591,6 +1591,20 @@ export function rpxReloadFunction(): string[] {
   ]
 }
 
+/** The first rpx that reads `trustedProxies`; an older one ignores it without a word. */
+export const RPX_TRUSTED_PROXIES_VERSION = '0.11.68'
+
+/** Say so when the gateway is too old to tell these routes' upstreams who the visitor is. */
+function noticeOldGateway(config: RpxGatewayConfig): string[] {
+  if (!config.proxies.some(route => route.trustedProxies)) return []
+  return [
+    `__tsc_rpx_version=$(sed -n 's/^ *"version": *"\\([^"]*\\)".*/\\1/p' ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx/package.json 2>/dev/null | head -n 1 || true)`,
+    `if [ -n "$__tsc_rpx_version" ] && [ "$(printf '%s\\n' ${RPX_TRUSTED_PROXIES_VERSION} "$__tsc_rpx_version" | sort -V | head -n 1)" != ${RPX_TRUSTED_PROXIES_VERSION} ]; then`,
+    `  echo "[ts-cloud] the gateway runs rpx $__tsc_rpx_version, which gives apps the CDN's address instead of the visitor's. Upgrade it to ${RPX_TRUSTED_PROXIES_VERSION} or later: cloud gateway:upgrade"`,
+    'fi',
+  ]
+}
+
 /** Write this project's routes and make the gateway serve them, restarting it only if it must. */
 function refreshRpxRoutes(slug: string, fragment: string, options: Parameters<typeof writeRpxFragment>[3]): string[] {
   const path = `${RPX_SITES_DIR}/${slug}.json`
@@ -1636,10 +1650,65 @@ export interface BuildRpxUpgradeOptions {
 }
 
 /**
+ * Ask the gateway on this box for every route it hosts and print how each one
+ * answers. Given an earlier answer, wait until none is worse, or fail and name
+ * those that are. A CDN's shared secret is sent along, or a guarded host would
+ * answer 403 without its app ever being asked; it goes over stdin, because
+ * arguments are visible to every user of the box.
+ */
+function gatewayProbe(): string {
+  return `
+const { readdirSync, readFileSync } = require('node:fs')
+const dir = ${JSON.stringify(RPX_SITES_DIR)}
+const before = process.env.TS_CLOUD_RPX_BEFORE ? JSON.parse(readFileSync(process.env.TS_CLOUD_RPX_BEFORE, 'utf8')) : undefined
+const routes = new Map()
+for (const file of readdirSync(dir).filter(name => name.endsWith('.json'))) {
+  let fragment
+  try { fragment = JSON.parse(readFileSync(dir + '/' + file, 'utf8')) } catch { continue }
+  const guard = fragment.originGuard
+  for (const { to, path } of fragment.proxies ?? []) {
+    if (typeof to !== 'string' || !/^[a-z0-9.-]+$/i.test(to)) continue
+    routes.set(to + (path ?? '/'), { host: to, guard: guard?.hosts?.includes(to) ? guard.header + ': ' + guard.value : undefined })
+  }
+}
+const quote = value => '"' + String(value).replace(/[\\\\"]/g, '\\\\$&') + '"'
+async function ask([url, { host, guard }]) {
+  const lines = ['silent', 'insecure', 'globoff', 'output = /dev/null', 'write-out = "%{http_code}"', 'max-time = 10', 'noproxy = "*"',
+    'resolve = ' + quote(host + ':443:127.0.0.1'), 'url = ' + quote('https://' + url)]
+  if (guard) lines.push('header = ' + quote(guard))
+  const child = Bun.spawn(['curl', '--config', '-'], { stdin: new Blob([lines.join('\\n') + '\\n']), stdout: 'pipe', stderr: 'ignore' })
+  const code = Number(await new Response(child.stdout).text())
+  await child.exited
+  return [url, code || 0]
+}
+async function askAll() {
+  const queue = [...routes]
+  const answers = []
+  await Promise.all(Array.from({ length: 8 }, async () => { while (queue.length) answers.push(await ask(queue.shift())) }))
+  return Object.fromEntries(answers.sort())
+}
+// Served, refused, or broken. A page that moved is still served.
+const rank = code => code >= 200 && code < 400 ? 0 : code >= 400 && code < 500 ? 1 : 2
+let answers = await askAll()
+if (!before) console.log(JSON.stringify(answers))
+else {
+  const worse = () => Object.keys(before).filter(url => url in answers && rank(answers[url]) > rank(before[url]))
+  for (let tries = 0; worse().length && tries < 10; tries++) { await Bun.sleep(2000); answers = await askAll() }
+  if (worse().length) {
+    for (const url of worse()) console.error('ts-cloud: ' + url + ' answered ' + before[url] + ' before the upgrade and ' + (answers[url] || 'nothing') + ' after it')
+    process.exit(1)
+  }
+  console.log('[ts-cloud] all ' + Object.keys(answers).length + ' routes answer as they did before')
+}
+`.trim()
+}
+
+/**
  * Stage and compile an exact published gateway version before touching the live
  * install. Keep the existing assembler, route fragments, certificates and service
  * unit byte-for-byte, including operator environment settings. Restore the old
- * install and executable if the upgraded service cannot start.
+ * install and executable if the upgraded service cannot start, or if any route
+ * on the box answers worse than it did before.
  */
 export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[] {
   if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(options.version))
@@ -1652,6 +1721,7 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     `test -d ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx`,
     `exec 9>${RPX_DIR}/upgrade.lock`,
     'flock -n 9',
+    `if grep -q '"version": "${options.version}"' ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx/package.json 2>/dev/null; then echo "[ts-cloud] the gateway already runs rpx ${options.version}"; exit 0; fi`,
     `__rpx_stage=$(mktemp -d ${RPX_INSTALL_DIR}.upgrade.XXXXXX)`,
     `__rpx_binary_next=$(mktemp ${RPX_BINARY_PATH}.upgrade.XXXXXX)`,
     '__rpx_restore=false',
@@ -1677,6 +1747,7 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     `cp ${RPX_LAUNCHER_PATH} "$__rpx_stage/replacement/gateway.ts"`,
     `${bun} build --production --compile ${RPX_OPTIONAL_EXTERNALS} --outfile "$__rpx_stage/gateway" "$__rpx_stage/replacement/gateway.ts"`,
     'chmod 0755 "$__rpx_stage/gateway"',
+    `${bun} -e ${shellSingleQuote(gatewayProbe())} > "$__rpx_stage/before.json"`,
     `cp -p ${RPX_BINARY_PATH} "$__rpx_stage/previous-gateway"`,
     `mv ${RPX_INSTALL_DIR} "$__rpx_stage/previous-install"`,
     '__rpx_restore=true',
@@ -1688,10 +1759,12 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     `systemctl restart ${RPX_SERVICE_NAME}`,
     'sleep 2',
     `systemctl is-active --quiet ${RPX_SERVICE_NAME}`,
+    `TS_CLOUD_RPX_BEFORE="$__rpx_stage/before.json" ${bun} -e ${shellSingleQuote(gatewayProbe())}`,
     `if grep -Fxq ${shellSingleQuote(RPX_PUBLIC_TLS_HOLD_MARKER)} ${RPX_LAUNCHER_PATH}; then`,
     ...writePublicTlsHoldProof(),
     'fi',
     '__rpx_restore=false',
+    `echo "[ts-cloud] the gateway now runs rpx ${options.version}"`,
   ]
 }
 
@@ -2054,6 +2127,7 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
       `mkdir -p ${RPX_SITES_DIR} ${certsDir}`,
       ...guardLegacyPublicTlsHold(config, slug, bunBin),
       ...refreshRpxRoutes(slug, fragment, routeOptions),
+      ...noticeOldGateway(config),
       ...buildCertManagementCommands(options),
     ]
   }
@@ -2213,6 +2287,7 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     `systemctl restart ${RPX_SERVICE_NAME}`,
     `printf '%s\\n' "$__tsc_rpx_runtime" > ${RPX_RUNTIME_PROOF}`,
     'fi',
+    ...noticeOldGateway(config),
     // Retired tenants must not leave daily renewal processes behind. A live
     // tenant always owns a same-slug atomic route fragment, so absence is a
     // safe and deterministic ownership test on a shared box.
@@ -2266,5 +2341,6 @@ export function buildRpxFragmentRefreshScript(options: BuildRpxFragmentRefreshOp
       bunBin: '/usr/local/bin/bun',
       preserveManagementDashboardRoutes: options.preserveManagementDashboardRoutes,
     }),
+    ...noticeOldGateway(options.config),
   ]
 }

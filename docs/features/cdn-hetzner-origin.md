@@ -69,8 +69,8 @@ routes plus an `originGuard` that `startProxies` enforces.
 To pass the visitor's address on to your app instead of the CDN's, set
 `cdn.trustedProxies` to `{ header, ranges }`: the header the CDN puts one address
 in and overwrites on every request, and the ranges it connects from. CloudFront
-only appends to `X-Forwarded-For`, so that header does not qualify. The short form
-`trustedProxies: true` is for Cloudflare, see
+only appends to `X-Forwarded-For`, so that header does not qualify. Behind
+Cloudflare this needs no setting, see
 [Telling your app who the visitor is](./cloudflare.md#telling-your-app-who-the-visitor-is).
 
 ## The AWS side

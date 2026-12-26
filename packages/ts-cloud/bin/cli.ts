@@ -34,6 +34,7 @@ import {
   registerFullStackCommands,
   registerComputeLifecycleCommands,
   registerBoxCommands,
+  registerGatewayCommands,
   registerStackCommands,
   registerUtilsCommands,
   registerAnalyticsCommands,
@@ -99,6 +100,7 @@ registerDeployCommands(app)
 registerFullStackCommands(app)
 registerComputeLifecycleCommands(app)
 registerBoxCommands(app)
+registerGatewayCommands(app)
 registerStackCommands(app)
 
 // Infrastructure Management
