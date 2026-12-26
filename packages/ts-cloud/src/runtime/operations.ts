@@ -215,10 +215,12 @@ export class RuntimeOperationService {
 
   private async remote(workload: RuntimeWorkload, commands: string[], timeoutSeconds: number, comment: string) {
     const driver = this.dependencies.driver ?? createCloudDriver({ config: this.config })
+    const region = this.config.project.region
     const targets = await driver.findComputeTargets({
       slug: this.config.project.slug,
       environment: this.environment,
       role: 'app',
+      region,
     })
     const target = remoteTarget(targets, workload)
     if (!target) throw new Error('The workload server is no longer reachable in this scope.')
@@ -228,6 +230,7 @@ export class RuntimeOperationService {
       timeoutSeconds,
       comment,
       tags: { Project: this.config.project.slug, Environment: this.environment, Role: 'app' },
+      region,
     })
   }
 
