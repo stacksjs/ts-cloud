@@ -369,21 +369,71 @@ export function buildResetReleaseDir(paths: ReleasePaths): string[] {
 }
 
 /**
+ * The one exit handler of a deploy script.
+ *
+ * Bash keeps a single EXIT trap per shell, and the last one set wins. A deploy
+ * has two things to do on its way out, set up by different builders: record
+ * the outcome ({@link buildDeployHistoryHeader}) and remove a half-built
+ * release ({@link buildStrandedReleaseTrap}). When each set its own trap, the
+ * second replaced the first, and no app or static deploy that got as far as
+ * unpacking was ever recorded. So each only defines its function, and both
+ * emit this handler, which calls whichever of the two exist when it runs. It
+ * is safe to emit twice.
+ *
+ * The signals are trapped because bash otherwise runs the EXIT trap of a
+ * killed script with `$?` at 0: a deploy that ran out of time would be
+ * recorded as a success and leave its half-built release behind. PIPE is what
+ * a deploy gets when the connection that reads its output goes away. They call
+ * the handler rather than `exit`: one signal often brings another (ending the
+ * process group breaks the log pipe as well), and an `exit` that interrupts
+ * the EXIT trap ends the script before anything is recorded. Whichever arrives
+ * first is the outcome.
+ *
+ * The outcome is recorded first. A runner that ends a deploy follows TERM with
+ * KILL after a few seconds, and removing a large release can take longer.
+ */
+export function buildDeployExitHandler(): string[] {
+  return [
+    'ts_cloud_on_exit() {',
+    '  TS_CLOUD_EXIT="${1:-$?}"',
+    '  if [ -n "${TS_CLOUD_RC:-}" ]; then return 0; fi',
+    '  TS_CLOUD_RC="$TS_CLOUD_EXIT"',
+    "  trap '' HUP INT PIPE TERM",
+    '  trap - EXIT',
+    '  set +e',
+    '  if declare -F ts_cloud_record_deploy >/dev/null; then ts_cloud_record_deploy; fi',
+    '  if [ "$TS_CLOUD_RC" -ne 0 ] && declare -F ts_cloud_drop_stranded_release >/dev/null; then ts_cloud_drop_stranded_release; fi',
+    '  exit "$TS_CLOUD_RC"',
+    '}',
+    'trap ts_cloud_on_exit EXIT',
+    "trap 'ts_cloud_on_exit 129' HUP",
+    "trap 'ts_cloud_on_exit 130' INT",
+    "trap 'ts_cloud_on_exit 141' PIPE",
+    "trap 'ts_cloud_on_exit 143' TERM",
+  ]
+}
+
+/**
  * Remove a half-built release if the deploy fails before it went live.
  *
- * The check has to run *when the trap fires*, not when it is armed. A deploy
+ * The check has to run *when the deploy ends*, not when it is armed. A deploy
  * arms this at the top and activates the release much later, so a value
  * computed up front says "not live" for the rest of the script — and a failure
  * in any step after activation would then delete the release the site had just
  * started serving. Both paths are resolved at that moment for the reason in
  * {@link buildIsReleaseLive}.
+ *
+ * Runs through {@link buildDeployExitHandler}, never through a trap of its own.
  */
 export function buildStrandedReleaseTrap(paths: ReleasePaths): string {
-  const live = `TS_CLOUD_TRAP_LIVE="$(readlink -f ${paths.current} 2>/dev/null || true)"`
-  const target = `TS_CLOUD_TRAP_TARGET="$(readlink -f ${paths.release} 2>/dev/null || echo ${paths.release})"`
-  const body = `if [ $? -ne 0 ]; then ${live}; ${target}; [ "$TS_CLOUD_TRAP_LIVE" = "$TS_CLOUD_TRAP_TARGET" ] || rm -rf ${paths.release}; fi`
-
-  return `trap '${body}' EXIT`
+  return [
+    'ts_cloud_drop_stranded_release() {',
+    `  TS_CLOUD_TRAP_LIVE="$(readlink -f ${paths.current} 2>/dev/null || true)"`,
+    `  TS_CLOUD_TRAP_TARGET="$(readlink -f ${paths.release} 2>/dev/null || echo ${paths.release})"`,
+    `  [ "$TS_CLOUD_TRAP_LIVE" = "$TS_CLOUD_TRAP_TARGET" ] || rm -rf ${paths.release}`,
+    '}',
+    ...buildDeployExitHandler(),
+  ].join('\n')
 }
 
 /**
@@ -743,11 +793,12 @@ export interface DeployHistoryOptions {
 /**
  * Header lines that record deployment history + capture per-deploy output
  * (Forge's deployment log). Emitted near the top of the deploy script: it tees
- * all stdout/stderr to `<base>/.ts-cloud/deploys/<releaseId>.log` and installs
- * an EXIT trap that appends a `<ts>\t<releaseId>\t<commit>\t<status>` line to
- * `<base>/.ts-cloud/deploy-history.log` — so both successful and failed deploys
- * are recorded (the trap reads `$?`). Requires bash (the deploy script already
- * uses `set -euo pipefail`).
+ * all stdout/stderr to `<base>/.ts-cloud/deploys/<releaseId>.log` and has
+ * {@link buildDeployExitHandler} append a
+ * `<ts>\t<releaseId>\t<commit>\t<status>\trc=<code>` line to
+ * `<base>/.ts-cloud/deploy-history.log`, so successful, failed and stopped
+ * deploys are all recorded. Requires bash (the deploy script already uses
+ * `set -euo pipefail`).
  */
 export function buildDeployHistoryHeader(base: string, options: DeployHistoryOptions): string[] {
   const meta = deployMetaDir(base)
@@ -761,13 +812,12 @@ export function buildDeployHistoryHeader(base: string, options: DeployHistoryOpt
     // Tee every line to the per-deploy log while still streaming to the driver.
     `exec > >(tee -a ${log}) 2>&1`,
     `echo "[ts-cloud] deploy ${options.releaseId} commit=${commit} branch=${branch} starting $(date -u +%Y-%m-%dT%H:%M:%SZ)"`,
-    // Record outcome on exit (success or failure) via $?.
+    // Called by the exit handler, which sets TS_CLOUD_RC.
     'ts_cloud_record_deploy() {',
-    '  TS_CLOUD_RC=$?',
     '  if [ "$TS_CLOUD_RC" -eq 0 ]; then TS_CLOUD_ST=success; else TS_CLOUD_ST=failed; fi',
     `  printf '%s\\t%s\\t%s\\t%s\\trc=%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\${TS_CLOUD_RELEASE_ID:-${options.releaseId}}" "${commit}" "$TS_CLOUD_ST" "$TS_CLOUD_RC" >> ${history}`,
     '}',
-    'trap ts_cloud_record_deploy EXIT',
+    ...buildDeployExitHandler(),
     // Keep only the most recent N per-deploy logs.
     `ls -1t ${meta}/deploys/*.log 2>/dev/null | tail -n +${keepLogs + 1} | while read -r TS_CLOUD_OLDLOG; do rm -f "$TS_CLOUD_OLDLOG"; done`,
   ]
