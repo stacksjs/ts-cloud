@@ -404,7 +404,14 @@ describe('cache rules', () => {
 
   it('still holds assets at the edge, where a deploy can purge them', () => {
     const assets = buildStaticSiteCacheRules(['example.com']).find(r => r.description === 'cache fingerprinted assets')!
-    expect((assets.action_parameters as any).edge_ttl).toEqual({ mode: 'override_origin', default: 2_592_000 })
+    expect((assets.action_parameters as any).edge_ttl).toMatchObject({ mode: 'override_origin', default: 2_592_000 })
+  })
+
+  it('holds no error answer, of an asset or a document', () => {
+    for (const description of ['cache fingerprinted assets', 'cache documents']) {
+      const rule = buildStaticSiteCacheRules(['example.com']).find(r => r.description === description)!
+      expect((rule.action_parameters as any).edge_ttl.status_code_ttl).toEqual([{ status_code_range: { from: 400 }, value: -1 }])
+    }
   })
 
   it('forces a browser lifetime onto assets only when one is configured', () => {

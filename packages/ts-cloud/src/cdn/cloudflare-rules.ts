@@ -132,6 +132,9 @@ export function hostCondition(hosts: readonly string[]): string {
   return `http.host in ${set(hosts)}`
 }
 
+/** Cloudflare's `no-store` (-1) for every error answer. */
+const ERRORS_NOT_HELD = [{ status_code_range: { from: 400 }, value: -1 }]
+
 /**
  * Cache rules for a static site fronted by Cloudflare.
  *
@@ -204,7 +207,10 @@ export function buildStaticSiteCacheRules(
       enabled: true,
       action_parameters: {
         cache: true,
-        edge_ttl: { mode: 'override_origin', default: settings.assetEdgeTtl ?? 2_592_000 },
+        // The TTL is for the file, not for its absence: a hashed script asked for
+        // while a deploy switches releases can be a 404 for a moment, and once held
+        // it stayed one until the next purge.
+        edge_ttl: { mode: 'override_origin', default: settings.assetEdgeTtl ?? 2_592_000, status_code_ttl: ERRORS_NOT_HELD },
         // The edge copy is ours to take back (a deploy purges it); a browser's
         // is not, so the browser lifetime stays whatever the origin said.
         browser_ttl: settings.assetBrowserTtl === undefined
@@ -240,7 +246,7 @@ export function buildStaticSiteCacheRules(
     enabled: true,
     action_parameters: {
       cache: true,
-      edge_ttl: { mode: 'override_origin', default: settings.documentEdgeTtl ?? 3_600 },
+      edge_ttl: { mode: 'override_origin', default: settings.documentEdgeTtl ?? 3_600, status_code_ttl: ERRORS_NOT_HELD },
       browser_ttl: { mode: 'override_origin', default: settings.documentBrowserTtl ?? 0 },
     },
   })
