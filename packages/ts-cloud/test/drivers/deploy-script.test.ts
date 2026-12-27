@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'bun:test'
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,writeFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {formatEnvFile} from '../../src/drivers/shared/env-file'
 import {
   buildAwsArtifactFetch,
+  buildCommitmentReport,
   buildHostCleanupScript,
   buildLocalArtifactFetch,
   buildSiteDeployScript,
@@ -180,6 +181,36 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
     expect(reportLines.length).toBeGreaterThan(0)
     for (const line of reportLines)
       expect(line).not.toContain('exit 1')
+  })
+
+  it('survives a box with more services than the report names', () => {
+    // It named the five largest with `printf | head -5`. Under `pipefail` that
+    // exits 141 whenever printf is still writing when head stops, which failed
+    // about one deploy in a hundred on a box with 120 services. Enough
+    // services here to overfill the pipe, so it failed every time.
+    const root = mkdtempSync(join(tmpdir(), 'ts-cloud-claims-'))
+    try {
+      const slice = join(root, 'system.slice')
+      const count = 3000
+      for (let i = 1; i <= count; i++) {
+        const unit = join(slice, `an-app-with-a-long-enough-name-${String(i).padStart(4, '0')}.service`)
+        mkdirSync(unit, { recursive: true })
+        writeFileSync(join(unit, 'memory.high'), `${i * 1048576}\n`)
+      }
+      const meminfo = join(root, 'meminfo')
+      writeFileSync(meminfo, 'MemTotal: 16000000 kB\n')
+      const lines = buildCommitmentReport(root, meminfo).join('\n')
+        // Three processes a unit would make this test slow; the pipe is what it is about.
+        .replace('v=$(cat "$f" 2>/dev/null)', 'read -r v < "$f"')
+      const run = Bun.spawnSync(['bash', '-c', `set -euo pipefail\n${lines}`])
+      expect(run.exitCode).toBe(0)
+      const out = run.stdout.toString()
+      expect(out).toContain('Largest: an-app-with-a-long-enough-name-3000 3000M')
+      expect(out.match(/an-app-with/g)).toHaveLength(5)
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('reports commitment even when the ceiling came from config', () => {

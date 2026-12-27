@@ -252,7 +252,9 @@ export function buildCommitmentReport(cgroupRoot = '/sys/fs/cgroup', meminfo = '
     // project's problem, when on a shared box it is usually someone else's.
     `TS_CLOUD_CLAIMS=$(for f in ${slice}/*.service/memory.high ${slice}/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; u=\${f%/memory.high}; u=\${u##*/}; u=\${u%.service}; echo "$((v / 1048576)) \${u%%@*}"; done | sort -k1,1nr -k2,2)`,
     `TS_CLOUD_COMMIT=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | awk '{s+=$1} END {print int(s)}')`,
-    `TS_CLOUD_TOP=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | head -5 | awk 'NF {printf "%s%s %sM", (n++ ? ", " : ""), $2, $1}')`,
+    // awk picks the first five itself. `head -5` stops reading, and under
+    // `pipefail` that fails the deploy whenever printf is still writing.
+    `TS_CLOUD_TOP=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | awk 'NF && n < 5 {printf "%s%s %sM", (n++ ? ", " : ""), $2, $1}')`,
     `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' ${meminfo})`,
     `if [ -n "$TS_CLOUD_COMMIT" ] && [ "$TS_CLOUD_COMMIT" -gt 0 ] && [ "$TS_CLOUD_RAM" -gt 0 ]; then`
     + ` TS_CLOUD_PCT=$((TS_CLOUD_COMMIT * 100 / TS_CLOUD_RAM));`
