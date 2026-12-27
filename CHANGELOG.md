@@ -1,3 +1,19 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.13...v0.17.14)
+
+## ✨ Features
+
+- **containers**: let a config name the image a container runs ([26f0e2e](https://github.com/stacksjs/ts-cloud/commit/26f0e2e)) _(by Chris <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **deploy**: record app and static site deploys in the deploy history ([83162c6](https://github.com/stacksjs/ts-cloud/commit/83162c6)) _(by Chris <chris@stacksjs.com>)_
+- **deploy**: stop the memory report failing a deploy ([b1eaf9b](https://github.com/stacksjs/ts-cloud/commit/b1eaf9b)) _(by Chris <chris@stacksjs.com>)_
+- **s3**: report the objects a batch delete left behind ([8ed9298](https://github.com/stacksjs/ts-cloud/commit/8ed9298)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.12...v0.17.13)
 
 ## ✨ Features
