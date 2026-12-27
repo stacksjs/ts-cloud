@@ -11,6 +11,8 @@ export interface AwsBudget {
   BudgetType: 'COST'
   /** e.g. `{ TagKeyValue: ['user:Project$acme'] }`. */
   CostFilters?: Record<string, string[]>
+  /** What counts as spend. AWS includes credits and refunds unless told not to. */
+  CostTypes?: { IncludeCredit?: boolean, IncludeRefund?: boolean }
 }
 
 export interface AwsBudgetNotification {
@@ -41,6 +43,23 @@ export class BudgetsClient {
       headers: { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': target },
       body: JSON.stringify(body),
     })
+  }
+
+  /** Every budget in the account (paged). */
+  async describeBudgets(accountId: string): Promise<AwsBudget[]> {
+    const budgets: AwsBudget[] = []
+    let NextToken: string | undefined
+    do {
+      const page = await this.call('budgets', 'AWSBudgetServiceGateway.DescribeBudgets', { AccountId: accountId, MaxResults: 100, ...(NextToken ? { NextToken } : {}) })
+      budgets.push(...(page?.Budgets ?? []))
+      NextToken = page?.NextToken
+    } while (NextToken)
+    return budgets
+  }
+
+  /** Activate user-defined cost-allocation tag keys, so budgets and Cost Explorer can filter on them. */
+  async activateCostAllocationTags(tagKeys: string[]): Promise<void> {
+    await this.call('ce', 'AWSInsightsIndexService.UpdateCostAllocationTagsStatus', { CostAllocationTagsStatus: tagKeys.map(TagKey => ({ TagKey, Status: 'Active' })) })
   }
 
   /** The budget, or null when there is none of that name. */

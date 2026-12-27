@@ -5,16 +5,17 @@
  * over SSM with its instance profile, so no long-lived credentials ever sit on
  * the box. The CloudFormation path declares this bucket in its stack; the
  * lightweight path has no stack, so the driver creates the same bucket (same
- * name, same settings) itself: private, encrypted, tagged for the project, with
- * old release archives expiring.
+ * name, same settings) itself: private, encrypted, TLS-only, tagged for the
+ * project, with old release archives expiring.
  */
 import type { S3Client } from '../../aws/s3'
 import { resolveDeployBucketName } from '@ts-cloud/core'
+import { ensureBucketRequiresTls } from '../../aws/bucket-transport'
 import { awsErrorIs, awsResourceTags } from './provision'
 
 /** The S3 calls staging needs, so tests can supply a fake. */
 export type StagingBucketApi = Pick<S3Client,
-  'headBucket' | 'createBucket' | 'putPublicAccessBlock' | 'putBucketEncryption' | 'putBucketTagging' | 'putBucketLifecycleConfiguration' | 'putObject' | 'deleteBucket'>
+  'headBucket' | 'createBucket' | 'putPublicAccessBlock' | 'putBucketEncryption' | 'putBucketTagging' | 'putBucketLifecycleConfiguration' | 'getBucketPolicy' | 'putBucketPolicy' | 'putObject' | 'deleteBucket'>
 
 /** Release archives older than this are expired; a rollback uses the copy already on the box. */
 export const STAGING_RELEASE_EXPIRY_DAYS = 7
@@ -72,6 +73,7 @@ export async function ensureStagingBucket(s3: StagingBucketApi, slug: string, en
     await s3.putBucketTagging(bucket, awsResourceTags(slug, environment, 'deploy', extraTags))
     await s3.putPublicAccessBlock(bucket, { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true })
     await s3.putBucketEncryption(bucket, 'AES256')
+    await ensureBucketRequiresTls(s3, bucket)
     await s3.putBucketLifecycleConfiguration(bucket, stagingLifecycleRules())
   }
   catch (error) {

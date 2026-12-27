@@ -42,10 +42,10 @@ describe('buildLaravelDeployScript', () => {
 
   it('expands $CREATE_RELEASE into clone + link + cd', () => {
     expect(joined).toContain(
-      "git clone -q --depth 1 --branch 'main' 'git@github.com:acme/app.git' /var/www/app/releases/rel1",
+      "git clone -q --depth 1 --branch 'main' 'git@github.com:acme/app.git' /var/www/app/releases/${TS_CLOUD_RELEASE_ID}",
     )
-    expect(joined).toContain('ln -sfn /var/www/app/shared/storage /var/www/app/releases/rel1/storage')
-    expect(joined).toContain('cd /var/www/app/releases/rel1')
+    expect(joined).toContain('ln -sfn /var/www/app/shared/storage /var/www/app/releases/${TS_CLOUD_RELEASE_ID}/storage')
+    expect(joined).toContain('cd /var/www/app/releases/${TS_CLOUD_RELEASE_ID}')
   })
 
   it('writes the shared .env from site.env', () => {
@@ -66,11 +66,11 @@ describe('buildLaravelDeployScript', () => {
         },
       },
     }).join('\n')
-    expect(s).toContain('cat > /var/www/app/releases/rel1/auth.json')
+    expect(s).toContain('cat > /var/www/app/releases/${TS_CLOUD_RELEASE_ID}/auth.json')
     expect(s).toContain('"github-oauth"')
-    expect(s).toContain('cat > /var/www/app/releases/rel1/.npmrc')
+    expect(s).toContain('cat > /var/www/app/releases/${TS_CLOUD_RELEASE_ID}/.npmrc')
     expect(s).toContain('_authToken=npmtok')
-    expect(s).toContain('chmod 600 /var/www/app/releases/rel1/auth.json')
+    expect(s).toContain('chmod 600 /var/www/app/releases/${TS_CLOUD_RELEASE_ID}/auth.json')
   })
 
   it('uses pantry php (activated via pantry env) — no versioned binary', () => {

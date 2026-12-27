@@ -4,6 +4,7 @@
  */
 
 export * from './site-target'
+export * from './ephemeral-env'
 // Co-tenancy on a shared box: which ports the host already serves and for whom
 // (`site-ports`), and the config editors that write the result back
 // (`site-config-editor`). Both shipped declarations with no reachable runtime

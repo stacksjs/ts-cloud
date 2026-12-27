@@ -506,6 +506,51 @@ describe('InfrastructureGenerator (compute-app mode)', () => {
     expect(recordNames).not.toContain('blog.my-app.example.com')
   })
 
+  it('refers to a mounted bucket by the logical id the bucket has', () => {
+    // The mounted buckets' policies and the distribution used an id built
+    // from `{slug}-{env}-s3-{name}`, which no bucket in the template had:
+    // CloudFormation rejects a template with an unresolved reference.
+    const template = generate({
+      ...baseConfig,
+      sites: { public: { domain: 'my-app.example.com', root: 'dist' } },
+      infrastructure: {
+        ...baseConfig.infrastructure!,
+        storage: {
+          public: { website: true },
+          docs: { website: true, path: '/docs' },
+          // An explicit physical name decides the logical id too.
+          blog: { website: true, mountPath: '/blog', bucket: 'my-app-blog-pages' },
+        },
+        ssl: { enabled: true, certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/test' },
+      },
+    })
+
+    const ids = new Set(Object.keys(template.Resources))
+    const known = (id: string): boolean => ids.has(id) || id.startsWith('AWS::') || id in (template.Parameters ?? {})
+    const unresolved = new Set<string>()
+    const walk = (value: any): void => {
+      if (Array.isArray(value)) return value.forEach(walk)
+      if (!value || typeof value !== 'object') return
+      if (typeof value.Ref === 'string' && !known(value.Ref)) unresolved.add(value.Ref)
+      if (Array.isArray(value['Fn::GetAtt']) && !known(value['Fn::GetAtt'][0])) unresolved.add(value['Fn::GetAtt'][0])
+      Object.values(value).forEach(walk)
+    }
+    walk(template.Resources)
+    for (const resource of Object.values(template.Resources) as any[]) {
+      for (const dependency of [resource.DependsOn ?? []].flat())
+        if (!known(dependency)) unresolved.add(dependency)
+    }
+    expect([...unresolved]).toEqual([])
+
+    const bucketId = (name: string): string =>
+      Object.entries(template.Resources).find(([, r]: [string, any]) => r.Type === 'AWS::S3::Bucket' && r.Properties.BucketName === name)![0]
+    const policyBuckets = Object.values(template.Resources)
+      .filter((r: any) => r.Type === 'AWS::S3::BucketPolicy')
+      .map((r: any) => r.Properties.Bucket.Ref)
+    expect(policyBuckets).toContain(bucketId('my-app-production-docs'))
+    expect(policyBuckets).toContain(bucketId('my-app-blog-pages'))
+  })
+
   it('reopens port 22 when compute.allowSsh is explicitly true', () => {
     const template = generate({
       ...baseConfig,

@@ -2,7 +2,7 @@ import type { CloudConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
 import type { CloudflareRule } from '../dns/cloudflare'
 import { CloudflareProvider, hostsInExpression, mergeManagedRules } from '../dns/cloudflare'
-import { edgeCertificateCovers, universalSslCovers, waitForEdgeCertificate } from './cloudflare'
+import { edgeCertificateCovers, reconcileCloudflareCdn, universalSslCovers, waitForEdgeCertificate } from './cloudflare'
 import { resolveCloudflareCdnPlan, resolveZoneApex } from './cloudflare-plan'
 import { buildOriginGuardRule, buildStaticSiteCacheRules, hostCondition } from './cloudflare-rules'
 import { STATIC_SITE_ZONE_SETTINGS, toCloudflareZoneSettings } from './cloudflare-settings'
@@ -392,6 +392,27 @@ describe('cache rules', () => {
     expect(edgeTtl(assets)).toBeGreaterThan(edgeTtl(documents))
   })
 
+  it('leaves an asset\'s browser lifetime to the origin', () => {
+    // The rule matches by extension, and `/favicon.svg` has the same extension
+    // as `/app.4f2a9c.svg`. A year forced onto both kept a redesigned favicon,
+    // touch icon and social image out of every returning visitor's browser
+    // after the deploy that replaced them, where no purge can reach. The origin
+    // already tells the two apart, so its header is the one that goes out.
+    const assets = buildStaticSiteCacheRules(['example.com']).find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).browser_ttl).toEqual({ mode: 'respect_origin' })
+  })
+
+  it('still holds assets at the edge, where a deploy can purge them', () => {
+    const assets = buildStaticSiteCacheRules(['example.com']).find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).edge_ttl).toEqual({ mode: 'override_origin', default: 2_592_000 })
+  })
+
+  it('forces a browser lifetime onto assets only when one is configured', () => {
+    const assets = buildStaticSiteCacheRules(['example.com'], { assetBrowserTtl: 86_400 })
+      .find(r => r.description === 'cache fingerprinted assets')!
+    expect((assets.action_parameters as any).browser_ttl).toEqual({ mode: 'override_origin', default: 86_400 })
+  })
+
   it('produces nothing when disabled', () => {
     expect(buildStaticSiteCacheRules(['example.com'], { enabled: false })).toEqual([])
   })
@@ -656,5 +677,31 @@ describe('waiting for the edge certificate', () => {
     expect(resolveCloudflareCdnPlan(config({}), { env }).plan?.edgeWaitMs).toBe(20 * 60_000)
     expect(resolveCloudflareCdnPlan(config({ edgeWaitMinutes: 0 }), { env }).plan?.edgeWaitMs).toBe(0)
     expect(resolveCloudflareCdnPlan(config({ edgeWaitMinutes: 5 }), { env }).plan?.edgeWaitMs).toBe(5 * 60_000)
+  })
+})
+
+describe('a proxied host that moves to a server without IPv6', () => {
+  it('stops sending traffic to the old server\'s AAAA', async () => {
+    const records = [
+      { name: 'app.example.com', type: 'A', content: '192.0.2.1' },
+      { name: 'app.example.com', type: 'AAAA', content: '2001:db8::1' },
+    ]
+    const provider = {
+      listRecords: async () => ({ success: true, records: [...records] }),
+      upsertRecord: async (_zone: string, r: { content: string }) => {
+        records[0]!.content = r.content
+        return { success: true }
+      },
+      deleteRecord: async (_zone: string, r: { content: string }) => {
+        records.splice(records.findIndex(x => x.content === r.content), 1)
+        return { success: true }
+      },
+      applyZoneSettings: async () => ({ changed: [], failed: [] }),
+      putManagedPhaseRules: async () => ({ success: true }),
+    } as unknown as CloudflareProvider
+    const report = await reconcileCloudflareCdn({ provider, zone: 'example.com', hosts: ['app.example.com'], ipv4: '192.0.2.9', purge: false, skipOriginProbe: true, skipEdgeCertificateCheck: true })
+    expect(records).toEqual([{ name: 'app.example.com', type: 'A', content: '192.0.2.9' }])
+    expect(report.warnings).toHaveLength(1)
+    expect(report.warnings[0]).toContain('removed the previous server\'s AAAA 2001:db8::1')
   })
 })

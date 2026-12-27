@@ -26,9 +26,18 @@ import type { S3ClientOptions } from '../aws/s3'
 import { S3Client } from '../aws/s3'
 import { resolveS3Endpoint } from '../aws/client'
 
+export * from './adapter'
 export * from './migrate'
 
-export type ObjectStorageProvider = 'aws' | 'backblaze' | 'hetzner' | 'r2'
+export type ObjectStorageProvider =
+  | 'aws'
+  | 'gcp'
+  | 'backblaze'
+  | 'hetzner'
+  | 'r2'
+  | 'digitalocean'
+  | 'wasabi'
+  | 'custom'
 
 export interface ObjectStorageCredentials {
   accessKeyId: string
@@ -67,23 +76,34 @@ export interface ResolvedObjectStorage {
 
 const DEFAULT_REGION: Record<ObjectStorageProvider, string> = {
   aws: 'us-east-1',
+  gcp: 'us-central1',
   backblaze: 'us-west-004',
   hetzner: 'fsn1',
   r2: 'auto',
+  digitalocean: 'nyc3',
+  wasabi: 'us-east-1',
+  custom: 'us-east-1',
 }
 
 /** Standard endpoint host for a provider+region (undefined ⇒ use AWS default). */
 export function providerEndpoint(provider: ObjectStorageProvider, region: string, accountId?: string): string | undefined {
   switch (provider) {
+    case 'gcp':
+      return 'storage.googleapis.com'
     case 'backblaze':
       return `s3.${region}.backblazeb2.com`
     case 'hetzner':
       return `${region}.your-objectstorage.com`
+    case 'digitalocean':
+      return `${region}.digitaloceanspaces.com`
+    case 'wasabi':
+      return region === 'us-east-1' ? 's3.wasabisys.com' : `s3.${region}.wasabisys.com`
     case 'r2': {
       const account = accountId || env('R2_ACCOUNT_ID', 'CLOUDFLARE_ACCOUNT_ID')
       return account ? `${account}.r2.cloudflarestorage.com` : undefined
     }
     case 'aws':
+    case 'custom':
     default:
       return undefined
   }

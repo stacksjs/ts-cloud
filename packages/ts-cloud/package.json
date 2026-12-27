@@ -1,7 +1,7 @@
 {
   "name": "@stacksjs/ts-cloud",
   "type": "module",
-  "version": "0.16.160",
+  "version": "0.17.14",
   "description": "A lightweight, performant infrastructure-as-code library and CLI for deploying both server-based (EC2) and serverless applications.",
   "author": "Chris Breuer <chris@stacksjs.com>",
   "license": "MIT",
@@ -34,6 +34,22 @@
       "types": "./dist/aws/index.d.ts",
       "import": "./dist/aws/index.js"
     },
+    "./gcp": {
+      "types": "./dist/gcp/index.d.ts",
+      "import": "./dist/gcp/index.js"
+    },
+    "./monitoring": {
+      "types": "./dist/monitoring/index.d.ts",
+      "import": "./dist/monitoring/index.js"
+    },
+    "./object-storage": {
+      "types": "./dist/object-storage/index.d.ts",
+      "import": "./dist/object-storage/index.js"
+    },
+    "./cdn": {
+      "types": "./dist/cdn/index.d.ts",
+      "import": "./dist/cdn/index.js"
+    },
     "./deploy": {
       "types": "./dist/deploy/index.d.ts",
       "import": "./dist/deploy/index.js"
@@ -61,6 +77,14 @@
     "./protection": {
       "types": "./dist/protection/index.d.ts",
       "import": "./dist/protection/index.js"
+    },
+    "./kv": {
+      "types": "./dist/kv/index.d.ts",
+      "import": "./dist/kv/index.js"
+    },
+    "./analytics-engine": {
+      "types": "./dist/analytics-engine/index.d.ts",
+      "import": "./dist/analytics-engine/index.js"
     },
     "./*": {
       "types": "./dist/*.d.ts",

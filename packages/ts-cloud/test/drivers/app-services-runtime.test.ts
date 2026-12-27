@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { buildSiteServicesScript } from '../../src/drivers/shared/app-services'
 import { buildSiteDeployScript } from '../../src/drivers/shared/deploy-script'
-import { buildPromoteStagedRelease, buildPruneReleases, buildResetReleaseDir, buildStrandedReleaseTrap, releasePaths } from '../../src/drivers/shared/releases'
+import { buildPruneReleases, releasePaths } from '../../src/drivers/shared/releases'
 
 // Each guard bounds one child: a Bun process started from a freshly copied or
 // freshly built runtime, which macOS verifies on first exec and a loaded runner
@@ -129,26 +129,22 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
         child.stdin.write('continue\n'); child.stdin.end()
       }
       else {
-        const paths = releasePaths(root, 'a')
-        const drain = [`kill -TERM ${child.pid}`, `for i in $(seq 1 500); do if ! kill -0 ${child.pid} 2>/dev/null; then break; fi; sleep 0.01; done; ! kill -0 ${child.pid} 2>/dev/null`]
-        const artifact = buildSiteDeployScript({ slug: 'test', siteName: 'app', appDir: root, releaseId: 'a', artifactFetch: [], execStart: runtimeA, envEntries: {}, beforeResetCommands: drain })
-        const marker = artifact.indexOf(drain[0])
-        const reset = buildResetReleaseDir(paths)
-        const resetAt = artifact.indexOf(reset[0])
-        assert(marker > 0, 'Same-ID replacement must emit the drain phase')
-        assert(resetAt > marker)
-        const guardEnd = artifact.indexOf('fi', marker)
-        const trap = artifact.indexOf(buildStrandedReleaseTrap(paths))
-        assert(guardEnd > marker && guardEnd < resetAt && trap > 0)
-        assert(artifact[marker - 1].startsWith('if [ -e '))
-        const before = artifact.filter((_, at) => at === 0 || at === trap || (at >= marker - 1 && at <= guardEnd))
-        const program = [...before, ...reset, `cp -R ${releaseB}/. "$TS_CLOUD_STAGED"`, ...buildPromoteStagedRelease(paths)].join('\n')
+        // The worker is still busy when its own commit is deployed again. The
+        // new copy goes beside it, so it neither drains early nor loses a file.
+        const artifact = buildSiteDeployScript({ slug: 'test', siteName: 'app', appDir: root, releaseId: 'a', artifactFetch: [], execStart: runtimeA, envEntries: {}, beforeResetCommands: [`kill -TERM ${child.pid}`] })
+        const from = artifact.findIndex(line => line.startsWith('TS_CLOUD_RELEASE_ID=')), to = artifact.findIndex(line => line.startsWith('tar xzf '))
+        assert(from > 0 && to > from)
+        const program = [artifact[0], ...artifact.slice(from, to), `cp -R ${releaseB}/. "${root}/releases/\${TS_CLOUD_RELEASE_ID}"`].join('\n')
         const replacing = Bun.spawn(['/bin/bash', '-c', program], { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
         const replaceTimer = setTimeout(() => { if (replacing.exitCode === null) replacing.kill('SIGKILL') }, CHILD_GUARD_MS)
         let replaceCode: number, replaceOut: string, replaceErr: string
         try { [replaceCode, replaceOut, replaceErr] = await Promise.all([replacing.exited, new Response(replacing.stdout).text(), new Response(replacing.stderr).text()]) }
         finally { clearTimeout(replaceTimer); if (replacing.exitCode === null) { replacing.kill('SIGKILL'); await replacing.exited } }
         assert.equal(replaceCode, 0, `${replaceOut}\n${replaceErr}`)
+        assert.equal(await Bun.file(join(root, 'releases', 'a-redeploy', 'generation')).text(), 'b')
+        assert.equal(await Bun.file(join(releaseA, 'generation')).text(), 'a')
+        assert.equal(settledExitCode, null, 'The admitted worker keeps running while its commit is deployed again')
+        child.kill('SIGTERM')
         assert.equal(await workerExited, 0)
       }
       for (;;) {
@@ -186,8 +182,7 @@ console.log(JSON.stringify({ phase: 'done', parent, generation, child: JSON.pars
       }
       else {
         assert.equal(await realpath(current), releaseA)
-        assert.equal(await Bun.file(join(releaseA, 'generation')).text(), 'b')
-        console.log(JSON.stringify({ oracle: 'native-background-same-id-replacement-after-drain', service, workerExit: code, admittedGeneration: done.generation, replacementGeneration: 'b' }))
+        console.log(JSON.stringify({ oracle: 'native-background-same-id-deployed-beside-worker', service, workerExit: code, admittedGeneration: done.generation, replacementGeneration: 'b' }))
       }
       completed = true
     }

@@ -2,9 +2,19 @@
  * Infrastructure Generator
  * Generates CloudFormation templates from cloud.config.ts using all Phase 2 modules
  */
-import type { CloudConfig, CloudFrontOriginGroups, ResolvedSftpStorage, ResolvedStorageFailover, SftpConfig, StorageFailoverReplica } from '@ts-cloud/core'
+import type { CloudConfig, CloudFrontOriginGroups, DatabaseItemConfig, IAMPolicyStatement, ResolvedSftpStorage, ResolvedStorageFailover, ServerPermissions, ServerPermissionsConfig, SftpConfig, StorageFailoverReplica, TlsOnlyBuckets, WafConfig } from '@ts-cloud/core'
 import { buildAppUpdatesScript } from '../drivers/shared/app-updates'
-import { AI, ApiGateway, assertOriginGroupMethods, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, Permissions, Queue, Redirects, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, s3RegionalDomain, Search, Security, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+import { addBucketPolicyStatements, AI, albAccessLogPolicyStatements, ApiGateway, assertOriginGroupMethods, backupStatements, buildAlbWafResources, buildAwsConfigStack, buildCloudTrailStack, buildGuardDutyStack, buildOriginGroups, buildReplicationConfiguration, buildReplicationRole, buildVpcFlowLogsStack, Cache, CDN, Compute, Database, DNS, Email, FileSystem, generateLogicalId, generateResourceName, isS3RestEndpoint, Monitoring, Network, normalizeAlbLogPrefix, Permissions, Queue, Redirects, requireTlsOnBuckets, resolveAwsInstanceType, resolveDeploymentMode, resolveOriginConnection, resolveStorageFailover, resolveVpcFlowLogGroupName, s3RegionalDomain, Search, Security, serverPermissionStatements, Sftp, Storage, STORAGE_FAILOVER_METADATA_KEY, TemplateBuilder, validateOriginGroups } from '@ts-cloud/core'
+
+/** What the app needs to reach a database the stack creates. */
+interface RelationalDatabase {
+  /** The logical id of the secret holding the master user and password. */
+  secretId: string
+  /** Container environment: where the database is. */
+  environment: Array<{ Name: string, Value: unknown }>
+  /** Container secrets: the user and password, read from the secret. */
+  secrets: Array<{ Name: string, ValueFrom: unknown }>
+}
 
 export interface GenerationOptions {
   config: CloudConfig
@@ -20,6 +30,7 @@ export class InfrastructureGenerator {
   private serverEipLogicalIds: Map<string, string> = new Map()
   /** Failover replicas the generated stack depends on, recorded in the template metadata. */
   private storageFailoverReplicas: StorageFailoverReplica[] = []
+  private tlsOnlyBuckets: TlsOnlyBuckets = { secured: [], websiteEndpoint: [] }
 
   constructor(options: GenerationOptions) {
     this.config = options.config
@@ -62,6 +73,15 @@ export class InfrastructureGenerator {
         email: { ...this.config.infrastructure?.email, ...envInfra.email },
         search: { ...this.config.infrastructure?.search, ...envInfra.search },
         ai: { ...this.config.infrastructure?.ai, ...envInfra.ai },
+        network: (this.config.infrastructure?.network || envInfra.network)
+          ? { ...this.config.infrastructure?.network, ...envInfra.network }
+          : undefined,
+        security: (this.config.infrastructure?.security || envInfra.security)
+          ? { ...this.config.infrastructure?.security, ...envInfra.security }
+          : undefined,
+        loadBalancer: (this.config.infrastructure?.loadBalancer || envInfra.loadBalancer)
+          ? { ...this.config.infrastructure?.loadBalancer, ...envInfra.loadBalancer }
+          : undefined,
       },
     }
   }
@@ -300,12 +320,74 @@ export class InfrastructureGenerator {
     return normalized === '/' ? undefined : normalized
   }
 
+  /**
+   * Logical ID of the bucket generated for an `infrastructure.storage` entry:
+   * the one `Storage.createBucket` gives it, which comes from the bucket's
+   * physical name. It used to be built from `{slug}-{env}-s3-{name}`, an id no
+   * bucket in the template had, so a path-mounted website bucket was
+   * referenced by a resource that did not exist.
+   */
   private storageBucketLogicalId(slug: string, env: typeof this.environment, name: string): string {
-    return `${slug}-${env}-s3-${name}`
-      .split(/[^a-zA-Z0-9]+/)
-      .filter(Boolean)
-      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-      .join('')
+    return generateLogicalId(this.storageBucketName(slug, env, name))
+  }
+
+  /**
+   * The logical id of a storage bucket's policy. One id for the life of the
+   * bucket: S3 keeps one policy per bucket, CloudFormation refuses to create
+   * a second policy resource for it, and deleting a policy resource removes
+   * the bucket's policy. The name is the one the CloudFront grant shipped
+   * under, so stacks that already have it keep it.
+   */
+  private storageBucketPolicyLogicalId(bucketLogicalId: string): string {
+    return `${bucketLogicalId}CloudFrontPolicy`
+  }
+
+  /**
+   * What the app's role in this stack may reach (stacksjs/stacks#3624): the
+   * buckets the stack declares under `storage` and the keys they are
+   * encrypted under, the mail domain it sends from with the stack's
+   * configuration set, and the parameters under `/<slug>/<environment>`.
+   * A list the project gives in `permissions` replaces the one derived
+   * here; `buckets`, `bucketKeyArns` and `statements` have nothing derived
+   * and are added.
+   *
+   * @param where the config path of `configured`, for the error a wrong
+   *   `storage` name gets.
+   */
+  private appPermissions(slug: string, env: typeof this.environment, configured: ServerPermissionsConfig | undefined, where: string): ServerPermissions {
+    const storage = this.mergedConfig.infrastructure?.storage ?? {}
+    const declared = Object.keys(storage)
+    const entries = configured?.storage ?? declared
+    for (const name of entries) {
+      if (declared.includes(name)) continue
+      throw new Error(
+        `${where}.storage names ${JSON.stringify(name)}, which is not an entry of infrastructure.storage (${declared.length > 0 ? `it has ${declared.join(', ')}` : 'it has none'}). A bucket this stack does not declare goes in ${where}.buckets, by its bucket name.`,
+      )
+    }
+
+    // The identity and the configuration set this stack creates for
+    // `infrastructure.email`, under the names it creates them with.
+    const email = this.mergedConfig.infrastructure?.email
+    const mailDomain = email ? email.domain || this.mergedConfig.infrastructure?.dns?.domain : undefined
+    const ownConfigurationSets = mailDomain && email?.configurationSet !== false
+      ? [generateResourceName({ slug, environment: env, resourceType: 'ses-config' })]
+      : []
+
+    return {
+      buckets: [...entries.map(name => this.storageBucketName(slug, env, name)), ...(configured?.buckets ?? [])],
+      bucketKeyArns: [
+        // The AWS managed key needs no grant: it admits S3 for the account.
+        ...entries.flatMap((name) => {
+          const entry = storage[name]!
+          return entry.encryption === 'kms' && entry.kmsKeyArn ? [entry.kmsKeyArn] : []
+        }),
+        ...(configured?.bucketKeyArns ?? []),
+      ],
+      emailIdentities: configured?.emailIdentities ?? (mailDomain ? [mailDomain] : []),
+      emailConfigurationSets: configured?.emailConfigurationSets ?? ownConfigurationSets,
+      parameterPaths: configured?.parameterPaths ?? [`/${slug}/${env}`],
+      statements: configured?.statements ?? [],
+    }
   }
 
   private pathMountRewriteFunctionCode(mountPath: string, rewriteStyle: 'directory' | 'flat' = 'directory'): string {
@@ -383,6 +465,34 @@ export class InfrastructureGenerator {
       this.builder.addMetadata(STORAGE_FAILOVER_METADATA_KEY, this.storageFailoverReplicas)
     }
 
+    // A bucket has one policy, and CloudFormation will not create a policy
+    // resource for a bucket that already has one, so the logical id that owns
+    // a storage bucket's policy is the same whatever is in it: the id its
+    // CloudFront grant has always had. Turning `website` on or off later then
+    // updates that one resource in place.
+    const storagePolicyIds = new Map<string, string>()
+    for (const [name, storageConfig] of Object.entries(this.mergedConfig.infrastructure?.storage ?? {})) {
+      const bucketLogicalId = this.storageBucketLogicalId(slug, env, name)
+      if (this.builder.getResources()[bucketLogicalId]?.Type !== 'AWS::S3::Bucket') continue
+      storagePolicyIds.set(bucketLogicalId, this.storageBucketPolicyLogicalId(bucketLogicalId))
+      // Statements the project adds to the bucket's policy (`storage.<name>.policy`).
+      addBucketPolicyStatements(this.builder.getResources(), bucketLogicalId, storageConfig.policy ?? [], storagePolicyIds.get(bucketLogicalId))
+    }
+
+    // ALB hardening (stacksjs/stacks#3622): deletion protection, access logs to
+    // an SSE-S3 bucket (reusing `storage.logs` when declared), and a regional
+    // AWS WAFv2 Web ACL with AWSManagedRulesCommonRuleSet. Runs before
+    // `requireTlsOnBuckets` so any logs bucket policy it writes gets the
+    // TLS-only statement merged into the same CloudFormation resource.
+    this.applyAlbHardening(slug, env, storagePolicyIds)
+
+    // Every bucket in the stack refuses a request made without TLS. It runs
+    // last, over whatever the steps above emitted, so a bucket added by any
+    // of them is covered without its author having to remember.
+    this.tlsOnlyBuckets = requireTlsOnBuckets(this.builder.getResources(), {
+      policyLogicalId: bucketLogicalId => storagePolicyIds.get(bucketLogicalId) ?? `${bucketLogicalId}Policy`,
+    })
+
     // Apply global tags if specified
     if (this.config.tags) {
       this.applyGlobalTags(this.config.tags)
@@ -392,12 +502,200 @@ export class InfrastructureGenerator {
   }
 
   /**
+   * Which buckets of the last {@link generate} deny requests made without
+   * TLS, and which were left out because they are served from the S3 website
+   * endpoint, which speaks HTTP only.
+   */
+  getTlsOnlyBuckets(): TlsOnlyBuckets {
+    return { secured: [...this.tlsOnlyBuckets.secured], websiteEndpoint: [...this.tlsOnlyBuckets.websiteEndpoint] }
+  }
+
+  /**
    * Failover replicas of the last {@link generate}, empty when no bucket sets
    * failover. The template metadata holds the same list under the
    * TsCloud::StorageFailover key.
    */
   getStorageFailoverReplicas(): StorageFailoverReplica[] {
     return [...this.storageFailoverReplicas]
+  }
+
+  /**
+   * Apply ALB deletion protection, access logs (SSE-S3 bucket + ELB delivery
+   * policy), and regional WAFv2 Web ACL association (stacksjs/stacks#3622) to
+   * any Application Load Balancer emitted by this stack.
+   */
+  private applyAlbHardening(
+    slug: string,
+    env: typeof this.environment,
+    storagePolicyIds: Map<string, string>,
+  ): void {
+    const resources = this.builder.getResources()
+    const albs = Object.entries(resources).filter(([, res]) => {
+      if (res.Type !== 'AWS::ElasticLoadBalancingV2::LoadBalancer') return false
+      const lbType = (res.Properties as { Type?: unknown } | undefined)?.Type
+      return lbType === undefined || lbType === 'application'
+    })
+    if (albs.length === 0) return
+
+    const lbConfig = this.mergedConfig.infrastructure?.loadBalancer
+    const securityWaf = this.mergedConfig.infrastructure?.security?.waf
+    const region = this.config.environments[this.environment]?.region || this.config.project.region || 'us-east-1'
+
+    const addAlbAttribute = (alb: any, key: string, value: unknown): void => {
+      const props = (alb.Properties ??= {})
+      const attrs: Array<{ Key: string, Value: unknown }> = Array.isArray(props.LoadBalancerAttributes)
+        ? props.LoadBalancerAttributes
+        : (props.LoadBalancerAttributes = [])
+      const existingIdx = attrs.findIndex(attr => attr.Key === key)
+      if (existingIdx >= 0) {
+        attrs[existingIdx] = { Key: key, Value: value }
+      } else {
+        attrs.push({ Key: key, Value: value })
+      }
+    }
+
+    const addAlbDependsOn = (alb: any, dep: string): void => {
+      if (!alb.DependsOn) {
+        alb.DependsOn = [dep]
+      } else if (typeof alb.DependsOn === 'string') {
+        if (alb.DependsOn !== dep) alb.DependsOn = [alb.DependsOn, dep]
+      } else if (Array.isArray(alb.DependsOn) && !alb.DependsOn.includes(dep)) {
+        alb.DependsOn.push(dep)
+      }
+    }
+
+    // 1. Deletion protection
+    if (lbConfig?.deletionProtection === true) {
+      for (const [, alb] of albs) {
+        addAlbAttribute(alb, 'deletion_protection.enabled', 'true')
+      }
+    }
+
+    // 2. Access logs to an SSE-S3 bucket
+    const accessLogsSetting = lbConfig?.accessLogs
+    const accessLogsEnabled = accessLogsSetting === true
+      || (typeof accessLogsSetting === 'object' && accessLogsSetting !== null && accessLogsSetting.enabled !== false)
+
+    if (accessLogsEnabled) {
+      const accessLogsObj = typeof accessLogsSetting === 'object' && accessLogsSetting !== null ? accessLogsSetting : {}
+      const prefix = normalizeAlbLogPrefix(accessLogsObj.prefix)
+      const storageEntries = Object.entries(this.mergedConfig.infrastructure?.storage ?? {})
+
+      let bucketRef: string | Record<string, unknown>
+      let dependsOnPolicyId: string | undefined
+
+      const matchingStorage = accessLogsObj.bucket
+        ? storageEntries.find(([name]) => name === accessLogsObj.bucket || this.storageBucketName(slug, env, name) === accessLogsObj.bucket)
+        : storageEntries.find(([name]) => name === 'logs')
+
+      if (matchingStorage) {
+        const [storageName, storageCfg] = matchingStorage
+        if (storageCfg.encryption === 'kms') {
+          throw new Error(
+            `infrastructure.loadBalancer.accessLogs: bucket "${storageName}" uses encryption: 'kms', but Elastic Load Balancing delivers access logs to SSE-S3 buckets only. Keep SSE-S3 (encryption: true) on the logs bucket.`,
+          )
+        }
+        const bucketLogicalId = this.storageBucketLogicalId(slug, env, storageName)
+        if (resources[bucketLogicalId]?.Type === 'AWS::S3::Bucket') {
+          const policyLogicalId = storagePolicyIds.get(bucketLogicalId) ?? this.storageBucketPolicyLogicalId(bucketLogicalId)
+          storagePolicyIds.set(bucketLogicalId, policyLogicalId)
+          addBucketPolicyStatements(
+            resources,
+            bucketLogicalId,
+            albAccessLogPolicyStatements({
+              bucketArn: { 'Fn::GetAtt': [bucketLogicalId, 'Arn'] },
+              region,
+              prefix,
+            }),
+            policyLogicalId,
+          )
+          bucketRef = { Ref: bucketLogicalId }
+          dependsOnPolicyId = policyLogicalId
+        } else {
+          bucketRef = this.storageBucketName(slug, env, storageName)
+        }
+      } else if (accessLogsObj.bucket) {
+        // External pre-existing S3 bucket name
+        bucketRef = accessLogsObj.bucket
+      } else {
+        // No `storage.logs` bucket declared: create a dedicated retained SSE-S3 bucket.
+        const { bucket, logicalId: albLogsBucketId } = Storage.createBucket({
+          slug,
+          name: 'alb-logs',
+          environment: env,
+          bucketName: `${slug}-${env}-alb-logs`,
+          encryption: true,
+          versioning: false,
+          retain: accessLogsObj.retain !== false,
+          public: false,
+        })
+        this.builder.addResource(albLogsBucketId, bucket)
+        const albLogsPolicyId = `${albLogsBucketId}Policy`
+        addBucketPolicyStatements(
+          resources,
+          albLogsBucketId,
+          albAccessLogPolicyStatements({
+            bucketArn: { 'Fn::GetAtt': [albLogsBucketId, 'Arn'] },
+            region,
+            prefix,
+          }),
+          albLogsPolicyId,
+        )
+        bucketRef = { Ref: albLogsBucketId }
+        dependsOnPolicyId = albLogsPolicyId
+      }
+
+      for (const [, alb] of albs) {
+        addAlbAttribute(alb, 'access_logs.s3.enabled', 'true')
+        addAlbAttribute(alb, 'access_logs.s3.bucket', bucketRef)
+        if (prefix) {
+          addAlbAttribute(alb, 'access_logs.s3.prefix', prefix)
+        }
+        if (dependsOnPolicyId) {
+          addAlbDependsOn(alb, dependsOnPolicyId)
+        }
+      }
+    }
+
+    // 3. Regional WAFv2 Web ACL attached directly to the ALB
+    const lbWaf = lbConfig?.waf
+    let resolvedWaf: WafConfig | undefined
+    if (lbWaf === false || (typeof lbWaf === 'object' && lbWaf !== null && lbWaf.enabled === false)) {
+      resolvedWaf = undefined
+    } else if (lbWaf === true) {
+      resolvedWaf = {}
+    } else if (typeof lbWaf === 'object' && lbWaf !== null) {
+      resolvedWaf = lbWaf
+    } else if (securityWaf?.enabled === true) {
+      resolvedWaf = securityWaf
+    }
+
+    if (resolvedWaf) {
+      const [primaryAlbId] = albs[0]!
+      const built = buildAlbWafResources({
+        slug,
+        environment: env,
+        albLogicalId: primaryAlbId,
+        config: resolvedWaf,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      for (let i = 1; i < albs.length; i++) {
+        const [extraAlbId] = albs[i]!
+        this.builder.addResource(`${built.logicalIds.webAcl}Association${i + 1}`, {
+          Type: 'AWS::WAFv2::WebACLAssociation',
+          Properties: {
+            ResourceArn: { Ref: extraAlbId },
+            WebACLArn: { 'Fn::GetAtt': [built.logicalIds.webAcl, 'Arn'] },
+          },
+          DependsOn: [built.logicalIds.webAcl, extraAlbId],
+        } as any)
+      }
+    }
   }
 
   /**
@@ -502,6 +800,433 @@ export class InfrastructureGenerator {
           RouteTableId: { Ref: routeTableId },
         },
       } as any)
+    }
+
+    if (this.usesPrivateAppSubnets()) {
+      const natMode = networkConfig?.natGateway ?? 'single'
+      this.ensurePrivateSubnets(slug, env, natMode, attachId)
+    }
+  }
+
+  /** Whether app-tier workloads (ECS, realtime, cache, EFS) should run in private subnets. */
+  private usesPrivateAppSubnets(): boolean {
+    return this.mergedConfig.infrastructure?.network?.privateSubnets === true
+  }
+
+  /** Subnets for app-tier workloads (private when `network.privateSubnets` is enabled, else public). */
+  private appTierSubnets(): Array<{ Ref: string }> {
+    return this.usesPrivateAppSubnets()
+      ? [{ Ref: 'PrivateSubnet1' }, { Ref: 'PrivateSubnet2' }]
+      : [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }]
+  }
+
+  /**
+   * Ensure two private subnets (`PrivateSubnet1`, `PrivateSubnet2`) exist in
+   * two availability zones, optionally routed to the internet through a single
+   * or per-AZ NAT Gateway for outbound app-tier traffic (ECR, AWS APIs, etc.).
+   * Idempotent: shared cleanly between app-tier workloads and RDS databases.
+   */
+  private ensurePrivateSubnets(
+    slug: string,
+    env: typeof this.environment,
+    natMode: boolean | 'single' | 'perAz',
+    igwAttachId?: string,
+  ): void {
+    if (this.builder.hasResource('PrivateSubnet1')) return
+
+    const region = this.mergedConfig.environments[env]?.region || this.mergedConfig.project.region || 'us-east-1'
+    const azSuffixes = ['a', 'b']
+    const resolvedAttachId = igwAttachId || `${slug}${env}IGWAttach`.replace(/[^a-zA-Z0-9]/g, '')
+
+    for (let i = 0; i < 2; i++) {
+      const subnetLogicalId = `PrivateSubnet${i + 1}`
+      this.builder.addResource(subnetLogicalId, {
+        Type: 'AWS::EC2::Subnet',
+        Properties: {
+          VpcId: { Ref: 'VPC' },
+          // The public subnets hold 10.0.0.0/24 and 10.0.1.0/24.
+          CidrBlock: `10.0.${10 + i}.0/24`,
+          AvailabilityZone: `${region}${azSuffixes[i]}`,
+          MapPublicIpOnLaunch: false,
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-private-${azSuffixes[i]}` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+    }
+
+    if (natMode === 'perAz') {
+      for (let i = 0; i < 2; i++) {
+        const idx = i + 1
+        const eipId = `${slug}${env}NatEIP${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const natId = `${slug}${env}NatGateway${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const rtId = `${slug}${env}PrivateRT${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+        const routeId = `${slug}${env}PrivateRoute${idx}`.replace(/[^a-zA-Z0-9]/g, '')
+
+        this.builder.addResource(eipId, {
+          Type: 'AWS::EC2::EIP',
+          DependsOn: resolvedAttachId,
+          Properties: {
+            Domain: 'vpc',
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-nat-eip-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(natId, {
+          Type: 'AWS::EC2::NatGateway',
+          DependsOn: resolvedAttachId,
+          Properties: {
+            AllocationId: { 'Fn::GetAtt': [eipId, 'AllocationId'] },
+            SubnetId: { Ref: `PublicSubnet${idx}` },
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-nat-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(rtId, {
+          Type: 'AWS::EC2::RouteTable',
+          Properties: {
+            VpcId: { Ref: 'VPC' },
+            Tags: [
+              { Key: 'Name', Value: `${slug}-${env}-private-rt-${azSuffixes[i]}` },
+              { Key: 'Environment', Value: env },
+            ],
+          },
+        } as any)
+
+        this.builder.addResource(routeId, {
+          Type: 'AWS::EC2::Route',
+          Properties: {
+            RouteTableId: { Ref: rtId },
+            DestinationCidrBlock: '0.0.0.0/0',
+            NatGatewayId: { Ref: natId },
+          },
+        } as any)
+
+        this.builder.addResource(`PrivateSubnet${idx}RTAssoc`, {
+          Type: 'AWS::EC2::SubnetRouteTableAssociation',
+          Properties: {
+            SubnetId: { Ref: `PrivateSubnet${idx}` },
+            RouteTableId: { Ref: rtId },
+          },
+        } as any)
+      }
+      return
+    }
+
+    const routeTableId = `${slug}${env}PrivateRT`.replace(/[^a-zA-Z0-9]/g, '')
+    this.builder.addResource(routeTableId, {
+      Type: 'AWS::EC2::RouteTable',
+      Properties: {
+        VpcId: { Ref: 'VPC' },
+        Tags: [
+          { Key: 'Name', Value: `${slug}-${env}-private-rt` },
+          { Key: 'Environment', Value: env },
+        ],
+      },
+    } as any)
+
+    if (natMode === true || natMode === 'single') {
+      const eipId = `${slug}${env}NatEIP`.replace(/[^a-zA-Z0-9]/g, '')
+      const natId = `${slug}${env}NatGateway`.replace(/[^a-zA-Z0-9]/g, '')
+      const routeId = `${slug}${env}PrivateRoute`.replace(/[^a-zA-Z0-9]/g, '')
+
+      this.builder.addResource(eipId, {
+        Type: 'AWS::EC2::EIP',
+        DependsOn: resolvedAttachId,
+        Properties: {
+          Domain: 'vpc',
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-nat-eip` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+
+      this.builder.addResource(natId, {
+        Type: 'AWS::EC2::NatGateway',
+        DependsOn: resolvedAttachId,
+        Properties: {
+          AllocationId: { 'Fn::GetAtt': [eipId, 'AllocationId'] },
+          SubnetId: { Ref: 'PublicSubnet1' },
+          Tags: [
+            { Key: 'Name', Value: `${slug}-${env}-nat` },
+            { Key: 'Environment', Value: env },
+          ],
+        },
+      } as any)
+
+      this.builder.addResource(routeId, {
+        Type: 'AWS::EC2::Route',
+        Properties: {
+          RouteTableId: { Ref: routeTableId },
+          DestinationCidrBlock: '0.0.0.0/0',
+          NatGatewayId: { Ref: natId },
+        },
+      } as any)
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const subnetLogicalId = `PrivateSubnet${i + 1}`
+      this.builder.addResource(`${subnetLogicalId}RTAssoc`, {
+        Type: 'AWS::EC2::SubnetRouteTableAssociation',
+        Properties: {
+          SubnetId: { Ref: subnetLogicalId },
+          RouteTableId: { Ref: routeTableId },
+        },
+      } as any)
+    }
+  }
+
+  /**
+   * Two private subnets in two availability zones for the stack's databases,
+   * and the RDS subnet group over them. Reuses `PrivateSubnet1` and
+   * `PrivateSubnet2` when already created for private app-tier networking;
+   * otherwise creates isolated private subnets with no internet route.
+   */
+  private generateDatabaseSubnetGroup(slug: string, env: typeof this.environment): string {
+    const groupId = `${slug}${env}DatabaseSubnetGroup`.replace(/[^a-zA-Z0-9]/g, '')
+    if (this.builder.hasResource(groupId)) return groupId
+
+    this.ensurePrivateSubnets(slug, env, false)
+
+    this.builder.addResource(groupId, {
+      Type: 'AWS::RDS::DBSubnetGroup',
+      Properties: {
+        DBSubnetGroupDescription: `Private subnets for the ${slug}-${env} databases`,
+        SubnetIds: [{ Ref: 'PrivateSubnet1' }, { Ref: 'PrivateSubnet2' }],
+        Tags: [
+          { Key: 'Name', Value: `${slug}-${env}-db-subnets` },
+          { Key: 'Environment', Value: env },
+        ],
+      },
+    } as any)
+
+    return groupId
+  }
+
+  /**
+   * The security groups of the stack's compute in its VPC: those of its
+   * container services, its instances and its functions. A database admits
+   * these and nothing else.
+   */
+  private computeSecurityGroupsInVpc(): Array<{ Ref: string }> {
+    const resources = this.builder.getResources() as Record<string, any>
+    const referenced: unknown[] = []
+    for (const resource of Object.values(resources)) {
+      if (resource.Type === 'AWS::ECS::Service')
+        referenced.push(...(resource.Properties?.NetworkConfiguration?.AwsvpcConfiguration?.SecurityGroups ?? []))
+      else if (resource.Type === 'AWS::EC2::Instance')
+        referenced.push(...(resource.Properties?.SecurityGroupIds ?? []))
+      else if (resource.Type === 'AWS::Lambda::Function')
+        referenced.push(...(resource.Properties?.VpcConfig?.SecurityGroupIds ?? []))
+    }
+
+    const groups: Array<{ Ref: string }> = []
+    for (const reference of referenced) {
+      const id = (reference as { Ref?: unknown } | null)?.Ref
+      if (typeof id !== 'string' || groups.some(group => group.Ref === id)) continue
+      const group = resources[id]
+      if (group?.Type === 'AWS::EC2::SecurityGroup' && group.Properties?.VpcId?.Ref === 'VPC') groups.push({ Ref: id })
+    }
+    return groups
+  }
+
+  /**
+   * A Postgres or MySQL instance (stacksjs/stacks#3623).
+   *
+   * The master password is generated by Secrets Manager and the instance
+   * reads it through a dynamic reference, so no password is ever written into
+   * the template. The generator used to write the configured one, or a
+   * literal default. The instance sits in private subnets, admits only the
+   * stack's own compute on its port, keeps at least a week of backups and
+   * encrypts its storage: what the CIS AWS Foundations benchmark checks of a
+   * live RDS instance.
+   */
+  private generateRelationalDatabase(slug: string, env: typeof this.environment, name: string, dbConfig: DatabaseItemConfig): RelationalDatabase {
+    const engine = dbConfig.engine === 'mysql' ? 'mysql' : 'postgres'
+    const setting = `infrastructure.databases.${name}`
+    const outputPrefix = `${name.replace(/[^a-zA-Z0-9]/g, '')}Database`
+
+    if ((dbConfig as { password?: unknown }).password !== undefined) {
+      throw new Error(
+        `${setting}.password: a database password is not written into the template. `
+        + `The master password is generated in AWS Secrets Manager, and the stack output ${outputPrefix}SecretArn names the secret. Remove the setting.`,
+      )
+    }
+
+    const retention = dbConfig.backupRetentionDays ?? 7
+    if (!Number.isInteger(retention) || retention < 7 || retention > 35) {
+      throw new Error(`${setting}.backupRetentionDays must be a whole number of days from 7 to 35, got ${retention}. RDS keeps at most 35, and fewer than 7 fails the benchmark's backup check.`)
+    }
+
+    this.generateNetworkInfrastructure(slug, env)
+    const subnetGroupId = this.generateDatabaseSubnetGroup(slug, env)
+
+    const id = `${slug}${env}${name}Database`.replace(/[^a-zA-Z0-9]/g, '')
+    const secretId = `${id}Secret`
+    const securityGroupId = `${id}SecurityGroup`
+    const port = engine === 'postgres' ? 5432 : 3306
+    // RDS refuses `admin` as the Postgres master user: the word is reserved there.
+    const username = dbConfig.username || (engine === 'postgres' ? 'postgres' : 'admin')
+    // A database name is letters, digits and underscores, starting with a letter.
+    const key = name.replace(/[^a-zA-Z0-9_]/g, '')
+    const databaseName = dbConfig.databaseName || (/^[a-z]/i.test(key) ? key : `db${key}`)
+    const tags = (suffix: string): Array<{ Key: string, Value: string }> => [
+      { Key: 'Name', Value: `${slug}-${env}-${name}${suffix}` },
+      { Key: 'Environment', Value: env },
+    ]
+
+    this.builder.addResource(secretId, {
+      Type: 'AWS::SecretsManager::Secret',
+      // A snapshot restores with the password it was taken under, so the
+      // secret outlives the instance.
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: {
+        Description: `Master user and password of the ${name} database of ${slug}-${env}`,
+        GenerateSecretString: {
+          SecretStringTemplate: JSON.stringify({ username }),
+          GenerateStringKey: 'password',
+          PasswordLength: 32,
+          // Letters and digits only, so it can sit unquoted in a URL or an env file.
+          ExcludePunctuation: true,
+        },
+        Tags: tags('-db-credentials'),
+      },
+    } as any)
+
+    this.builder.addResource(securityGroupId, {
+      Type: 'AWS::EC2::SecurityGroup',
+      Properties: {
+        // An EC2 description takes no apostrophes.
+        GroupDescription: `The ${name} database of ${slug}-${env}, reachable from the stack compute only`,
+        VpcId: { Ref: 'VPC' },
+        SecurityGroupIngress: this.computeSecurityGroupsInVpc().map(source => ({
+          IpProtocol: 'tcp',
+          FromPort: port,
+          ToPort: port,
+          SourceSecurityGroupId: source,
+          Description: `${engine} from the stack compute`,
+        })),
+        Tags: tags('-db-sg'),
+      },
+    } as any)
+
+    this.builder.addResource(id, {
+      Type: 'AWS::RDS::DBInstance',
+      DeletionPolicy: 'Snapshot',
+      UpdateReplacePolicy: 'Snapshot',
+      Properties: {
+        DBInstanceIdentifier: `${slug}-${env}-${name}`,
+        Engine: engine,
+        EngineVersion: dbConfig.version || (engine === 'postgres' ? '16' : '8.4'),
+        DBInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
+        AllocatedStorage: String(dbConfig.allocatedStorage ?? dbConfig.storage ?? 20),
+        ...(dbConfig.maxAllocatedStorage ? { MaxAllocatedStorage: dbConfig.maxAllocatedStorage } : {}),
+        StorageType: 'gp3',
+        StorageEncrypted: true,
+        ...(dbConfig.kmsKeyId ? { KmsKeyId: dbConfig.kmsKeyId } : {}),
+        DBName: databaseName,
+        MasterUsername: username,
+        MasterUserPassword: { 'Fn::Sub': `{{resolve:secretsmanager:\${${secretId}}:SecretString:password}}` },
+        DBSubnetGroupName: { Ref: subnetGroupId },
+        VPCSecurityGroups: [{ Ref: securityGroupId }],
+        PubliclyAccessible: false,
+        MultiAZ: dbConfig.multiAZ === true,
+        BackupRetentionPeriod: retention,
+        ...(dbConfig.preferredBackupWindow ? { PreferredBackupWindow: dbConfig.preferredBackupWindow } : {}),
+        ...(dbConfig.preferredMaintenanceWindow ? { PreferredMaintenanceWindow: dbConfig.preferredMaintenanceWindow } : {}),
+        AutoMinorVersionUpgrade: true,
+        CopyTagsToSnapshot: true,
+        DeletionProtection: dbConfig.deletionProtection !== false,
+        EnableCloudwatchLogsExports: engine === 'postgres' ? ['postgresql'] : ['error', 'general', 'slowquery'],
+        Tags: tags('-db'),
+      },
+    } as any)
+
+    // Adds the instance's host, port and database name to the secret.
+    this.builder.addResource(`${secretId}Attachment`, {
+      Type: 'AWS::SecretsManager::SecretTargetAttachment',
+      Properties: {
+        SecretId: { Ref: secretId },
+        TargetId: { Ref: id },
+        TargetType: 'AWS::RDS::DBInstance',
+      },
+    } as any)
+
+    this.builder.addOutput(`${outputPrefix}Endpoint`, {
+      Description: `Host of the ${name} database`,
+      Value: { 'Fn::GetAtt': [id, 'Endpoint.Address'] },
+    })
+    this.builder.addOutput(`${outputPrefix}Port`, {
+      Description: `Port of the ${name} database`,
+      Value: { 'Fn::GetAtt': [id, 'Endpoint.Port'] },
+    })
+    this.builder.addOutput(`${outputPrefix}SecretArn`, {
+      Description: `Secret holding the master user and password of the ${name} database`,
+      Value: { Ref: secretId },
+    })
+
+    return {
+      secretId,
+      environment: [
+        { Name: 'DB_CONNECTION', Value: engine },
+        { Name: 'DB_HOST', Value: { 'Fn::GetAtt': [id, 'Endpoint.Address'] } },
+        { Name: 'DB_PORT', Value: { 'Fn::GetAtt': [id, 'Endpoint.Port'] } },
+        { Name: 'DB_DATABASE', Value: databaseName },
+        // RDS Postgres refuses a connection without TLS.
+        { Name: 'DB_SSL', Value: 'true' },
+      ],
+      secrets: [
+        { Name: 'DB_USERNAME', ValueFrom: { 'Fn::Sub': `\${${secretId}}:username::` } },
+        { Name: 'DB_PASSWORD', ValueFrom: { 'Fn::Sub': `\${${secretId}}:password::` } },
+      ],
+    }
+  }
+
+  /**
+   * Tells the app's containers where the database is: its endpoint as plain
+   * environment, its user and password as secrets ECS reads from Secrets
+   * Manager when a task starts, with the task execution role. A variable a
+   * container already sets is left alone.
+   */
+  private connectContainersToDatabase(database: RelationalDatabase): void {
+    const resources = this.builder.getResources() as Record<string, any>
+    const executionRoles = new Set<string>()
+
+    for (const resource of Object.values(resources)) {
+      if (resource.Type !== 'AWS::ECS::TaskDefinition') continue
+      for (const container of resource.Properties?.ContainerDefinitions ?? []) {
+        const environment: Array<{ Name: string }> = container.Environment ?? []
+        const secrets: Array<{ Name: string }> = container.Secrets ?? []
+        const taken = new Set([...environment, ...secrets].map(entry => entry.Name))
+        container.Environment = [...environment, ...database.environment.filter(entry => !taken.has(entry.Name))]
+        container.Secrets = [...secrets, ...database.secrets.filter(entry => !taken.has(entry.Name))]
+      }
+      const roleId = resource.Properties?.ExecutionRoleArn?.['Fn::GetAtt']?.[0]
+      if (typeof roleId === 'string') executionRoles.add(roleId)
+    }
+
+    for (const roleId of executionRoles) {
+      const role = resources[roleId]
+      if (role?.Type !== 'AWS::IAM::Role') continue
+      role.Properties.Policies = [
+        ...(role.Properties.Policies ?? []),
+        {
+          PolicyName: 'DatabaseSecretRead',
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [{ Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: { Ref: database.secretId } }],
+          },
+        },
+      ]
     }
   }
 
@@ -663,6 +1388,21 @@ export class InfrastructureGenerator {
       // ========================================
       // ECS Task Role
       // ========================================
+      // What the app in the container may reach: its own log group, and the
+      // buckets, mail domain and parameters that are the app's own. The role
+      // used to allow S3 reads and writes, and log writes, on every resource
+      // in the account (stacksjs/stacks#3624).
+      const logGroupId = `${slug}${env}${name}LogGroup`.replace(/[^a-zA-Z0-9]/g, '')
+      const taskStatements: IAMPolicyStatement[] = [
+        {
+          Sid: 'AppLogs',
+          Effect: 'Allow',
+          Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+          // A log group's Arn attribute ends in `:*`, which is its streams.
+          Resource: { 'Fn::GetAtt': [logGroupId, 'Arn'] },
+        },
+        ...serverPermissionStatements(this.appPermissions(slug, env, containerConfig.permissions, `infrastructure.containers.${name}.permissions`)),
+      ]
       const taskRoleId = `${slug}${env}TaskRole`.replace(/[^a-zA-Z0-9]/g, '')
       this.builder.addResource(taskRoleId, {
         Type: 'AWS::IAM::Role',
@@ -681,21 +1421,7 @@ export class InfrastructureGenerator {
           Policies: [
             {
               PolicyName: 'TaskPolicy',
-              PolicyDocument: {
-                Version: '2012-10-17',
-                Statement: [
-                  {
-                    Effect: 'Allow',
-                    Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-                    Resource: '*',
-                  },
-                  {
-                    Effect: 'Allow',
-                    Action: ['s3:GetObject', 's3:PutObject', 's3:ListBucket'],
-                    Resource: '*',
-                  },
-                ],
-              },
+              PolicyDocument: { Version: '2012-10-17', Statement: taskStatements },
             },
           ],
         },
@@ -704,7 +1430,6 @@ export class InfrastructureGenerator {
       // ========================================
       // CloudWatch Log Group
       // ========================================
-      const logGroupId = `${slug}${env}${name}LogGroup`.replace(/[^a-zA-Z0-9]/g, '')
       const logGroupName = `/ecs/${slug}-${env}-${name}`
       this.builder.addResource(logGroupId, {
         Type: 'AWS::Logs::LogGroup',
@@ -734,7 +1459,9 @@ export class InfrastructureGenerator {
           ContainerDefinitions: [
             {
               Name: name,
-              Image: { 'Fn::Sub': `\${AWS::AccountId}.dkr.ecr.\${AWS::Region}.amazonaws.com/${slug}:latest` },
+              Image: containerConfig.image || {
+                'Fn::Sub': `\${AWS::AccountId}.dkr.ecr.\${AWS::Region}.amazonaws.com/${slug}:latest`,
+              },
               Essential: true,
               PortMappings: [
                 {
@@ -892,9 +1619,9 @@ export class InfrastructureGenerator {
             LaunchType: 'FARGATE',
             NetworkConfiguration: {
               AwsvpcConfiguration: {
-                AssignPublicIp: 'ENABLED',
+                AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
                 SecurityGroups: [{ Ref: ecsSgId }],
-                Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+                Subnets: this.appTierSubnets(),
               },
             },
             LoadBalancers: [
@@ -1025,9 +1752,9 @@ export class InfrastructureGenerator {
             LaunchType: 'FARGATE',
             NetworkConfiguration: {
               AwsvpcConfiguration: {
-                AssignPublicIp: 'ENABLED',
+                AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
                 SecurityGroups: [{ Ref: ecsSgId }],
-                Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+                Subnets: this.appTierSubnets(),
               },
             },
             Tags: [
@@ -1152,10 +1879,15 @@ export class InfrastructureGenerator {
 
       const subnetId = serverConfig.subnet || ({ Ref: 'PublicSubnet1' } as unknown as string)
 
-      // Determine allowed ports — add SMTP/IMAP ports when email server is enabled
+      // Determine allowed ports — add SMTP/IMAP ports when email server is enabled.
+      // SSH (port 22) is closed by default (SSM Session Manager is used); open only
+      // to explicit `sshCidrs`, or to 0.0.0.0/0 when `allowSsh: true` is opted in.
       const emailConfig = this.mergedConfig.infrastructure?.email
       const emailServerEnabled = !!emailConfig?.server?.enabled
-      const ports = [22, 80, 443, this.resolveApiOriginPort()]
+      const serverSshCidrs = serverConfig.sshCidrs ?? this.mergedConfig.infrastructure?.compute?.sshCidrs
+      const hasSshCidrs = Array.isArray(serverSshCidrs) && serverSshCidrs.length > 0
+      const openWorldSsh = serverConfig.allowSsh === true && !hasSshCidrs
+      const ports = [...(openWorldSsh ? [22] : []), 80, 443, this.resolveApiOriginPort()]
       if (emailServerEnabled) {
         ports.push(25, 465, 587, 143, 993)
       }
@@ -1167,12 +1899,14 @@ export class InfrastructureGenerator {
         vpcId,
         subnetId,
         instanceType: resolvedInstanceType,
-        keyName: serverConfig.keyName || `${slug}-${env}`,
+        keyName: serverConfig.keyName || ((hasSshCidrs || openWorldSsh) ? `${slug}-${env}` : undefined),
         domain: serverConfig.domain,
         userData,
         volumeSize: serverConfig.diskSize || 20,
         imageId: serverConfig.image,
         allowedPorts: ports,
+        sshCidrs: hasSshCidrs ? serverSshCidrs : undefined,
+        permissions: this.appPermissions(slug, env, serverConfig.permissions, `infrastructure.servers.${name}.permissions`),
       })
 
       // Add all resources from the stack to the template
@@ -1298,6 +2032,11 @@ export class InfrastructureGenerator {
       },
     } as any)
 
+    const permissions = this.appPermissions(slug, env, compute.permissions, 'infrastructure.compute.permissions')
+
+    const hasComputeSshCidrs = Array.isArray(compute.sshCidrs) && compute.sshCidrs.length > 0
+    const openComputeWorldSsh = compute.allowSsh === true && !hasComputeSshCidrs
+
     // Create EC2 + IAM + SG + EIP via the existing helper
     const stack = Compute.createServerModeStack({
       slug: `${slug}-app`,
@@ -1308,14 +2047,23 @@ export class InfrastructureGenerator {
       // Only attach a key pair when SSH is opted in — otherwise CloudFormation
       // rejects the launch because the named key pair doesn't exist (and
       // wouldn't be reachable anyway with port 22 closed).
-      keyName: compute.allowSsh ? `${slug}-${env}` : undefined,
+      keyName: (hasComputeSshCidrs || openComputeWorldSsh) ? `${slug}-${env}` : undefined,
       domain,
       userData,
       volumeSize: compute.disk?.size || 20,
       imageId: compute.image,
       // SSH (port 22) is closed by default — deploys go through SSM Run Command
-      // and shell access is via SSM Session Manager. Opt in with `compute.allowSsh: true`.
-      allowedPorts: [...(compute.allowSsh ? [22] : []), 80, 443, apiOriginPort, ...sitePorts],
+      // and shell access is via SSM Session Manager. Use `compute.sshCidrs` to
+      // allow specific CIDRs, or `compute.allowSsh: true` for world access.
+      allowedPorts: [...(openComputeWorldSsh ? [22] : []), 80, 443, apiOriginPort, ...sitePorts],
+      sshCidrs: hasComputeSshCidrs ? compute.sshCidrs : undefined,
+      permissions: {
+        ...permissions,
+        // Scheduled backups that use the server's own credentials write
+        // under one prefix of their bucket, which need not be a bucket of
+        // this stack.
+        statements: [...backupStatements(compute.backups), ...(permissions.statements ?? [])],
+      },
     })
 
     // Add the canonical Project / Environment / Role / ManagedBy tags to the EC2
@@ -1542,6 +2290,13 @@ export class InfrastructureGenerator {
         // CloudFront OAC will handle access
         const serveViaCloudFront = !!(storageConfig.website && sharedOacLogicalId)
         const physicalBucketName = this.storageBucketName(slug, env, name)
+        // CloudFront reads a KMS-encrypted origin only when the key's policy
+        // admits it, and the policy of an AWS managed key cannot be changed.
+        if (serveViaCloudFront && storageConfig.encryption === 'kms' && !storageConfig.kmsKeyArn) {
+          throw new Error(
+            `infrastructure.storage.${name}: a bucket served through CloudFront cannot be encrypted under the AWS managed key (encryption: 'kms' with no kmsKeyArn), since CloudFront cannot be allowed to use that key. Name a customer managed key in kmsKeyArn whose policy lets cloudfront.amazonaws.com decrypt, or keep encryption: true.`,
+          )
+        }
         const { bucket, logicalId } = Storage.createBucket({
           slug,
           name,
@@ -1549,6 +2304,8 @@ export class InfrastructureGenerator {
           bucketName: physicalBucketName,
           versioning: storageConfig.versioning,
           encryption: storageConfig.encryption,
+          kmsKeyArn: storageConfig.kmsKeyArn,
+          retain: storageConfig.retain,
           // Don't set public if serving via CloudFront - OAC handles access
           public: serveViaCloudFront ? false : storageConfig.public,
         })
@@ -1881,7 +2638,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           this.builder.addResource(distLogicalId, distribution)
 
           // S3 Bucket Policy - allow CloudFront OAC to read objects
-          const policyLogicalId = `${logicalId}CloudFrontPolicy`
+          const policyLogicalId = this.storageBucketPolicyLogicalId(logicalId)
           this.builder.addResource(policyLogicalId, {
             Type: 'AWS::S3::BucketPolicy',
             DependsOn: [logicalId, distLogicalId],
@@ -1913,7 +2670,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
 
           if (this.shouldRouteStorageBucketToCompute(name, storageConfig)) {
             for (const mountedBucket of pathMountedWebsiteBuckets) {
-              const mountedPolicyLogicalId = `${mountedBucket.logicalId}CloudFrontPolicy`
+              const mountedPolicyLogicalId = this.storageBucketPolicyLogicalId(mountedBucket.logicalId)
               this.builder.addResource(mountedPolicyLogicalId, {
                 Type: 'AWS::S3::BucketPolicy',
                 DependsOn: [mountedBucket.logicalId, distLogicalId],
@@ -2070,7 +2827,9 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
 
     // Databases
     if (this.mergedConfig.infrastructure?.databases) {
-      for (const [name, dbConfig] of Object.entries(this.mergedConfig.infrastructure.databases)) {
+      const databases = Object.entries(this.mergedConfig.infrastructure.databases)
+      const relational = databases.filter(([, dbConfig]) => dbConfig.engine === 'postgres' || dbConfig.engine === 'mysql')
+      for (const [name, dbConfig] of databases) {
         if (dbConfig.engine === 'dynamodb') {
           const { table, logicalId } = Database.createTable({
             slug,
@@ -2084,30 +2843,11 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           })
 
           this.builder.addResource(logicalId, table)
-        } else if (dbConfig.engine === 'postgres') {
-          const { dbInstance, logicalId } = Database.createPostgres({
-            slug,
-            environment: env,
-            dbInstanceIdentifier: `${slug}-${env}-${name}`,
-            masterUsername: dbConfig.username || 'admin',
-            masterUserPassword: dbConfig.password || 'changeme123',
-            allocatedStorage: dbConfig.storage || 20,
-            dbInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
-          })
-
-          this.builder.addResource(logicalId, dbInstance)
-        } else if (dbConfig.engine === 'mysql') {
-          const { dbInstance, logicalId } = Database.createMysql({
-            slug,
-            environment: env,
-            dbInstanceIdentifier: `${slug}-${env}-${name}`,
-            masterUsername: dbConfig.username || 'admin',
-            masterUserPassword: dbConfig.password || 'changeme123',
-            allocatedStorage: dbConfig.storage || 20,
-            dbInstanceClass: dbConfig.instanceClass || 'db.t3.micro',
-          })
-
-          this.builder.addResource(logicalId, dbInstance)
+        } else if (dbConfig.engine === 'postgres' || dbConfig.engine === 'mysql') {
+          const database = this.generateRelationalDatabase(slug, env, name, dbConfig)
+          // With one database the app's containers are told where it is.
+          // With several the app has to say which it uses, from the outputs.
+          if (relational.length === 1) this.connectContainersToDatabase(database)
         }
       }
     }
@@ -2561,6 +3301,160 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
       }
     }
 
+    // CloudTrail, GuardDuty, AWS Config, and VPC Flow Logs security stacks (stacksjs/stacks#3619, #3620, #3621)
+    const securityConfig = this.mergedConfig.infrastructure?.security
+    const networkConfig = this.mergedConfig.infrastructure?.network
+    const cloudtrailSetting = securityConfig?.cloudtrail
+    const guardDutySetting = securityConfig?.guardDuty
+    const awsConfigSetting = securityConfig?.awsConfig
+    const flowLogsSetting = networkConfig?.flowLogs
+
+    const cloudtrailConfig = cloudtrailSetting === true
+      ? {}
+      : (typeof cloudtrailSetting === 'object' && cloudtrailSetting !== null && cloudtrailSetting.enabled !== false)
+          ? cloudtrailSetting
+          : undefined
+    const guardDutyConfig = guardDutySetting === true
+      ? {}
+      : (typeof guardDutySetting === 'object' && guardDutySetting !== null && guardDutySetting.enabled !== false)
+          ? guardDutySetting
+          : undefined
+    const awsConfigConfig = awsConfigSetting === true
+      ? {}
+      : (typeof awsConfigSetting === 'object' && awsConfigSetting !== null && awsConfigSetting.enabled !== false)
+          ? awsConfigSetting
+          : undefined
+    const flowLogsConfig = flowLogsSetting === true
+      ? {}
+      : (typeof flowLogsSetting === 'object' && flowLogsSetting !== null && flowLogsSetting.enabled !== false)
+          ? flowLogsSetting
+          : undefined
+
+    const hasOrWillHaveVpc = Boolean(
+      this.builder.hasResource('VPC')
+      || this.mergedConfig.infrastructure?.cache
+      || this.mergedConfig.infrastructure?.fileSystem
+      || this.mergedConfig.infrastructure?.search,
+    )
+    if (flowLogsConfig && hasOrWillHaveVpc) {
+      this.generateNetworkInfrastructure(slug, env)
+    }
+
+    const cloudtrailEnabled = cloudtrailConfig !== undefined
+    const guardDutyEnabled = guardDutyConfig !== undefined
+    const awsConfigEnabled = awsConfigConfig !== undefined
+    const flowLogsEnabled = Boolean(flowLogsConfig && this.builder.hasResource('VPC'))
+
+    const guardDutyUsesSharedTopic = Boolean(guardDutyEnabled && !guardDutyConfig?.alarmTopicArn)
+    const awsConfigUsesSharedTopic = Boolean(awsConfigEnabled && !awsConfigConfig?.alarmTopicArn)
+    const awsConfigUsesSharedKms = Boolean(awsConfigEnabled && !awsConfigConfig?.kmsKeyArn)
+    const flowLogsUsesSharedKms = Boolean(flowLogsEnabled && !flowLogsConfig?.kmsKeyArn)
+
+    let sharedKmsKeyRef: string | Record<string, unknown> | undefined
+    let sharedAlarmTopicRef: string | Record<string, unknown> | undefined
+    let sharedAlarmTopicId: string | undefined
+    let topicPolicyAlreadyCreated = false
+
+    if (cloudtrailEnabled && cloudtrailConfig) {
+      const extraAlarmEmails: string[] = []
+      if (guardDutyUsesSharedTopic && guardDutyConfig?.alarmEmails)
+        extraAlarmEmails.push(...guardDutyConfig.alarmEmails)
+      if (awsConfigUsesSharedTopic && awsConfigConfig?.alarmEmails)
+        extraAlarmEmails.push(...awsConfigConfig.alarmEmails)
+
+      const extraLogGroupArns: Array<Record<string, unknown>> = []
+      if (flowLogsUsesSharedKms && flowLogsConfig && !cloudtrailConfig.kmsKeyArn) {
+        const flowLogGroupName = resolveVpcFlowLogGroupName(slug, env, flowLogsConfig)
+        extraLogGroupArns.push({
+          'Fn::Sub': `arn:\${AWS::Partition}:logs:\${AWS::Region}:\${AWS::AccountId}:log-group:${flowLogGroupName}`,
+        })
+      }
+
+      const built = buildCloudTrailStack({
+        slug,
+        environment: env,
+        config: cloudtrailConfig,
+        allowEventBridgeKms: Boolean((guardDutyUsesSharedTopic || awsConfigUsesSharedTopic) && !cloudtrailConfig.alarmTopicArn),
+        allowAwsConfigKms: Boolean(awsConfigUsesSharedKms && !cloudtrailConfig.kmsKeyArn),
+        extraAlarmEmails,
+        extraLogGroupArns,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      sharedKmsKeyRef = built.kmsKeyRef
+      sharedAlarmTopicRef = built.alarmTopicRef
+      sharedAlarmTopicId = built.logicalIds.alarmTopic
+    }
+
+    if (guardDutyEnabled && guardDutyConfig) {
+      const extraAlarmEmails = (!sharedAlarmTopicRef && awsConfigUsesSharedTopic && awsConfigConfig?.alarmEmails)
+        ? awsConfigConfig.alarmEmails
+        : undefined
+      const built = buildGuardDutyStack({
+        slug,
+        environment: env,
+        config: guardDutyConfig,
+        sharedKmsKeyRef,
+        sharedAlarmTopicRef,
+        sharedAlarmTopicId,
+        topicPolicyAlreadyCreated,
+        allowAwsConfigKms: Boolean(!sharedKmsKeyRef && awsConfigUsesSharedKms),
+        extraAlarmEmails,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+      if (!sharedKmsKeyRef && built.kmsKeyRef)
+        sharedKmsKeyRef = built.kmsKeyRef
+      if (!sharedAlarmTopicRef && built.logicalIds.alarmTopic) {
+        sharedAlarmTopicRef = built.alarmTopicRef
+        sharedAlarmTopicId = built.logicalIds.alarmTopic
+      }
+      if (built.logicalIds.alarmTopicPolicy)
+        topicPolicyAlreadyCreated = true
+    }
+
+    if (awsConfigEnabled && awsConfigConfig) {
+      const built = buildAwsConfigStack({
+        slug,
+        environment: env,
+        config: awsConfigConfig,
+        sharedKmsKeyRef,
+        sharedAlarmTopicRef,
+        sharedAlarmTopicId,
+        topicPolicyAlreadyCreated,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+    }
+
+    if (flowLogsEnabled && flowLogsConfig) {
+      const built = buildVpcFlowLogsStack({
+        slug,
+        environment: env,
+        vpcLogicalId: 'VPC',
+        config: flowLogsConfig,
+        sharedKmsKeyRef: cloudtrailEnabled ? sharedKmsKeyRef : undefined,
+      })
+      for (const [logicalId, resource] of Object.entries(built.resources)) {
+        this.builder.addResource(logicalId, resource)
+      }
+      for (const [outputId, output] of Object.entries(built.outputs)) {
+        this.builder.addOutput(outputId, output as any)
+      }
+    }
+
     // Cache (ElastiCache Redis/Memcached)
     const cacheConfig = this.mergedConfig.infrastructure?.cache
     if (cacheConfig) {
@@ -2583,7 +3477,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           transitEncryption: true,
           snapshotRetentionDays: redisConfig.snapshotRetentionLimit || 7,
           snapshotWindow: redisConfig.snapshotWindow,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
         })
 
         this.builder.addResource(logicalId, replicationGroup)
@@ -2609,7 +3503,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
           nodeType: mcConfig.nodeType || cacheConfig.nodeType || 'cache.t3.micro',
           engineVersion: mcConfig.engineVersion || '1.6.22',
           numCacheNodes: mcConfig.numCacheNodes || 2,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
         })
 
         this.builder.addResource(logicalId, cluster)
@@ -2849,7 +3743,7 @@ else if (!uri.includes('.')) { request.uri += '.html'; } return request; }`,
         const { mountTargets, logicalIds: mtLogicalIds } = FileSystem.createMultiAzMountTargets(fsLogicalId, {
           slug: `${slug}-${name}`,
           environment: env,
-          subnetIds: [{ Ref: 'PublicSubnet1' } as unknown as string, { Ref: 'PublicSubnet2' } as unknown as string],
+          subnetIds: this.appTierSubnets() as unknown as string[],
           securityGroupId: { Ref: sgLogicalId } as unknown as string,
         })
 
@@ -3635,6 +4529,7 @@ catch (error) {
     const taskDefId = `${slug}${env}RealtimeTaskDef`.replace(/[^a-zA-Z0-9]/g, '')
     const taskRoleId = `${slug}${env}RealtimeTaskRole`.replace(/[^a-zA-Z0-9]/g, '')
     const execRoleId = `${slug}${env}RealtimeExecRole`.replace(/[^a-zA-Z0-9]/g, '')
+    const logGroupId = `${slug}${env}RealtimeLogs`.replace(/[^a-zA-Z0-9]/g, '')
 
     // Task execution role
     this.builder.addResource(execRoleId, {
@@ -3679,7 +4574,9 @@ catch (error) {
                 {
                   Effect: 'Allow',
                   Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-                  Resource: '*',
+                  // Its own log group, whose Arn attribute ends in `:*`:
+                  // the group's streams. It was every log group's.
+                  Resource: { 'Fn::GetAtt': [logGroupId, 'Arn'] },
                 },
                 // Add ElastiCache access if Redis is enabled
                 ...(serverConfig.redis?.enabled
@@ -3770,7 +4667,6 @@ catch (error) {
     } as any)
 
     // CloudWatch Log Group
-    const logGroupId = `${slug}${env}RealtimeLogs`.replace(/[^a-zA-Z0-9]/g, '')
     this.builder.addResource(logGroupId, {
       Type: 'AWS::Logs::LogGroup',
       Properties: {
@@ -3794,9 +4690,9 @@ catch (error) {
         LaunchType: 'FARGATE',
         NetworkConfiguration: {
           AwsvpcConfiguration: {
-            AssignPublicIp: 'ENABLED',
+            AssignPublicIp: this.usesPrivateAppSubnets() ? 'DISABLED' : 'ENABLED',
             SecurityGroups: [{ Ref: sgId }],
-            Subnets: [{ Ref: 'PublicSubnet1' }, { Ref: 'PublicSubnet2' }],
+            Subnets: this.appTierSubnets(),
           },
         },
         HealthCheckGracePeriodSeconds: 60,

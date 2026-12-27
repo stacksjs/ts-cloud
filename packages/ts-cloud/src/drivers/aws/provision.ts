@@ -10,7 +10,7 @@
  */
 import type { CloudConfig, ComputeConfig } from '@ts-cloud/core'
 import type { IpPermission } from '../../aws/ec2'
-import { isArmInstanceType, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { isArmInstanceType, linkListenPorts, mailFirewallPorts, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { createHash } from 'node:crypto'
 import { EC2_USER_DATA_LIMIT, packCloudInitUserData } from '../shared/cloud-init-user-data'
 import { buildComputeProvisionScripts } from '../shared/compute-provision'
@@ -82,7 +82,17 @@ export function awsComputeIngressRules(config: CloudConfig, environment?: string
   }
   open(80)
   open(443)
-  if (compute.allowSsh === true) open(22)
+  if (Array.isArray(compute.sshCidrs) && compute.sshCidrs.length > 0) {
+    const cidrs = [...new Set(compute.sshCidrs.map(c => c.trim()).filter(Boolean))]
+    for (const cidr of cidrs) {
+      if (!/^[\d.]+\/\d{1,2}$/.test(cidr) && !/^[\da-f:]+\/\d{1,3}$/i.test(cidr))
+        throw new Error(`compute.sshCidrs: ${cidr} is not a CIDR`)
+    }
+    if (cidrs.length > 0) open(22, cidrs)
+  }
+  else if (compute.allowSsh === true) {
+    open(22)
+  }
   if (!usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })) {
     for (const site of Object.values(config.sites || {})) {
       if (site && typeof site.port === 'number' && site.port !== 22) open(site.port)
@@ -91,6 +101,9 @@ export function awsComputeIngressRules(config: CloudConfig, environment?: string
   for (const port of compute.firewall?.allowedPorts ?? []) open(port)
   for (const port of sftpFirewallPorts(config.infrastructure?.sftp)) open(port)
   for (const port of mailFirewallPorts(resolveMailService(config, { environment }))) open(port)
+  // The private link's tunnel, when another environment reaches this box. Its
+  // peer's address is not known here, and WireGuard answers no unknown key.
+  for (const port of linkListenPorts(config, environment)) open(port, WORLD, 'udp')
 
   for (const rule of compute.ingress ?? []) {
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535)
@@ -162,7 +175,7 @@ export function buildAwsUserData(config: CloudConfig, environment?: string): str
     compute.proxy?.engine === 'rpx'
       ? buildRpxProvisionScript({
           proxy: compute.proxy,
-          config: buildRpxConfig(config.sites ?? {}, { proxy: compute.proxy, slug: config.project.slug, mail: resolveMailService(config, { environment }) }),
+          config: buildRpxConfig(config.sites ?? {}, { proxy: compute.proxy, dnsProvider: config.infrastructure?.dns?.provider, slug: config.project.slug, mail: resolveMailService(config, { environment }) }),
           slug: config.project.slug,
           bunBin: compute.runtime === 'node' || compute.runtime === 'deno' ? undefined : '/usr/local/bin/bun',
         })

@@ -10,6 +10,12 @@ export interface EC2Instance extends CloudFormationResource {
     SubnetId?: string
     IamInstanceProfile?: string
     UserData?: string
+    /** How the instance metadata service answers. `HttpTokens: 'required'` is IMDSv2 only. */
+    MetadataOptions?: {
+      HttpTokens?: 'optional' | 'required'
+      HttpEndpoint?: 'enabled' | 'disabled'
+      HttpPutResponseHopLimit?: number
+    }
     Tags?: Array<{
       Key: string
       Value: string

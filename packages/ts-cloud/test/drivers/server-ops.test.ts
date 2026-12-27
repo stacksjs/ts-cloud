@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'bun:test'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { buildUfwScript, UFW_BASE_PORTS } from '../../src/drivers/shared/ufw'
-import { buildAutoUpdatesScript, buildStaggeredRestartExecutable, buildStaggeredRestartInstallScript } from '../../src/drivers/shared/maintenance'
+import { buildAutoUpdatesScript, buildStaggeredRestartDeployScript, buildStaggeredRestartExecutable, buildStaggeredRestartInstallScript } from '../../src/drivers/shared/maintenance'
 import { buildMonitoringScript } from '../../src/drivers/shared/monitoring'
 import { buildBackupProvisionScript, buildBackupsConfigTs } from '../../src/drivers/shared/backups'
 import { readBackupConfig } from './backup-config-fixture'
@@ -71,6 +74,61 @@ describe('buildAutoUpdatesScript', () => {
     const install = buildStaggeredRestartInstallScript()
     for (const delimiter of ['TS_CLOUD_NEEDRESTART_EOF', 'TS_CLOUD_STAGGERED_EOF', 'TS_CLOUD_STAGGERED_UNIT_EOF', 'TS_CLOUD_STAGGERED_TIMER_EOF'])
       expect(install).toContain(delimiter)
+  })
+})
+
+describe('the staggered restart a deploy installs', () => {
+  const CONF = 'etc/needrestart/conf.d/50-ts-cloud-staggered.conf'
+
+  /** Runs the script against a directory standing in for `/`, with only these commands besides the system's. */
+  function onBox(options: { attached?: boolean, needrestart?: boolean, files?: Record<string, string> }) {
+    const root = mkdtempSync(join(tmpdir(), 'ts-cloud-staggered-'))
+    try {
+      for (const dir of ['etc/systemd/system', 'etc/needrestart/conf.d', 'usr/local/sbin', 'bin'])
+        mkdirSync(join(root, dir), { recursive: true })
+      writeFileSync(join(root, 'etc/needrestart/needrestart.conf'), "# Restart mode\n#$nrconf{restart} = 'i';\n")
+      for (const [file, text] of Object.entries(options.files ?? {})) writeFileSync(join(root, file), text)
+      const log = join(root, 'systemctl.log')
+      const stubs = { systemctl: `#!/bin/sh\necho "$*" >> ${log}\n`, ...(options.needrestart === false ? {} : { needrestart: '#!/bin/sh\n' }) }
+      for (const [name, text] of Object.entries(stubs)) {
+        writeFileSync(join(root, 'bin', name), text)
+        chmodSync(join(root, 'bin', name), 0o755)
+      }
+      const script = buildStaggeredRestartDeployScript({ attached: options.attached }).join('\n').replaceAll('/etc/', `${root}/etc/`).replaceAll('/usr/local/sbin/', `${root}/usr/local/sbin/`)
+      const run = Bun.spawnSync(['bash', '-e'], { stdin: Buffer.from(`${script}\n`), env: { PATH: `${root}/bin:/usr/bin:/bin` } })
+      expect(run.stderr.toString()).toBe('')
+      expect(run.exitCode).toBe(0)
+      return {
+        conf: existsSync(join(root, CONF)) ? readFileSync(join(root, CONF), 'utf8') : null,
+        script: existsSync(join(root, 'usr/local/sbin/ts-cloud-staggered-restart')),
+        systemctl: existsSync(log) ? readFileSync(log, 'utf8') : '',
+      }
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it('goes on every box with needrestart, whether or not updates were turned on for it', () => {
+    for (const attached of [false, true]) {
+      const box = onBox({ attached })
+      expect(box.conf).toContain("$nrconf{restart} = 'l';")
+      expect(box.script).toBe(true)
+      expect(box.systemctl).toContain('enable --now ts-cloud-staggered-restart.timer')
+    }
+  })
+
+  it('does nothing without needrestart', () => {
+    expect(onBox({ needrestart: false })).toEqual({ conf: null, script: false, systemctl: '' })
+  })
+
+  it('leaves what the owner of the box has when the project is only attached to it', () => {
+    const own = onBox({ attached: true, files: { [CONF]: '# the owner\'s\n' } })
+    expect(own).toEqual({ conf: '# the owner\'s\n', script: false, systemctl: '' })
+    const byHand = onBox({ attached: true, files: { 'etc/needrestart/conf.d/10-mine.conf': "$nrconf{restart} = 'a';\n" } })
+    expect(byHand).toEqual({ conf: null, script: false, systemctl: '' })
+    // The owner's own deploy keeps its version current.
+    expect(onBox({ files: { [CONF]: '# older\n' } }).conf).toContain("$nrconf{restart} = 'l';")
   })
 })
 

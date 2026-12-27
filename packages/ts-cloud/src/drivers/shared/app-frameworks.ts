@@ -85,7 +85,7 @@ function backgroundBun(ctx: FrameworkExecContext): string {
 }
 function validateSelectedQueueOptions(worker: QueueWorkerConfig): void {
   const queue = worker.queue ?? 'default'
-  const numbers = [worker.sleep, worker.tries, worker.timeout, worker.processes, worker.stopWaitSecs]
+  const numbers = [worker.sleep, worker.tries, worker.timeout, worker.memory, worker.processes, worker.stopWaitSecs]
   if (typeof queue !== 'string' || !/^[a-zA-Z0-9_.:,{}/@+-]+$/.test(queue || 'default')
     || numbers.some(value => value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))))
     throw new Error('Stacks background queue options require safe queue names and finite numeric values')
@@ -129,6 +129,10 @@ export const stacksDriver: AppFrameworkDriver = {
       `--tries=${worker.tries ?? 3}`,
       `--timeout=${worker.timeout ?? 60}`,
     ]
+    // No default: Laravel's 128 MB is sized for PHP, and a Bun worker that
+    // always uses more would restart after every job. Whole megabytes, because
+    // the worker refuses anything else and exits.
+    if (worker.memory) flags.push(`--memory=${Math.ceil(worker.memory)}`)
     return `${backgroundBun(ctx)} ${current}/${STACKS_QUEUE_WORKER} ${flags.join(' ')}`
   },
 }

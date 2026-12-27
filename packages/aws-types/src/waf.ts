@@ -47,6 +47,10 @@ export interface WAFv2WebACL extends CloudFormationResource {
         Block?: Record<string, unknown>
         Count?: Record<string, unknown>
       }
+      OverrideAction?: {
+        None?: Record<string, unknown>
+        Count?: Record<string, unknown>
+      }
       VisibilityConfig: {
         SampledRequestsEnabled: boolean
         CloudWatchMetricsEnabled: boolean
@@ -77,5 +81,13 @@ export interface WAFv2IPSet extends CloudFormationResource {
       Key: string
       Value: string
     }>
+  }
+}
+
+export interface WAFv2WebACLAssociation extends CloudFormationResource {
+  Type: 'AWS::WAFv2::WebACLAssociation'
+  Properties: {
+    ResourceArn: string | Record<string, unknown>
+    WebACLArn: string | Record<string, unknown>
   }
 }

@@ -10,9 +10,9 @@
  * so a baked image and a cold boot install exactly the same stack.
  */
 import type { CloudConfig } from '@ts-cloud/core'
-import { mailFirewallPorts, resolveAppDatabase, resolveCloudProvider, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
+import { linkListenPorts, mailFirewallPorts, resolveAppDatabase, resolveCloudProvider, resolveMailProxy, resolveMailService } from '@ts-cloud/core'
 import { buildBackupProvisionScript } from './backups'
-import { buildDatabaseSetupScript, buildServicesProvisionScript, managedServicePackages } from './db-provision'
+import { buildDatabaseSetupScript, buildServiceClientLinksScript, buildServicesProvisionScript, managedServiceNames, managedServicePackages } from './db-provision'
 import { buildAppUpdatesScript } from './app-updates'
 import { buildAutoUpdatesScript } from './maintenance'
 import { buildMonitoringScript } from './monitoring'
@@ -27,6 +27,8 @@ import { buildProtectionScript } from './protection'
 import { assertSftpSupported, buildSftpProvisionScript } from './sftp-provision'
 import { buildUfwScript } from './ufw'
 import { buildTypesenseProvisionScript } from './typesense-provision'
+import { buildZigSearchProvisionScript } from './zigsearch-provision'
+import { buildGuardianProvisionScript } from './guardian-provision'
 import { buildVitessPrimaryGuardScript } from './vitess-provision'
 
 export interface ComputeProvisionScripts {
@@ -137,6 +139,7 @@ export function buildComputeProvisionScripts(config: CloudConfig, options?: Comp
     mailPorts.length > 0
       ? { ...firewall, allowedPorts: [...(firewall.allowedPorts ?? []), ...mailPorts] }
       : firewall,
+    linkListenPorts(config, options?.environment),
   ))
   // Flood mitigation and the WAF run for every box, not only PHP ones: the
   // ports UFW opens are the ports an attacker reaches, whatever is behind them.
@@ -182,11 +185,17 @@ export function buildOwnedServicesReconcileScript(config: CloudConfig, environme
   const mail = resolveMailService(config, { environment })
   return [
     ...buildTypesenseProvisionScript(compute?.managedServices?.typesense, { volumeMounts: volumeMountPaths(compute) }),
+    ...buildZigSearchProvisionScript(compute?.managedServices?.zigSearch, { volumeMounts: volumeMountPaths(compute) }),
+    ...buildGuardianProvisionScript(compute?.managedServices?.guardian),
     // Retrofits the restart guard onto tablets provisioned before it existed,
     // and heals a primary already stuck read-only. Units themselves are only
     // written at first boot, so without this a fix never reaches a live box.
     ...buildVitessPrimaryGuardScript(compute?.managedServices?.vitess),
     ...(compute?.backups?.enabled ? buildBackupProvisionScript({ database: resolveAppDatabase(config), backups: compute.backups, typesense: compute.managedServices?.typesense }) : []),
     ...(mail.enabled ? buildMailProvisionScript(mail) : []),
+    // Boxes provisioned before the client tools were linked onto the system
+    // PATH: without this their scheduled backups, restore tests and `sudo
+    // ./buddy db:restore` still cannot find psql or pg_dump.
+    ...buildServiceClientLinksScript(managedServiceNames(compute?.managedServices)),
   ]
 }

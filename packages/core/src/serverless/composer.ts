@@ -13,6 +13,7 @@
 import type { CloudFormationTemplate } from '../cloudformation/types'
 import type { CloudConfig, EnvironmentType, ServerlessAppConfig } from '../types'
 import { Fn } from '../cloudformation/types'
+import { requireTlsOnBuckets } from '../modules/bucket-transport'
 import { resolveServerlessAssetBucketName } from '../stack-naming'
 import { resolveServerlessRuntime } from './runtime-resolve'
 
@@ -988,6 +989,9 @@ export function composeServerlessAppTemplate(opts: ComposeOptions): ComposedTemp
   outputs.HttpFunctionName = { Description: 'HTTP function name', Value: Fn.ref('HttpFunction') }
   outputs.CliFunctionName = { Description: 'CLI function name', Value: Fn.ref('CliFunction') }
   if (hasQueue) outputs.QueueFunctionName = { Description: 'Queue function name', Value: Fn.ref('QueueFunction') }
+
+  // Every bucket in the stack refuses a request made without TLS.
+  requireTlsOnBuckets(resources)
 
   const template: CloudFormationTemplate = {
     AWSTemplateFormatVersion: '2010-09-09',

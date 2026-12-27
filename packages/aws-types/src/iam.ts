@@ -1,5 +1,22 @@
 import type { CloudFormationResource } from './index'
 
+/** A resource in a policy statement: an ARN, or a CloudFormation expression for one. */
+export type IAMPolicyResource = string | Record<string, unknown>
+
+/**
+ * A statement of an identity-based policy, as it is written in a policy
+ * document: what a role, user or group may do.
+ */
+export interface IAMPolicyStatement {
+  Sid?: string
+  Effect: 'Allow' | 'Deny'
+  Action?: string | string[]
+  NotAction?: string | string[]
+  Resource?: IAMPolicyResource | IAMPolicyResource[]
+  NotResource?: IAMPolicyResource | IAMPolicyResource[]
+  Condition?: Record<string, unknown>
+}
+
 export interface IAMRole extends CloudFormationResource {
   Type: 'AWS::IAM::Role'
   Properties: {
@@ -23,11 +40,7 @@ export interface IAMRole extends CloudFormationResource {
       PolicyName: string
       PolicyDocument: {
         Version: '2012-10-17'
-        Statement: Array<{
-          Effect: 'Allow' | 'Deny'
-          Action: string | string[]
-          Resource: string | string[]
-        }>
+        Statement: IAMPolicyStatement[]
       }
     }>
     Tags?: Array<{

@@ -578,7 +578,7 @@ export class S3Client {
   async getObjectBytes(
     bucket: string,
     key: string,
-  ): Promise<{ body: Uint8Array; contentType?: string; contentLength?: number }> {
+  ): Promise<{ body: Uint8Array; contentType?: string; contentLength?: number; etag?: string }> {
     const { accessKeyId, secretAccessKey, sessionToken } = this.getCredentials()
     const host = this.s3VirtualHost(bucket)
     // In path-style mode the bucket lives in the path; in virtual-hosted mode the
@@ -648,6 +648,96 @@ export class S3Client {
       body: new Uint8Array(buffer),
       contentType: response.headers.get('content-type') ?? undefined,
       contentLength: contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : undefined,
+      etag: response.headers.get('etag') ?? undefined,
+    }
+  }
+
+  /**
+   * Fetch a byte range of an object via SigV4-signed HTTP Range request.
+   * Ideal for streaming media playback and container header/moov inspection.
+   */
+  async getObjectRange(
+    bucket: string,
+    key: string,
+    start: number,
+    end: number,
+  ): Promise<{ body: Uint8Array; contentType?: string; contentRange?: string; totalSize?: number; etag?: string }> {
+    const { accessKeyId, secretAccessKey, sessionToken } = this.getCredentials()
+    const host = this.s3VirtualHost(bucket)
+    const encodedKey = key
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/')
+    const canonicalUri = this.objectPath(bucket, encodedKey)
+    const url = this.objectUrl(bucket, encodedKey)
+    const rangeHeader = `bytes=${Math.max(0, Math.floor(start))}-${Math.max(0, Math.floor(end))}`
+
+    const now = new Date()
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '')
+    const dateStamp = now.toISOString().slice(0, 10).replace(/-/g, '')
+    const payloadHash = crypto.createHash('sha256').update('').digest('hex')
+
+    const requestHeaders: Record<string, string> = {
+      host,
+      range: rangeHeader,
+      'x-amz-date': amzDate,
+      'x-amz-content-sha256': payloadHash,
+    }
+    if (sessionToken) {
+      requestHeaders['x-amz-security-token'] = sessionToken
+    }
+
+    const canonicalHeaders = Object.keys(requestHeaders)
+      .sort()
+      .map((k) => `${k.toLowerCase()}:${requestHeaders[k].trim()}\n`)
+      .join('')
+    const signedHeaders = Object.keys(requestHeaders)
+      .sort()
+      .map((k) => k.toLowerCase())
+      .join(';')
+
+    const canonicalRequest = ['GET', canonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n')
+    const algorithm = 'AWS4-HMAC-SHA256'
+    const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`
+    const stringToSign = [
+      algorithm,
+      amzDate,
+      credentialScope,
+      crypto.createHash('sha256').update(canonicalRequest).digest('hex'),
+    ].join('\n')
+
+    const kDate = crypto.createHmac('sha256', `AWS4${secretAccessKey}`).update(dateStamp).digest()
+    const kRegion = crypto.createHmac('sha256', kDate).update(this.region).digest()
+    const kService = crypto.createHmac('sha256', kRegion).update('s3').digest()
+    const kSigning = crypto.createHmac('sha256', kService).update('aws4_request').digest()
+    const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex')
+
+    const authorizationHeader = `${algorithm} Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { ...requestHeaders, Authorization: authorizationHeader },
+    })
+
+    if (!response.ok && response.status !== 206) {
+      const errorText = await response.text()
+      throw new Error(`S3 Range GET failed: ${response.status} ${errorText}`)
+    }
+
+    const buffer = await response.arrayBuffer()
+    const contentRange = response.headers.get('content-range') ?? undefined
+    let totalSize: number | undefined
+    if (contentRange) {
+      const match = contentRange.match(/\/(\d+)$/)
+      if (match) totalSize = Number.parseInt(match[1], 10)
+    }
+
+    return {
+      body: new Uint8Array(buffer),
+      contentType: response.headers.get('content-type') ?? undefined,
+      contentRange,
+      totalSize,
+      etag: response.headers.get('etag') ?? undefined,
     }
   }
 
@@ -715,30 +805,64 @@ export class S3Client {
     })
   }
 
+  private escapeXml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;')
+  }
+
   /**
-   * Delete multiple objects from S3
+   * Delete any number of objects from S3, in requests of 1,000 keys.
+   *
+   * S3 answers 200 for a request it could only partly carry out and lists the
+   * keys it refused in the body, so those are read and thrown: a delete that
+   * left objects behind used to look like one that removed them all.
    */
   async deleteObjects(bucket: string, keys: string[]): Promise<void> {
-    const deleteXml = `<?xml version="1.0" encoding="UTF-8"?>
+    const refused: Array<{ key: string; code: string; message: string }> = []
+
+    for (let offset = 0; offset < keys.length; offset += 1000) {
+      const batch = keys.slice(offset, offset + 1000)
+      const deleteXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Delete>
-  ${keys.map((key) => `<Object><Key>${key}</Key></Object>`).join('\n  ')}
+  <Quiet>true</Quiet>
+  ${batch.map((key) => `<Object><Key>${this.escapeXml(key)}</Key></Object>`).join('\n  ')}
 </Delete>`
 
-    // S3 DeleteObjects requires Content-MD5 header
-    const contentMd5 = crypto.createHash('md5').update(deleteXml).digest('base64')
+      // S3 DeleteObjects requires Content-MD5 header
+      const contentMd5 = crypto.createHash('md5').update(deleteXml).digest('base64')
 
-    await this.client.request({
-      service: 's3',
-      region: this.region,
-      method: 'POST',
-      path: `/${bucket}`,
-      queryParams: { delete: '' },
-      body: deleteXml,
-      headers: {
-        'Content-Type': 'application/xml',
-        'Content-MD5': contentMd5,
-      },
-    })
+      const result = await this.client.request({
+        service: 's3',
+        region: this.region,
+        method: 'POST',
+        path: `/${bucket}`,
+        queryParams: { delete: '' },
+        body: deleteXml,
+        headers: {
+          'Content-Type': 'application/xml',
+          'Content-MD5': contentMd5,
+        },
+      })
+
+      // parseXmlResponse strips the <DeleteResult> wrapper, and a single
+      // <Error> is an object rather than a list.
+      const errors = (result?.DeleteResult ?? result)?.Error
+      for (const error of errors ? [errors].flat() : [])
+        refused.push({ key: String(error.Key), code: String(error.Code), message: String(error.Message ?? '') })
+    }
+
+    if (refused.length > 0) {
+      const shown = refused.slice(0, 5).map((error) => `${error.key} (${error.code})`).join(', ')
+      const more = refused.length > 5 ? ` and ${refused.length - 5} more` : ''
+      throw Object.assign(new Error(`S3 did not delete ${refused.length} of ${keys.length} object(s) in ${bucket}: ${shown}${more}`), {
+        code: refused[0]!.code,
+        errors: refused,
+      })
+    }
   }
 
   /**
@@ -1222,14 +1346,15 @@ export class S3Client {
       Expiration?: { Days?: number; Date?: string }
       Transitions?: Array<{ Days?: number; StorageClass: string }>
       NoncurrentVersionExpiration?: { NoncurrentDays: number }
+      AbortIncompleteMultipartUpload?: { DaysAfterInitiation: number }
     }>,
   ): Promise<void> {
     const rulesXml = rules
       .map((rule) => {
-        let ruleXml = `<Rule><ID>${rule.ID}</ID><Status>${rule.Status}</Status>`
+        let ruleXml = `<Rule><ID>${this.escapeXml(rule.ID)}</ID><Status>${this.escapeXml(rule.Status)}</Status>`
 
         if (rule.Filter) {
-          ruleXml += `<Filter><Prefix>${rule.Filter.Prefix || ''}</Prefix></Filter>`
+          ruleXml += `<Filter><Prefix>${this.escapeXml(rule.Filter.Prefix || '')}</Prefix></Filter>`
         } else {
           ruleXml += '<Filter><Prefix></Prefix></Filter>'
         }
@@ -1238,18 +1363,22 @@ export class S3Client {
           if (rule.Expiration.Days) {
             ruleXml += `<Expiration><Days>${rule.Expiration.Days}</Days></Expiration>`
           } else if (rule.Expiration.Date) {
-            ruleXml += `<Expiration><Date>${rule.Expiration.Date}</Date></Expiration>`
+            ruleXml += `<Expiration><Date>${this.escapeXml(rule.Expiration.Date)}</Date></Expiration>`
           }
         }
 
         if (rule.Transitions) {
           for (const t of rule.Transitions) {
-            ruleXml += `<Transition><Days>${t.Days}</Days><StorageClass>${t.StorageClass}</StorageClass></Transition>`
+            ruleXml += `<Transition><Days>${t.Days}</Days><StorageClass>${this.escapeXml(t.StorageClass)}</StorageClass></Transition>`
           }
         }
 
         if (rule.NoncurrentVersionExpiration) {
           ruleXml += `<NoncurrentVersionExpiration><NoncurrentDays>${rule.NoncurrentVersionExpiration.NoncurrentDays}</NoncurrentDays></NoncurrentVersionExpiration>`
+        }
+
+        if (rule.AbortIncompleteMultipartUpload) {
+          ruleXml += `<AbortIncompleteMultipartUpload><DaysAfterInitiation>${rule.AbortIncompleteMultipartUpload.DaysAfterInitiation}</DaysAfterInitiation></AbortIncompleteMultipartUpload>`
         }
 
         ruleXml += '</Rule>'
@@ -1324,19 +1453,19 @@ export class S3Client {
       .map((rule) => {
         let ruleXml = '<CORSRule>'
         for (const origin of rule.AllowedOrigins) {
-          ruleXml += `<AllowedOrigin>${origin}</AllowedOrigin>`
+          ruleXml += `<AllowedOrigin>${this.escapeXml(origin)}</AllowedOrigin>`
         }
         for (const method of rule.AllowedMethods) {
-          ruleXml += `<AllowedMethod>${method}</AllowedMethod>`
+          ruleXml += `<AllowedMethod>${this.escapeXml(method)}</AllowedMethod>`
         }
         if (rule.AllowedHeaders) {
           for (const header of rule.AllowedHeaders) {
-            ruleXml += `<AllowedHeader>${header}</AllowedHeader>`
+            ruleXml += `<AllowedHeader>${this.escapeXml(header)}</AllowedHeader>`
           }
         }
         if (rule.ExposeHeaders) {
           for (const header of rule.ExposeHeaders) {
-            ruleXml += `<ExposeHeader>${header}</ExposeHeader>`
+            ruleXml += `<ExposeHeader>${this.escapeXml(header)}</ExposeHeader>`
           }
         }
         if (rule.MaxAgeSeconds) {
@@ -1403,7 +1532,7 @@ export class S3Client {
   async putBucketEncryption(bucket: string, sseAlgorithm: 'AES256' | 'aws:kms', kmsKeyId?: string): Promise<void> {
     let ruleXml = `<ApplyServerSideEncryptionByDefault><SSEAlgorithm>${sseAlgorithm}</SSEAlgorithm>`
     if (kmsKeyId) {
-      ruleXml += `<KMSMasterKeyID>${kmsKeyId}</KMSMasterKeyID>`
+      ruleXml += `<KMSMasterKeyID>${this.escapeXml(kmsKeyId)}</KMSMasterKeyID>`
     }
     ruleXml += '</ApplyServerSideEncryptionByDefault>'
 
@@ -2003,31 +2132,41 @@ export class S3Client {
    * Generate a presigned URL for PUT
    */
   generatePresignedPutUrl(bucket: string, key: string, contentType: string, expiresInSeconds: number = 3600): string {
-    const { accessKeyId, secretAccessKey } = this.getCredentials()
+    const { accessKeyId, secretAccessKey, sessionToken } = this.getCredentials()
     const host = this.s3VirtualHost(bucket)
     const now = new Date()
     const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '')
     const dateStamp = now.toISOString().slice(0, 10).replace(/-/g, '')
     const credentialScope = `${dateStamp}/${this.region}/s3/aws4_request`
     const credential = `${accessKeyId}/${credentialScope}`
+    const encodeRfc3986 = (str: string) =>
+      encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
     const encodedKey = key
       .split('/')
-      .map((seg) => encodeURIComponent(seg))
+      .map((seg) => encodeRfc3986(seg))
       .join('/')
 
-    const queryParams = new URLSearchParams({
+    const params: Record<string, string> = {
       'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
       'X-Amz-Credential': credential,
       'X-Amz-Date': amzDate,
       'X-Amz-Expires': expiresInSeconds.toString(),
       'X-Amz-SignedHeaders': 'content-type;host',
-    })
+    }
+    if (sessionToken) {
+      params['X-Amz-Security-Token'] = sessionToken
+    }
+
+    const canonicalQueryString = Object.keys(params)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(params[k])}`)
+      .join('&')
 
     const canonicalRequest = [
       'PUT',
       this.objectPath(bucket, encodedKey),
-      queryParams.toString(),
-      `content-type:${contentType}\nhost:${host}\n`,
+      canonicalQueryString,
+      `content-type:${contentType.trim()}\nhost:${host}\n`,
       'content-type;host',
       'UNSIGNED-PAYLOAD',
     ].join('\n')
@@ -2045,9 +2184,7 @@ export class S3Client {
     const kSigning = crypto.createHmac('sha256', kService).update('aws4_request').digest()
     const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex')
 
-    queryParams.append('X-Amz-Signature', signature)
-
-    return `${this.endpointProtocol}://${host}${this.objectPath(bucket, encodedKey)}?${queryParams.toString()}`
+    return `${this.endpointProtocol}://${host}${this.objectPath(bucket, encodedKey)}?${canonicalQueryString}&X-Amz-Signature=${signature}`
   }
 
   /**
@@ -2565,7 +2702,7 @@ export class S3Client {
     const deleteXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Delete>
   <Quiet>true</Quiet>
-  ${objects.map((obj) => `<Object><Key>${obj.Key}</Key>${obj.VersionId ? `<VersionId>${obj.VersionId}</VersionId>` : ''}</Object>`).join('\n  ')}
+  ${objects.map((obj) => `<Object><Key>${this.escapeXml(obj.Key)}</Key>${obj.VersionId ? `<VersionId>${this.escapeXml(obj.VersionId)}</VersionId>` : ''}</Object>`).join('\n  ')}
 </Delete>`
 
     const contentMd5 = crypto.createHash('md5').update(deleteXml).digest('base64')

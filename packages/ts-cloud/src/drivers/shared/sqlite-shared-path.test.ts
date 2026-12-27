@@ -99,7 +99,7 @@ describe('server-app deploy script', () => {
   it('shares the sqlite database without being told to', () => {
     const out = script({ DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/stacks.sqlite' })
     expect(out).toContain('/var/www/app/shared/database/stacks.sqlite')
-    expect(out).toContain('ln -sfn /var/www/app/shared/database/stacks.sqlite /var/www/app/releases/rel1/database/stacks.sqlite')
+    expect(out).toContain('ln -sfn /var/www/app/shared/database/stacks.sqlite /var/www/app/releases/${TS_CLOUD_RELEASE_ID}/database/stacks.sqlite')
   })
 
   it('records it in the shared-paths manifest, so a rollback relinks it', () => {

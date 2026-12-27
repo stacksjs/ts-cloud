@@ -92,8 +92,10 @@ describe('AwsBoxProvisioner', () => {
     ec2: BoxEc2Client
     ssm: BoxSsmClient
     calls: string[]
+    launches: Array<Parameters<BoxEc2Client['runInstances']>[0]>
   } {
     const calls: string[] = []
+    const launches: Array<Parameters<BoxEc2Client['runInstances']>[0]> = []
     const running = {
       InstanceId: 'i-0abc',
       State: { Name: 'running' as const },
@@ -124,6 +126,7 @@ describe('AwsBoxProvisioner', () => {
       },
       runInstances: async (options) => {
         calls.push(`runInstances:${options.ImageId}:${options.InstanceType}`)
+        launches.push(options)
         return { Instances: [{ InstanceId: 'i-0abc' }] }
       },
       terminateInstances: async () => {
@@ -140,7 +143,7 @@ describe('AwsBoxProvisioner', () => {
         return { Parameter: { Value: 'ami-ubuntu2404' } } as any
       },
     }
-    return { ec2, ssm, calls }
+    return { ec2, ssm, calls, launches }
   }
 
   it('creates SG + instance with the resolved Ubuntu AMI and opens the requested ports', async () => {
@@ -175,6 +178,13 @@ describe('AwsBoxProvisioner', () => {
     await provisioner.ensureBox({ name: 'demo-box', size: 't3.micro', image: 'ami-custom123', sshPublicKey: KEY })
     expect(calls).not.toContain('ssm:getParameter')
     expect(calls.some((c) => c === 'runInstances:ami-custom123:t3.micro')).toBe(true)
+  })
+
+  it('launches the box with IMDSv2 required', async () => {
+    const { ec2, ssm, launches } = fakes()
+    await new AwsBoxProvisioner({ ec2, ssm }).ensureBox({ name: 'demo-box', size: 't3.micro', sshPublicKey: KEY })
+    expect(launches).toHaveLength(1)
+    expect(launches[0]!.MetadataOptions).toEqual({ HttpTokens: 'required', HttpEndpoint: 'enabled' })
   })
 })
 

@@ -184,7 +184,13 @@ ssl: { provider: 'custom', certPath: '/etc/ssl/acme.crt', keyPath: '/etc/ssl/acm
 
 **Wildcard / DNS-01** — `*.acme.com` requires DNS-01 validation through your DNS
 provider (cloudflare, route53, digitalocean, google). The credentials are written
-to a root-only INI; route53 can use the instance role instead.
+to a root-only INI. route53 can use the instance's role instead, when that role
+allows `route53:ListHostedZones` and `route53:GetChange` on `*` and
+`route53:ChangeResourceRecordSets` on the hosted zone. The roles ts-cloud
+creates allow none of them: add the three through `compute.permissions.statements`
+on a generated stack, or name a profile of your own in
+`compute.server.iamInstanceProfile` on a lightweight box (see
+[AWS hardening](/features/aws-hardening)).
 
 ```ts
 ssl: {

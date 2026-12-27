@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildSiteServicesScript } from '../../src/drivers/shared/app-services'
 import { buildSiteDeployScript, buildStaticSiteDeployScript } from '../../src/drivers/shared/deploy-script'
-import { buildPruneReleases, buildResetReleaseDir, buildStrandedReleaseTrap, releasePaths } from '../../src/drivers/shared/releases'
+import { buildPruneReleases, buildResetReleaseDir, buildSelectRelease, buildStrandedReleaseTrap, releasePaths, SELECTED_RELEASE_ID } from '../../src/drivers/shared/releases'
 
 // The external systemctl port refuses or accepts each lifecycle operation. Actual generated
 // shell and filesystem effects must preserve the old unit/release on refusal.
@@ -71,16 +71,18 @@ for (const kind of ['app', 'static'] as const) test.skipIf(process.platform === 
       const options = { slug: 'fixture', siteName: 'app', appDir: root, releaseId: 'b', artifactFetch: [], beforeResetCommands: [callback] }
       const artifact = kind === 'app' ? buildSiteDeployScript({ ...options, execStart: '/usr/local/bin/bun server.ts', envEntries: {} }) : buildStaticSiteDeployScript(options)
       const hook = artifact.indexOf(callback)
-      const resetting = buildResetReleaseDir(releasePaths(root, 'b'))
+      const selecting = buildSelectRelease(root, 'b')
+      const select = artifact.indexOf(selecting[0])
+      const resetting = buildResetReleaseDir(releasePaths(root, SELECTED_RELEASE_ID))
       const reset = artifact.indexOf(resetting[0])
-      assert(hook > 0 && reset > hook)
+      assert(select > 0 && hook > select && reset > hook)
       const guardEnd = artifact.indexOf('fi', hook)
-      const trap = artifact.indexOf(buildStrandedReleaseTrap(releasePaths(root, 'b')))
+      const trap = artifact.indexOf(buildStrandedReleaseTrap(releasePaths(root, SELECTED_RELEASE_ID)))
       assert(trap > 0 && guardEnd > hook && guardEnd < reset)
       assert(artifact[hook - 1].startsWith('if [ -e '))
       // Execute the actual production trap in its actual order, including
       // failure before reset and failure after this deploy owns a new target.
-      const phase = artifact.filter((_, at) => at === 0 || at === trap || (at >= hook - 1 && at <= guardEnd) || (at >= reset && at < reset + resetting.length))
+      const phase = artifact.filter((_, at) => at === 0 || at === trap || (at >= select && at < select + selecting.length) || (at >= hook - 1 && at <= guardEnd) || (at >= reset && at < reset + resetting.length))
       if (index === 3) phase.push('false')
       const child = Bun.spawn(['/bin/bash', '-c', phase.join('\n')], { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
       const timer = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 6000)

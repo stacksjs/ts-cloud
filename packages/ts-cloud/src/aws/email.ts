@@ -8,6 +8,7 @@
  * - Domain verification and DKIM setup
  * - SMTP credential management for client email apps
  */
+import { withTlsOnly } from '@ts-cloud/core'
 import { IAMClient } from './iam'
 import { Route53Client } from './route53'
 import { S3Client } from './s3'
@@ -401,7 +402,8 @@ export class EmailClient {
       ],
     }
 
-    await this.s3.putBucketPolicy(config.bucketName, policy)
+    // Written whole each time, so the deny on plain HTTP goes in with it.
+    await this.s3.putBucketPolicy(config.bucketName, withTlsOnly(policy, config.bucketName))
 
     // Create receipt rule set if it doesn't exist
     try {

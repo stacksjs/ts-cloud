@@ -3,6 +3,7 @@
  * Deploys static sites to AWS using CloudFormation (S3 + CloudFront + Route53/External DNS + ACM)
  */
 import type { DnsProviderConfig } from '../dns/types'
+import { requireTlsOnBuckets } from '@ts-cloud/core'
 import { ACMClient, ACMDnsValidator } from '../aws/acm'
 import { CloudFormationClient } from '../aws/cloudformation'
 import { CloudFrontClient, s3OriginBucket } from '../aws/cloudfront'
@@ -310,6 +311,10 @@ export function generateStaticSiteTemplate(config: {
       Value: { 'Fn::Sub': 'https://${DNSRecord}' },
     }
   }
+
+  // The bucket refuses plain HTTP. CloudFront reads it over HTTPS (viewers
+  // are redirected to HTTPS, and it reaches S3 in the viewer's protocol).
+  requireTlsOnBuckets(resources)
 
   return {
     AWSTemplateFormatVersion: '2010-09-09',

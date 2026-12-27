@@ -21,6 +21,26 @@ export interface LogStream {
   storedBytes?: number
 }
 
+/** How a metric filter turns a matching log event into a CloudWatch metric. */
+export interface LogMetricTransformation {
+  metricName: string
+  metricNamespace: string
+  /** The value published for each matching event, as text: `'1'` counts them. */
+  metricValue: string
+  /** The value published when events arrive and none match. Without it the metric has no data until one does. */
+  defaultValue?: number
+}
+
+/** A metric filter on a log group, as `DescribeMetricFilters` returns it. */
+export interface LogMetricFilter {
+  filterName?: string
+  filterPattern?: string
+  logGroupName?: string
+  creationTime?: number
+  /** Always exactly one. */
+  metricTransformations?: LogMetricTransformation[]
+}
+
 export class CloudWatchLogsClient {
   private client: AWSClient
   private region: string
@@ -191,5 +211,62 @@ export class CloudWatchLogsClient {
     })
 
     return result
+  }
+
+  /**
+   * Every metric filter on a log group, following the pages (50 at a time)
+   * so a filter is never missed for sitting past the first.
+   */
+  async describeMetricFilters(options: {
+    logGroupName: string
+    filterNamePrefix?: string
+  }): Promise<LogMetricFilter[]> {
+    const filters: LogMetricFilter[] = []
+    let nextToken: string | undefined
+    do {
+      const result = await this.client.request({
+        service: 'logs',
+        region: this.region,
+        method: 'POST',
+        path: '/',
+        headers: {
+          'X-Amz-Target': 'Logs_20140328.DescribeMetricFilters',
+          'Content-Type': 'application/x-amz-json-1.1',
+        },
+        body: JSON.stringify({
+          logGroupName: options.logGroupName,
+          ...(options.filterNamePrefix ? { filterNamePrefix: options.filterNamePrefix } : {}),
+          ...(nextToken ? { nextToken } : {}),
+        }),
+      })
+      filters.push(...(result?.metricFilters ?? []))
+      nextToken = result?.nextToken || undefined
+    } while (nextToken)
+    return filters
+  }
+
+  /** Create a metric filter on a log group, or replace the one of the same name. */
+  async putMetricFilter(options: {
+    logGroupName: string
+    filterName: string
+    filterPattern: string
+    metricTransformations: LogMetricTransformation[]
+  }): Promise<void> {
+    await this.client.request({
+      service: 'logs',
+      region: this.region,
+      method: 'POST',
+      path: '/',
+      headers: {
+        'X-Amz-Target': 'Logs_20140328.PutMetricFilter',
+        'Content-Type': 'application/x-amz-json-1.1',
+      },
+      body: JSON.stringify({
+        logGroupName: options.logGroupName,
+        filterName: options.filterName,
+        filterPattern: options.filterPattern,
+        metricTransformations: options.metricTransformations,
+      }),
+    })
   }
 }

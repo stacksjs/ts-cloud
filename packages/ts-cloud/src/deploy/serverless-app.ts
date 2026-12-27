@@ -14,6 +14,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { artifactKey, composeServerlessAppTemplate, laravelServerlessEnvDefaults, packagePhpApp, packageServerlessApp, resolveQueueNames, resolveServerlessAppStackName, resolveServerlessArtifactBucketName, resolveServerlessAssetBucketName, resolveServerlessRuntime } from '@ts-cloud/core'
 import * as cli from '../utils/cli'
+import { ensureBucketRequiresTls } from '../aws/bucket-transport'
 import { CloudFormationClient } from '../aws/cloudformation'
 import { LambdaClient } from '../aws/lambda'
 import { S3Client } from '../aws/s3'
@@ -124,6 +125,24 @@ async function withConflictRetry<T>(fn: () => Promise<T>, attempts = 8): Promise
 }
 
 const RELEASE_KEY = (slug: string, env: string): string => `releases/${slug}/${env}/current.json`
+
+/** The S3 calls the artifact bucket needs, so tests can supply a fake. */
+export type ArtifactBucketApi = Pick<S3Client, 'bucketExists' | 'createBucket' | 'getBucketPolicy' | 'putBucketPolicy'>
+
+/**
+ * The bucket a serverless app's code, release record and command history
+ * live in. The deployer creates it (it is a parameter of the stack, not a
+ * resource in it), so the deployer is what makes it refuse requests made
+ * without TLS: on the deploy that creates it, and on the next deploy of an
+ * app whose bucket predates the rule.
+ */
+export async function ensureArtifactBucket(s3: ArtifactBucketApi, bucket: string, onCreate?: () => void): Promise<void> {
+  if (!(await s3.bucketExists(bucket))) {
+    onCreate?.()
+    await s3.createBucket(bucket)
+  }
+  await ensureBucketRequiresTls(s3, bucket)
+}
 
 async function readRelease(s3: S3Client, bucket: string, slug: string, env: string): Promise<ReleaseRecord | null> {
   try {
@@ -447,10 +466,7 @@ export async function deployServerlessApp(
     }
 
     // Ensure artifact bucket + upload (skip if unchanged).
-    if (!(await s3.bucketExists(artifactBucket))) {
-      cli.step(`Creating artifact bucket ${artifactBucket}`)
-      await s3.createBucket(artifactBucket)
-    }
+    await ensureArtifactBucket(s3, artifactBucket, () => cli.step(`Creating artifact bucket ${artifactBucket}`))
     // headObject resolves to null (not a throw) for a missing key.
     const exists = await s3
       .headObject(artifactBucket, key)
@@ -546,9 +562,7 @@ export async function deployServerlessApp(
 
   // Release state lives in the artifact bucket; ensure it exists (image mode
   // may not have created it above).
-  if (!(await s3.bucketExists(artifactBucket))) {
-    await s3.createBucket(artifactBucket)
-  }
+  await ensureArtifactBucket(s3, artifactBucket)
   const prior = await readRelease(s3, artifactBucket, slug, environment)
   const functionEnv: Record<string, Record<string, string>> = {}
   const primaryQueue = composed.queueNames[0]

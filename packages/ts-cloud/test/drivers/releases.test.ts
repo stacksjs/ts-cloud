@@ -152,7 +152,7 @@ describe('buildGitCheckoutScript', () => {
 })
 
 describe('buildDeployHistoryHeader', () => {
-  it('captures output + records success/failure via an EXIT trap', () => {
+  it('captures output + records success/failure via the exit handler', () => {
     const script = buildDeployHistoryHeader('/var/www/app', {
       releaseId: 'abc123',
       commit: 'abc123',
@@ -161,8 +161,7 @@ describe('buildDeployHistoryHeader', () => {
     // Per-deploy output is teed to a log under the site's .ts-cloud dir.
     expect(script).toContain(`exec > >(tee -a ${deployLogPath('/var/www/app', 'abc123')}) 2>&1`)
     // History line appended on exit, for both success and failure.
-    expect(script).toContain('trap ts_cloud_record_deploy EXIT')
-    expect(script).toContain('TS_CLOUD_RC=$?')
+    expect(script).toContain('trap ts_cloud_on_exit EXIT')
     expect(script).toContain(deployHistoryPath('/var/www/app'))
     expect(script).toContain('branch=main')
     expect(script).toContain('commit=abc123')

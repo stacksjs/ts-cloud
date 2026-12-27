@@ -17,6 +17,8 @@ import { buildMailProvisionScript } from './mail-provision'
 import { buildPantryInstallScript, buildPantryServiceScript, PANTRY_PACKAGES, PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
 import { buildVitessProvisionScript } from './vitess-provision'
 import { buildTypesenseProvisionScript } from './typesense-provision'
+import { buildZigSearchProvisionScript } from './zigsearch-provision'
+import { buildGuardianProvisionScript } from './guardian-provision'
 
 /**
  * Engines whose APP DATABASE is always administered off-box.
@@ -54,22 +56,35 @@ export function isLocalDatabase(database: DatabaseConfig | undefined): boolean {
 }
 
 /**
+ * Runs what follows as the `postgres` OS user when the script runs as root on
+ * a box that has one, and as the current user otherwise.
+ *
+ * A distribution PostgreSQL (Ubuntu's, Debian's) authenticates the local
+ * socket by `peer`: the database role must match the OS user. Run from root,
+ * `psql -U postgres` is refused there, and every admin command failed: an
+ * attached tenant's role and database were never created or updated, its
+ * `createDatabases` was never granted, and the deploy still printed "ready".
+ * As the `postgres` OS user the same command passes `peer`, and on a Pantry
+ * engine, whose socket is `trust`, it connects exactly as before.
+ */
+export const PG_LOCAL_SUPERUSER_PREFIX = '$( [ "$(id -u)" = 0 ] && id -u postgres >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1 && echo runuser -u postgres -- )'
+
+/**
  * Build the connection prefix for a postgres admin command (`psql`/`pg_dump`)
  * run on the box.
  *
- * Pantry grants `trust` on the local unix socket. Password-enforced hosts
- * require SCRAM over TCP loopback, and the `postgres` superuser has no password,
- * so against the co-located engine admin clients MUST use
- * the socket: omit `-h` entirely and the pantry client uses its compiled-in
- * default socket dir, which matches the server's by construction (verified
- * on-box: `psql -U postgres` from root connects passwordless). Against an
- * external/managed host, use TCP with the configured credentials
- * (`PGPASSWORD` inline + `-w`, so a missing password fails fast instead of
- * prompting forever).
+ * Against the co-located engine, admin clients use the local socket as the
+ * `postgres` superuser ({@link PG_LOCAL_SUPERUSER_PREFIX}): Pantry grants
+ * `trust` there, a distribution engine `peer`, and password-enforced hosts
+ * require SCRAM over TCP loopback, where the superuser has no password. So
+ * omit `-h` entirely: the client uses its compiled-in default socket dir,
+ * which matches the server's by construction. Against an external/managed
+ * host, use TCP with the configured credentials (`PGPASSWORD` inline + `-w`,
+ * so a missing password fails fast instead of prompting forever).
  */
 export function pgAdminCommand(database: DatabaseConfig | undefined, tool: 'psql' | 'pg_dump' = 'psql'): string {
   const port = database?.port ?? 5432
-  if (isLocalDatabase(database)) return `${tool} -p ${port} -U postgres`
+  if (isLocalDatabase(database)) return `${PG_LOCAL_SUPERUSER_PREFIX} ${tool} -p ${port} -U postgres`
   const user = database?.username || 'postgres'
   const env = database?.password ? `PGPASSWORD='${database.password.replace(/'/g, `'\\''`)}' ` : ''
   return `${env}${tool} -h ${database!.host} -p ${port} -U ${user} -w`
@@ -90,16 +105,18 @@ interface ServicePlan {
 /**
  * The PostgreSQL and Redis releases a box installs when `managedServices` names
  * none. Unpinned, Pantry would hand each box the newest release it publishes,
- * so a box provisioned later could run a newer major than the ones before it
- * (Pantry already publishes a PostgreSQL 19 build). These are the releases
- * ts-cloud is tested against, with builds for both linux architectures.
+ * so a box provisioned later could run a newer major than the ones before it.
+ * These are the releases ts-cloud is tested against, with builds for both
+ * linux architectures.
  */
-export const DEFAULT_POSTGRES_VERSION = '18.7'
+export const DEFAULT_POSTGRES_VERSION = '19.0'
 export const DEFAULT_REDIS_VERSION = '8.12.0'
+export const DEFAULT_VALKEY_VERSION = '9.2.1'
+export const DEFAULT_DRAGONFLY_VERSION = '2.1'
 
 const EXACT_RELEASE = /^\d+\.\d+(?:\.\d+)?$/
 
-function pinnedRelease(service: 'postgres' | 'redis', spec: ServiceSpec, fallback: string): string {
+function pinnedRelease(service: 'postgres' | 'redis' | 'valkey' | 'dragonfly', spec: ServiceSpec, fallback: string): string {
   const version = typeof spec === 'object' && spec ? spec.version : undefined
   if (version === undefined) return fallback
   if (typeof version !== 'string' || !EXACT_RELEASE.test(version))
@@ -115,6 +132,16 @@ export function managedPostgresVersion(services: ComputeServicesConfig = {}): st
 /** The exact `redis.io` release a config installs. */
 export function managedRedisVersion(services: ComputeServicesConfig = {}): string {
   return pinnedRelease('redis', services.redis, DEFAULT_REDIS_VERSION)
+}
+
+/** The exact `valkey.io` release a config installs. */
+export function managedValkeyVersion(services: ComputeServicesConfig = {}): string {
+  return pinnedRelease('valkey', services.valkey, DEFAULT_VALKEY_VERSION)
+}
+
+/** The exact `dragonflydb.io` release a config installs. */
+export function managedDragonflyVersion(services: ComputeServicesConfig = {}): string {
+  return pinnedRelease('dragonfly', services.dragonfly, DEFAULT_DRAGONFLY_VERSION)
 }
 
 /**
@@ -179,7 +206,13 @@ function planServices(services: ComputeServicesConfig): ServicePlan {
     packages.push(`postgresql.org@${managedPostgresVersion(services)}`)
     names.push('postgres')
   }
-  if (enabled(services.redis)) {
+  if (enabled(services.dragonfly)) {
+    packages.push(`dragonflydb.io@${managedDragonflyVersion(services)}`)
+    names.push('dragonfly')
+  } else if (enabled(services.valkey)) {
+    packages.push(`valkey.io@${managedValkeyVersion(services)}`)
+    names.push('valkey')
+  } else if (enabled(services.redis)) {
     packages.push(`redis.io@${managedRedisVersion(services)}`)
     names.push('redis')
   }
@@ -207,6 +240,60 @@ export function managedServicePackages(services: ComputeServicesConfig = {}): Pa
 }
 
 /**
+ * The client tools of each managed service that ts-cloud links onto the
+ * system PATH: what an app's own commands (`db:backup`, `db:restore-test`)
+ * and an operator's `sudo ./buddy db:restore` run.
+ */
+export const SERVICE_CLIENT_TOOLS: Readonly<Record<string, readonly string[]>> = {
+  postgres: ['psql', 'pg_dump', 'pg_dumpall', 'pg_restore', 'pg_isready'],
+  mysql: ['mysql', 'mysqldump'],
+  mariadb: ['mariadb', 'mariadb-dump', 'mysql', 'mysqldump'],
+  redis: ['redis-cli'],
+  valkey: ['valkey-cli', 'redis-cli'],
+}
+
+/** The Pantry services `services` declares, by the name `pantry start` takes. */
+export function managedServiceNames(services: ComputeServicesConfig = {}): string[] {
+  return planServices(services).services
+}
+
+/**
+ * Link each installed service's client tools into `/usr/local/bin`.
+ *
+ * Pantry puts them only in `<project>/pantry/.bin`, which is on PATH after
+ * `pantry env`. The deploy evaluates that; the app's systemd units
+ * (`/usr/local/bin:/usr/bin:/bin`) and `sudo` (`secure_path`) do not. So on a
+ * box whose Postgres came from Pantry, the scheduled `db:backup` and
+ * `db:restore-test` could not find `pg_dump` or `psql`, and neither could the
+ * restore runbook's `sudo ./buddy db:restore`. Pantry's launchers resolve
+ * their own symlinks, so a link runs the same binary.
+ *
+ * Only these tools are linked: `.bin` also holds general ones (`openssl`,
+ * `tput`) that must not shadow the system's. A file already at the link's
+ * place that is not a link into Pantry (a distribution package's, an
+ * operator's) is left alone.
+ */
+export function buildServiceClientLinksScript(
+  services: readonly string[],
+  options: { binDir?: string, linkDir?: string } = {},
+): string[] {
+  const tools = [...new Set(services.flatMap(service => SERVICE_CLIENT_TOOLS[service] ?? []))]
+  if (tools.length === 0) return []
+  const binDir = options.binDir ?? `${PANTRY_PROJECT_DIR}/pantry/.bin`
+  const linkDir = options.linkDir ?? '/usr/local/bin'
+  return [
+    `mkdir -p ${linkDir}`,
+    `for ts_cloud_tool in ${tools.join(' ')}; do`
+    + ` ts_cloud_src="${binDir}/$ts_cloud_tool"; ts_cloud_dst="${linkDir}/$ts_cloud_tool";`
+    + ` [ -e "$ts_cloud_src" ] || continue;`
+    + ` if [ -L "$ts_cloud_dst" ]; then case "$(readlink "$ts_cloud_dst")" in "${binDir}"/*) ;; *) continue ;; esac;`
+    + ` elif [ -e "$ts_cloud_dst" ]; then continue; fi;`
+    + ` ln -sfn "$ts_cloud_src" "$ts_cloud_dst";`
+    + ' done',
+  ]
+}
+
+/**
  * Build pantry install + enable/start commands for each requested on-box
  * service. Idempotent (pantry install/enable/start are no-ops when satisfied).
  * `options.bindPrivate` is accepted for fleet compatibility; pantry's services
@@ -229,14 +316,19 @@ export function buildServicesProvisionScript(
   // in production and in a preview — see `resolveMailService`.
   const mail = options.mail ? buildMailProvisionScript(options.mail) : []
   const typesense = buildTypesenseProvisionScript(services.typesense, options)
-  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense]
+  const zigSearch = buildZigSearchProvisionScript(services.zigSearch, options)
+  const guardian = buildGuardianProvisionScript(services.guardian)
+  if (plan.packages.length === 0) return [...vitess, ...mail, ...typesense, ...zigSearch, ...guardian]
   return [
     ...(enabled(services.postgres) ? buildPostgresMajorGuardScript(managedPostgresVersion(services)) : []),
     ...buildPantryInstallScript(plan.packages),
     ...buildPantryServiceScript(plan.services),
+    ...buildServiceClientLinksScript(plan.services),
     ...vitess,
     ...mail,
     ...typesense,
+    ...zigSearch,
+    ...guardian,
   ]
 }
 
@@ -320,8 +412,13 @@ export function buildDatabaseSetupScript(
       // (first boot runs initdb, which takes a few seconds) before setup. Probe
       // over the local socket (no -h), same trust path as the setup itself.
       `for i in $(seq 1 30); do pg_isready -p ${pgPort} -q && break; sleep 2; done`,
-      `${pgAdminCommand(database)}${database.requireLocalPasswordAuth ? ' -v ON_ERROR_STOP=1' : ''} <<'TS_CLOUD_PG_EOF'`,
+      // A failed statement fails the step: the role, its password, its
+      // CREATEDB and the database are what the app connects with, so a setup
+      // that half ran must not report the database ready.
+      `${pgAdminCommand(database)} -v ON_ERROR_STOP=1 <<'TS_CLOUD_PG_EOF' || exit 1`,
       ...pgEnsureRole(user, pass),
+      // A restore test creates and drops its own scratch database.
+      ...(database.createDatabases === undefined ? [] : [`ALTER ROLE ${pgIdent(user)} ${database.createDatabases ? 'CREATEDB' : 'NOCREATEDB'};`]),
       `SELECT 'CREATE DATABASE ${pgIdent(name)} OWNER ${pgIdent(user)}' ` +
         `WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = ${pgLit(name)})\\gexec`,
       // Additional users (read-only / extra logins) with their own grants.

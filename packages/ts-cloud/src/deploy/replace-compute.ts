@@ -12,6 +12,12 @@ import { finalizeReplaceDeploy, planReplaceDeploy, resolveReplaceStrategy, rollb
 export interface ReplaceCapableDriver extends CloudDriver {
   replaceDeployTransport: (options: { config: CloudConfig, environment: EnvironmentType, strategy: ResolvedReplaceStrategy, deploy: (target: ComputeTarget) => Promise<void> }) => ReplaceDeployTransport
   readReplaceState: (config: CloudConfig, environment: EnvironmentType) => Promise<ReplaceDeployState | undefined>
+  /**
+   * Why this deploy cannot be a replace deploy yet, or null. Hetzner serves a
+   * replace project on Floating IPs that DNS must point at first, so the deploy
+   * that creates them runs in place.
+   */
+  replaceUnavailableReason?: (config: CloudConfig, environment: EnvironmentType) => Promise<string | null>
 }
 
 export function supportsReplaceDeploy(driver: CloudDriver): driver is ReplaceCapableDriver {
@@ -22,14 +28,21 @@ export function supportsReplaceDeploy(driver: CloudDriver): driver is ReplaceCap
 export function replaceDriverFor(driver: CloudDriver, config: CloudConfig): ReplaceCapableDriver | null {
   if (!resolveReplaceStrategy(config)) return null
   if (!supportsReplaceDeploy(driver))
-    throw new Error(`compute.deployStrategy 'replace' is not available on ${driver.name} yet; deploy in place or use AWS`)
+    throw new Error(`compute.deployStrategy 'replace' is not available on ${driver.name} yet; deploy in place, or use AWS or Hetzner`)
   return driver
 }
 
 const unused = (): never => { throw new Error('a plan or rollback deploys nothing') }
 
+/** Why the driver says this deploy cannot replace yet, or null. */
+export async function replaceUnavailableReason(driver: ReplaceCapableDriver, config: CloudConfig, environment: EnvironmentType): Promise<string | null> {
+  return driver.replaceUnavailableReason ? driver.replaceUnavailableReason(config, environment) : null
+}
+
 /** The steps a replace deploy would take, for `deploy --dry-run`. */
 export async function planComputeReplaceDeploy(driver: ReplaceCapableDriver, config: CloudConfig, environment: EnvironmentType): Promise<string[]> {
+  const notYet = await replaceUnavailableReason(driver, config, environment)
+  if (notYet) return [`deploy in place: ${notYet}`]
   const strategy = resolveReplaceStrategy(config)!
   const transport = driver.replaceDeployTransport({ config, environment, strategy, deploy: unused })
   const previous = await driver.readReplaceState(config, environment)

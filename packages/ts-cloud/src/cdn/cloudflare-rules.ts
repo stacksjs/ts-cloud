@@ -9,12 +9,16 @@
 import type { CloudflareRule } from '../dns/cloudflare'
 
 /**
- * File extensions treated as immutable build output.
+ * File extensions treated as static assets.
  *
- * These are the extensions a bundler fingerprints (`app.4f2a9c.js`), so a given
- * URL's bytes never change and the edge can hold them effectively forever. HTML
- * is deliberately absent: it carries the references to the fingerprinted files,
- * so caching it as long would pin visitors to a stale deploy.
+ * These are the extensions a bundler fingerprints (`app.4f2a9c.js`), but an
+ * extension does not say whether THIS url is fingerprinted: `/favicon.svg`,
+ * `/og-image.png` and `/apple-touch-icon.png` carry the same extensions under
+ * names that never change. So the extension only decides what the edge may
+ * hold, where a deploy's purge can take a stale copy back. How long a browser
+ * keeps one is the origin's call, see `assetBrowserTtl`. HTML is deliberately
+ * absent: it carries the references to the fingerprinted files, so caching it
+ * as long would pin visitors to a stale deploy.
  */
 export const DEFAULT_STATIC_ASSET_EXTENSIONS: readonly string[] = [
   'js', 'mjs', 'cjs', 'css', 'map',
@@ -57,11 +61,23 @@ export interface NegotiatedRequestHeader {
 export interface CloudflareCacheRuleSettings {
   /** Generate cache rules at all. @default true */
   enabled?: boolean
-  /** Extensions treated as immutable, fingerprinted assets. */
+  /** Extensions treated as static assets. */
   assetExtensions?: readonly string[]
   /** Edge TTL for those assets, in seconds. @default 2592000 (30 days) */
   assetEdgeTtl?: number
-  /** Browser TTL for those assets, in seconds. @default 31536000 (1 year) */
+  /**
+   * Browser TTL for those assets, in seconds. Unset, the origin's own
+   * `Cache-Control` reaches the browser as sent.
+   *
+   * The origin is the only party that knows which urls are fingerprinted. stx
+   * and Stacks answer a fingerprinted url with a year and `immutable`, and a
+   * plain one with an hour or less. This used to default to a year for every
+   * matching extension, which replaced that hour: a redesigned favicon or
+   * social image stayed hidden in every returning visitor's browser for a
+   * year, and no purge reaches a browser's cache. Set a number only for an
+   * origin that sends no usable `Cache-Control` and whose asset urls all
+   * change with their content.
+   */
   assetBrowserTtl?: number
   /** Edge TTL for HTML documents, in seconds. `0` bypasses the edge for them entirely. @default 3600 (1 hour) */
   documentEdgeTtl?: number
@@ -189,7 +205,11 @@ export function buildStaticSiteCacheRules(
       action_parameters: {
         cache: true,
         edge_ttl: { mode: 'override_origin', default: settings.assetEdgeTtl ?? 2_592_000 },
-        browser_ttl: { mode: 'override_origin', default: settings.assetBrowserTtl ?? 31_536_000 },
+        // The edge copy is ours to take back (a deploy purges it); a browser's
+        // is not, so the browser lifetime stays whatever the origin said.
+        browser_ttl: settings.assetBrowserTtl === undefined
+          ? { mode: 'respect_origin' }
+          : { mode: 'override_origin', default: settings.assetBrowserTtl },
       },
     })
   }

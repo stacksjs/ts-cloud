@@ -137,6 +137,8 @@ export {
   s3OriginBucket,
   EC2Client,
   S3Client,
+  // TLS-only policy on a bucket a deployer creates itself (stacksjs/stacks#3624)
+  ensureBucketRequiresTls,
   Route53Client,
   Route53DomainsClient,
   ACMClient,
@@ -152,6 +154,8 @@ export {
   SQSClient,
   LambdaClient,
   CloudWatchLogsClient,
+  CloudWatchClient,
+  CloudTrailClient,
   ConnectClient,
   ELBv2Client,
   RDSClient,
@@ -187,6 +191,15 @@ export {
   // AWS End User Messaging, which owns the phone-number inventory. `SmsClient`
   // above sends through SNS and cannot see it.
   SmsVoiceClient,
+  // The account-wide settings no stack owns: the IAM password policy and the
+  // alarm on use of the root user (stacksjs/stacks#3625).
+  planAccountHardening,
+  applyAccountHardening,
+  awsAccountHardeningApi,
+  hardenedPasswordPolicy,
+  PASSWORD_POLICY_BASELINE,
+  ROOT_USAGE_FILTER_PATTERN,
+  ROOT_USAGE_ALARM_NAMES,
 } from './aws'
 
 export type {
@@ -224,6 +237,21 @@ export type {
   S3CopyOptions,
   S3ListOptions,
   S3Object,
+  BucketPolicyApi,
+  AccountHardeningApi,
+  AccountHardeningRegionApi,
+  AccountHardeningOptions,
+  AccountHardeningPlan,
+  AccountHardeningChange,
+  AccountHardeningGap,
+  AccountHardeningResult,
+  RootUsageAlarmNames,
+  CloudTrailTrail,
+  CloudTrailStatus,
+  CloudTrailEventSelectors,
+  LogMetricFilter,
+  LogMetricTransformation,
+  MetricAlarm,
   CertificateDetail,
   Certificate as ELBv2Certificate,
   RekognitionS3Object,
@@ -410,6 +438,7 @@ export {
   generateUbuntuAppCloudInit,
   wrapCloudInitUserData,
   buildHostCleanupScript,
+  buildAttachedHostCleanupDeployScript,
   buildHostCleanupDeployScript,
   buildHostCleanupInstallScript,
   resolveHostCleanupConfig,
@@ -447,6 +476,12 @@ export {
   // move those are still the source.
   buildRpxConfig,
   buildRpxFragmentRefreshScript,
+  // The DNS keys a wildcard certificate renews with, and the root-only file
+  // on the box that holds them. A framework that filters what reaches a
+  // site's `.env` resolves and passes them itself (`dnsCredentials`).
+  resolveWildcardDnsCredentials,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardDnsCredentialsPath,
   // Host-key policy for interactive sessions: checked by default, unlike a deploy.
   buildSshArgsFor,
   INTERACTIVE_SSH_HOST_KEY_POLICY,
@@ -469,6 +504,8 @@ export type {
   SshPreflightFacts,
   SshTransport,
   SshTransportOptions,
+  WildcardDnsCredentials,
+  WildcardDnsProvider,
 } from './drivers'
 export {
   dashboardActions,
@@ -517,6 +554,7 @@ export {
   createRoute53Validator,
 } from './dns'
 export type {
+  CloudflareAllowedServer,
   CloudflareManagedHeaders,
   CloudflareProviderOptions,
   CloudflareRule,
@@ -584,7 +622,56 @@ export type {
 export * from './pages'
 
 // Cloudflare R2: buckets, custom domains and S3 credentials, reconciled on deploy
+export * from './kv'
+export * from './analytics-engine'
 export * from './r2'
 
 // Cloudflare Workers: bundled, uploaded and given custom domains on deploy
 export * from './workers'
+
+// The AWS account side of a project deployed over SSH: buckets, identities,
+// budgets and alarms, converged by `cloud account:apply` and on deploy
+export { AccountApplyError, accountReconcileStatements, applyAwsAccount, awsAccountApi, iamTagValue, hasAccountDeclarations, identityPath, identityPolicy, identityPolicyName, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './drivers/aws/account'
+export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey } from './drivers/aws/account'
+
+// Verifying SNS messages an app's HTTPS endpoint receives (alarms, budgets)
+export { clearSnsCertificateCache, confirmSnsSubscription, isSnsUrl, parseSnsMessage, SnsMessageError, snsStringToSign, verifySnsMessage } from './aws/sns-message'
+export type { SnsMessage, SnsMessageType, VerifySnsMessageOptions } from './aws/sns-message'
+
+// Google Cloud (GCP) native clients, unified multi-cloud monitoring, object storage adapter, and CDN purge
+export * from './gcp'
+export * from './monitoring'
+export * from './object-storage'
+export * from './cdn'
+
+// zig-search optimized node provisioning, multi-cloud BYOC cluster lifecycle, kernel/NVMe tuning & IAM
+export {
+  ZIG_SEARCH_CLOUD_CATALOG,
+  ZIG_SEARCH_DEFAULT_DATA_DIR,
+  ZIG_SEARCH_OWNER_FILE,
+  ZIG_SEARCH_SYSCTL_PROFILE,
+  buildZigSearchBackupScript,
+  buildZigSearchEnv,
+  buildZigSearchFirewallScript,
+  buildZigSearchKernelTuningScript,
+  buildZigSearchProvisionScript,
+  buildZigSearchProxyScript,
+  buildZigSearchReplicaSyncScript,
+  generateZigSearchIamPolicy,
+  planZigSearchCluster,
+  resolveZigSearch,
+  resolveZigSearchBackupTarget,
+} from './drivers/shared/zigsearch-provision'
+export type {
+  ResolvedZigSearch,
+  ZigSearchCloudProvider,
+  ZigSearchClusterNodePlan,
+  ZigSearchClusterPlan,
+  ZigSearchClusterSize,
+  ZigSearchClusterSpec,
+  ZigSearchConsensusMode,
+  ZigSearchIamPolicy,
+  ZigSearchProviderCatalog,
+  ZigSearchProviderInstanceProfile,
+  ZigSearchProvisionOptions,
+} from './drivers/shared/zigsearch-provision'

@@ -94,6 +94,51 @@ export async function removeStaleServerAddressRecords(
 }
 
 /**
+ * The AAAA records of a hostname that is about to move to a box without a
+ * published IPv6 address. Call this BEFORE writing the new A record.
+ *
+ * Skipping the AAAA pass for such a box used to leave the previous server's
+ * AAAA in place, so visitors and proxies that prefer IPv6 kept reaching the
+ * old machine after a move that otherwise looked complete.
+ *
+ * Only a move counts: the name has A records and none is `ipv4`. A driver may
+ * simply not know the address of a dual-stack box, so an AAAA beside an
+ * unchanged A record is left alone.
+ */
+export async function ipv6RecordsLeftByMove(
+  provider: DnsProvider,
+  zone: string,
+  hostname: string,
+  ipv4: string,
+): Promise<DnsRecordResult[]> {
+  if (typeof provider?.listRecords !== 'function') return []
+  const listed = await provider.listRecords(zone)
+  if (!listed?.success || !Array.isArray(listed.records)) return []
+
+  const own = listed.records.filter(record => matchesHostname(record, zone, hostname))
+  const current = own.filter(record => record.type === 'A')
+  if (current.length === 0 || current.some(record => record.content === ipv4)) return []
+  return own.filter(record => record.type === 'AAAA')
+}
+
+/** Delete the records {@link ipv6RecordsLeftByMove} found, once the new A record is in place. */
+export async function removeIpv6LeftByMove(
+  provider: DnsProvider,
+  zone: string,
+  hostname: string,
+  records: DnsRecordResult[],
+): Promise<string[]> {
+  const messages: string[] = []
+  for (const record of records) {
+    const result = await provider.deleteRecord(zone, record)
+    messages.push(result.success
+      ? `${hostname} moved to a server without IPv6: removed the previous server's AAAA ${record.content}`
+      : `${hostname} moved, but its AAAA ${record.content} still points at the previous server and could not be removed: ${result.message || 'unknown provider error'}`)
+  }
+  return messages
+}
+
+/**
  * Delete every A and AAAA record for exactly one hostname, as when a preview
  * environment is removed. Records for any other name - the apex, a sibling,
  * a host the hostname is a prefix of - are left alone, matched the same way
@@ -119,6 +164,49 @@ export async function removeAddressRecords(
       removed.push(record)
     else
       warnings.push(`could not remove ${record.type} ${hostname} ${record.content}: ${result.message || 'unknown provider error'}`)
+  }
+  return { removed, warnings }
+}
+
+/**
+ * Targets registrars point a freshly bought domain at until it is used.
+ * Porkbun ships every new zone with an apex `ALIAS` and a wildcard `CNAME` to
+ * `pixie.porkbun.com` (older zones: `uixie.porkbun.com`), which serve its
+ * parking page.
+ */
+export const REGISTRAR_PARKING_TARGETS: ReadonlySet<string> = new Set(['pixie.porkbun.com', 'uixie.porkbun.com'])
+
+/** Whether a record is a registrar's parking placeholder rather than something the owner set up. */
+export function isParkingRecord(record: DnsRecordResult): boolean {
+  if (record.type !== 'CNAME' && record.type !== 'ALIAS') return false
+  return REGISTRAR_PARKING_TARGETS.has(normalizeName(String(record.content ?? '')))
+}
+
+/**
+ * Delete the registrar's parking records from a zone a deploy now serves.
+ *
+ * Left in place they do real harm: the apex `ALIAS` blocks the A record the
+ * box needs, and the wildcard `CNAME` answers for every hostname the deploy
+ * did not declare, so a typo or a not-yet-routed subdomain shows the
+ * registrar's parking page (on a certificate that does not match) instead of
+ * failing to resolve. Only records whose target is a known parking host are
+ * touched; a CNAME the owner pointed anywhere else stays.
+ */
+export async function removeParkingRecords(
+  provider: DnsProvider,
+  zone: string,
+): Promise<{ removed: DnsRecordResult[], warnings: string[] }> {
+  if (typeof provider?.listRecords !== 'function') return { removed: [], warnings: [] }
+  const listed = await provider.listRecords(zone)
+  if (!listed?.success || !Array.isArray(listed.records))
+    return { removed: [], warnings: [`could not list records for ${zone}: ${listed?.message || 'unknown provider error'}`] }
+
+  const removed: DnsRecordResult[] = []
+  const warnings: string[] = []
+  for (const record of listed.records.filter(isParkingRecord)) {
+    const result = await provider.deleteRecord(zone, record)
+    if (result.success) removed.push(record)
+    else warnings.push(`could not remove parking ${record.type} ${record.name} → ${record.content}: ${result.message || 'unknown provider error'}`)
   }
   return { removed, warnings }
 }
@@ -170,6 +258,8 @@ export interface AddressRecordReport {
   published: Array<{ fqdn: string; type: 'A' | 'AAAA'; content: string }>
   /** Anything the caller should surface: failed writes, unverified writes, stale-record cleanup problems. */
   warnings: string[]
+  /** Registrar parking records (ALIAS/CNAME to a parking host) deleted from the zone first. */
+  removedParking?: DnsRecordResult[]
 }
 
 interface ReconcileAddressRecordsOptions {
@@ -200,6 +290,15 @@ export async function reconcileAddressRecords(
   const families: Array<{ type: 'A' | 'AAAA'; content: string }> = [{ type: 'A', content: ipv4 }]
   if (ipv6 && hostAcceptsIpv6(fqdn)) families.push({ type: 'AAAA', content: ipv6 })
 
+  // Before any write: an apex parking ALIAS would otherwise make the A record
+  // a conflict, and the parking wildcard would keep answering for undeclared
+  // hosts. Idempotent, so running it once per hostname costs one listing.
+  const parking = await removeParkingRecords(provider, zone)
+  report.removedParking = parking.removed
+  report.warnings.push(...parking.warnings.map(warning => `${zone} parking cleanup: ${warning}`))
+
+  const leftIpv6 = families.length === 1 ? await ipv6RecordsLeftByMove(provider, zone, fqdn, ipv4) : []
+
   for (const { type, content } of families) {
     const result = await provider.upsertRecord(zone, { name: fqdn, type, content, ttl })
     if (result?.success === false) {
@@ -215,7 +314,10 @@ export async function reconcileAddressRecords(
       ),
     )
 
-    if (await verifyAddressRecord(provider, zone, fqdn, content, type)) report.published.push({ fqdn, type, content })
+    if (await verifyAddressRecord(provider, zone, fqdn, content, type)) {
+      report.published.push({ fqdn, type, content })
+      if (type === 'A') report.warnings.push(...await removeIpv6LeftByMove(provider, zone, fqdn, leftIpv6))
+    }
     else
       report.warnings.push(
         `${fqdn} → ${content} reported success at ${provider.name} but no matching ${type} record exists — create it manually: ${type} ${fqdn} → ${content}`,

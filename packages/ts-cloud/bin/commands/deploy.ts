@@ -30,7 +30,7 @@ import { reconcileCloudflareCdn, resolveCloudflareCdnPlan } from '../../src/cdn'
 import { reconcileR2Buckets } from '../../src/r2'
 import { reconcileCloudflareWorkers } from '../../src/workers'
 import { createCloudDriver } from '../../src/drivers'
-import { finalizeComputeReplace, planComputeReplaceDeploy, replaceDriverFor, rollbackComputeReplace, runComputeReplaceDeploy, supportsReplaceDeploy } from '../../src/deploy/replace-compute'
+import { finalizeComputeReplace, planComputeReplaceDeploy, replaceDriverFor, replaceUnavailableReason, rollbackComputeReplace, runComputeReplaceDeploy, supportsReplaceDeploy } from '../../src/deploy/replace-compute'
 import type { CloudDriver } from '@ts-cloud/core'
 import { deployAllComputeSites, renewRpxCertificates } from '../../src/drivers/shared/compute-deploy'
 import { InfrastructureGenerator } from '../../src/generators/infrastructure'
@@ -760,9 +760,12 @@ export function registerDeployCommands(app: CLI): void {
             const serving = replaceDriver
               ? await driver.findComputeTargets({ slug: config.project.slug, environment, role: 'app', region, stackName: resolveProjectStackName(config, environment) })
               : []
+            // The driver may need one in-place deploy first (Hetzner: the Floating IPs DNS points at).
+            const notYet = replaceDriver && serving.length > 0 ? await replaceUnavailableReason(replaceDriver, config, environment) : null
+            if (notYet) cli.info(`Replace deploy: ${notYet}`)
             let outputs: Awaited<ReturnType<NonNullable<typeof driver.provisionComputeInfrastructure>>>
             let ok: boolean
-            if (replaceDriver && serving.length > 0) {
+            if (replaceDriver && serving.length > 0 && !notYet) {
               cli.step(`Replace deploy: launching a replacement for ${serving[0]!.id}...`)
               const replaced = await runComputeReplaceDeploy({
                 driver: replaceDriver,
@@ -2543,13 +2546,14 @@ async function reconcileServerDns(
     // The zone is the registrable apex (config `dns.domain` wins; otherwise the
     // last two labels — good enough for `sub.example.com`).
     const zone =
-      configuredZone && domain.endsWith(configuredZone) ? configuredZone : domain.split('.').slice(-2).join('.')
+      configuredZone && (domain === configuredZone || domain.endsWith(`.${configuredZone}`)) ? configuredZone : domain.split('.').slice(-2).join('.')
     try {
       // Shared with the framework's deploy path so the upsert / stale-cleanup /
       // verify rules — and the IPv4-vs-IPv6 split — live in exactly one place.
       // Writing only A records here left a dual-stack box with stale AAAA
       // records that dual-stack clients prefer, sending them to a dead address.
       const report = await reconcileAddressRecords({ provider: dnsProvider, zone, fqdn: domain, ipv4: appPublicIp, ipv6 })
+      for (const record of report.removedParking ?? []) cli.info(`  − removed parking ${record.type} ${record.name} → ${record.content}`)
       for (const record of report.published) cli.success(`  ✓ ${record.fqdn} ${record.type} → ${record.content}`)
       for (const warning of report.warnings) cli.warn(`  ⚠ ${domain}: ${warning}`)
     } catch (error) {

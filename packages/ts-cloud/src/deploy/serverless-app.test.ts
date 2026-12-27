@@ -1,6 +1,6 @@
-import type { ResolvedContext } from './serverless-app'
+import type { ArtifactBucketApi, ResolvedContext } from './serverless-app'
 import { describe, expect, it } from 'bun:test'
-import { assertEnvWithinLimit, buildFunctionEnv, infraEnvFromOutputs, resolveSecrets } from './serverless-app'
+import { assertEnvWithinLimit, buildFunctionEnv, ensureArtifactBucket, infraEnvFromOutputs, resolveSecrets } from './serverless-app'
 
 const ctx: ResolvedContext = {
   app: { kind: 'node', entry: 'a.ts', env: { APP_NAME: 'demo' } },
@@ -99,5 +99,53 @@ describe('resolveSecrets', () => {
 
   it('returns an empty map when no secrets are configured', async () => {
     expect(await resolveSecrets({ kind: 'node', entry: 'a.ts' }, 'us-east-1')).toEqual({})
+  })
+})
+
+describe('ensureArtifactBucket (stacksjs/stacks#3624)', () => {
+  const deny = {
+    Sid: 'DenyInsecureTransport',
+    Effect: 'Deny',
+    Principal: '*',
+    Action: 's3:*',
+    Resource: ['arn:aws:s3:::demo-production-artifacts', 'arn:aws:s3:::demo-production-artifacts/*'],
+    Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+  }
+
+  /** An S3 with at most one bucket, recording each call. Nothing here reaches AWS. */
+  function fakeS3(state: { exists: boolean, policy?: object }) {
+    const calls: string[] = []
+    const puts: Array<[string, unknown]> = []
+    const s3: ArtifactBucketApi = {
+      bucketExists: async () => { calls.push('bucketExists'); return state.exists },
+      createBucket: async () => { calls.push('createBucket'); state.exists = true },
+      getBucketPolicy: async () => { calls.push('getBucketPolicy'); return state.policy ?? null },
+      putBucketPolicy: async (bucket, policy) => { calls.push('putBucketPolicy'); puts.push([bucket, policy]) },
+    }
+    return { s3, calls, puts }
+  }
+
+  it('creates a missing bucket, says so, and makes it refuse requests without TLS', async () => {
+    const { s3, calls, puts } = fakeS3({ exists: false })
+    const said: string[] = []
+    await ensureArtifactBucket(s3, 'demo-production-artifacts', () => said.push('creating'))
+    expect(calls).toEqual(['bucketExists', 'createBucket', 'getBucketPolicy', 'putBucketPolicy'])
+    expect(said).toEqual(['creating'])
+    expect(puts).toEqual([['demo-production-artifacts', { Version: '2012-10-17', Statement: [deny] }]])
+  })
+
+  it('brings a bucket from before the rule up to it, without creating anything', async () => {
+    const { s3, calls, puts } = fakeS3({ exists: true })
+    const said: string[] = []
+    await ensureArtifactBucket(s3, 'demo-production-artifacts', () => said.push('creating'))
+    expect(calls).toEqual(['bucketExists', 'getBucketPolicy', 'putBucketPolicy'])
+    expect(said).toEqual([])
+    expect(puts).toEqual([['demo-production-artifacts', { Version: '2012-10-17', Statement: [deny] }]])
+  })
+
+  it('writes nothing to a bucket that already refuses them', async () => {
+    const { s3, calls } = fakeS3({ exists: true, policy: { Version: '2012-10-17', Statement: [deny] } })
+    await ensureArtifactBucket(s3, 'demo-production-artifacts')
+    expect(calls).toEqual(['bucketExists', 'getBucketPolicy'])
   })
 })

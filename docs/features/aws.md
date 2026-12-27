@@ -56,6 +56,8 @@ infrastructure: {
 }
 ```
 
+A server's role reaches the app's own buckets, mail domain and parameters, and `compute.permissions` widens it. See [AWS hardening](/features/aws-hardening).
+
 #### Graviton (arm64) and managed services
 
 A Graviton instance type (`m7g.xlarge`, `t4g.small`, ...) boots the arm64
@@ -137,6 +139,8 @@ infrastructure: {
 }
 ```
 
+Every bucket refuses requests made without TLS. `encryption: 'kms'`, `retain` and `policy` are described in [AWS hardening](/features/aws-hardening).
+
 ### Databases (RDS / DynamoDB)
 
 Single-database shorthand (Forge-style) wires `DATABASE_URL` into the app:
@@ -152,14 +156,15 @@ Named databases with explicit settings:
 ```typescript
 infrastructure: {
   databases: {
-    primary: {
-      type: 'rds',
-      engine: 'postgres',
-      instanceType: 'db.t3.micro',
+    main: {
+      engine: 'postgres', // or 'mysql', or 'dynamodb' for a table
+      instanceClass: 'db.t3.micro',
     },
   },
 }
 ```
+
+A Postgres or MySQL database gets a master password generated in AWS Secrets Manager, which is never written into the config or the template, and it is private, encrypted and backed up: see [AWS hardening](/features/aws-hardening#databases).
 
 ### Cache (ElastiCache)
 

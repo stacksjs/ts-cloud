@@ -20,6 +20,7 @@
  */
 import type { SiteConfig } from '@ts-cloud/core'
 import type { RollbackBackground } from './releases'
+import { SELECTED_RELEASE_ID } from './releases'
 import { buildClearAutoMemoryHigh } from './deploy-script'
 import { memorySwapMaxDirective } from './memory-swap'
 import { runtimeIsolationDirectives, runtimeIsolationUser } from './runtime-isolation'
@@ -71,18 +72,25 @@ export function backgroundRecipeDirectory(slug: string, siteName: string): strin
   return `/etc/ts-cloud/background/${slug}/${siteName}`
 }
 
-/** Keep root-executed recipes outside the application-owned release tree. */
-export function buildRecordBackgroundRecipe(options: SiteServicesOptions & { appBase: string; releaseId: string }): string[] {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(options.releaseId)) throw new Error('Invalid background release ID')
+/** Stands for the release id inside a recipe until the box, which chooses it, writes the file. */
+const RECIPE_RELEASE_ID = 'TS_CLOUD_SELECTED_RELEASE'
+
+/**
+ * Keep root-executed recipes outside the application-owned release tree.
+ *
+ * Runs after `buildSelectRelease`: the recipe is named after, and points at,
+ * the folder this deploy really went into.
+ */
+export function buildRecordBackgroundRecipe(options: Omit<SiteServicesOptions, 'releaseId'> & { appBase: string }): string[] {
   const directory = backgroundRecipeDirectory(options.slug, options.siteName)
-  const file = `${directory}/${options.releaseId}.sh`
-  const body = ['#!/bin/bash', `# background-services: ${siteHasServices(options.site) ? 'yes' : 'no'}`, 'set -euo pipefail', ...buildSiteServicesScript(options, { verifyStartup: true })]
+  const file = `${directory}/${SELECTED_RELEASE_ID}.sh`
+  const body = ['#!/bin/bash', `# background-services: ${siteHasServices(options.site) ? 'yes' : 'no'}`, 'set -euo pipefail', ...buildSiteServicesScript({ ...options, releaseId: RECIPE_RELEASE_ID }, { verifyStartup: true })]
   let delimiter = 'TS_CLOUD_BACKGROUND_RECIPE_EOF'
   while (body.join('\n').split('\n').includes(delimiter)) delimiter += '_'
   return [
     `install -d -m 0700 ${directory}`,
     `TS_CLOUD_BG_TMP=$(mktemp ${directory}/.recipe.XXXXXX)`,
-    `cat > "$TS_CLOUD_BG_TMP" <<'${delimiter}'`,
+    `sed "s|${RECIPE_RELEASE_ID}|${SELECTED_RELEASE_ID}|g" > "$TS_CLOUD_BG_TMP" <<'${delimiter}'`,
     ...body,
     delimiter,
     `mv -Tf "$TS_CLOUD_BG_TMP" ${file}`,
@@ -171,6 +179,19 @@ function systemdUnit(opts: {
   return `${lines.join('\n')}\n`
 }
 
+/**
+ * A declared limit outranks a hand-set `systemctl set-property` one, which
+ * would otherwise outrank the unit file forever. These units have no auto
+ * drop-in to clear: their default is in the unit.
+ */
+function declaredLimitsWin(unit: string, limits: { memoryHigh?: string, memoryMax?: string }): string[] {
+  return buildClearAutoMemoryHigh(`${unit}.service`, {
+    auto: false,
+    high: Boolean(limits.memoryHigh),
+    max: Boolean(limits.memoryMax),
+  })
+}
+
 /** Emit the shell that writes + (re)starts a systemd unit. */
 function writeUnitScript(name: string, body: string): string[] {
   return [
@@ -189,7 +210,8 @@ export function schedulerCronPath(slug: string, siteName: string): string {
  * Build the full reconcile script: (re)write desired queue/daemon units +
  * scheduler cron, prune stale units for this site, and reload systemd.
  */
-export function buildSiteServicesScript(options: SiteServicesOptions, { verifyStartup = false }: { verifyStartup?: boolean } = {}): string[] {
+export function buildSiteServicesScript(options: SiteServicesOptions, settings: { verifyStartup?: boolean } = {}): string[] {
+  const verifyStartup = settings.verifyStartup ?? false
   const isolatedUser = options.site.isolation && !['laravel', 'php', 'statamic', 'wordpress'].includes(options.site.type || '')
     ? runtimeIsolationUser(options.slug) : undefined
   const { slug, siteName, site } = options
@@ -228,8 +250,12 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
             isolatedUser,
             isolationRoot: base, isolationSlug: slug,
             stopWaitSecs: worker.stopWaitSecs ?? 90,
+            memoryHigh: worker.memoryHigh,
+            memoryMax: worker.memoryMax,
+            memorySwapMax: worker.memorySwapMax,
           }),
         ),
+        ...declaredLimitsWin(name, worker),
       )
     }
   })
@@ -263,8 +289,12 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
             user: daemon.user,
             isolatedUser,
             isolationRoot: base, isolationSlug: slug,
+            memoryHigh: daemon.memoryHigh,
+            memoryMax: daemon.memoryMax,
+            memorySwapMax: daemon.memorySwapMax,
           }),
         ),
+        ...declaredLimitsWin(name, daemon),
       )
     }
   })
@@ -295,13 +325,7 @@ export function buildSiteServicesScript(options: SiteServicesOptions, { verifySt
           memorySwapMax: limits.memorySwapMax,
         }),
       ),
-      // A declared limit outranks a hand-set `systemctl set-property` one.
-      // This unit has no auto drop-in to clear: its default is in the unit.
-      ...buildClearAutoMemoryHigh(`${schedulerUnit}.service`, {
-        auto: false,
-        high: Boolean(limits.memoryHigh),
-        max: Boolean(limits.memoryMax),
-      }),
+      ...declaredLimitsWin(schedulerUnit, limits),
     )
   }
 

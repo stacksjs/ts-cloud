@@ -18,7 +18,7 @@ export const UFW_BASE_PORTS: readonly number[] = [80, 443]
  * the exact desired set. This prevents a removed app port from remaining
  * publicly reachable forever.
  */
-export function buildUfwScript(firewall: ComputeFirewallConfig = {}): string[] {
+export function buildUfwScript(firewall: ComputeFirewallConfig = {}, udpPorts: number[] = []): string[] {
   if (firewall.enabled === false) return []
 
   const ports = [...new Set([...UFW_BASE_PORTS, ...(firewall.allowedPorts || [])])]
@@ -37,6 +37,9 @@ export function buildUfwScript(firewall: ComputeFirewallConfig = {}): string[] {
     'ufw allow OpenSSH',
   ]
   for (const port of ports) lines.push(`ufw allow ${port}/tcp`)
+  // UDP only for what ts-cloud runs itself: the private link's tunnel (environments.<env>.link).
+  for (const port of [...new Set(udpPorts)].filter(p => Number.isInteger(p) && p >= 1 && p <= 65535).sort((a, b) => a - b))
+    lines.push(`ufw allow ${port}/udp`)
   lines.push('ufw --force enable')
   return lines
 }

@@ -396,22 +396,28 @@ export class AWSClient {
         headers: {
           'X-aws-ec2-metadata-token-ttl-seconds': '21600',
         },
+        signal: AbortSignal.timeout(2000),
       })
+      if (!tokenResponse.ok) throw new Error(`IMDSv2 token failed (${tokenResponse.status})`)
       const token = await tokenResponse.text()
 
       // Get IAM role name
       const roleResponse = await fetch('http://169.254.169.254/latest/meta-data/iam/security-credentials/', {
         headers: { 'X-aws-ec2-metadata-token': token },
+        signal: AbortSignal.timeout(2000),
       })
-      const roleName = await roleResponse.text()
+      if (!roleResponse.ok) throw new Error(`IMDSv2 role failed (${roleResponse.status})`)
+      const roleName = (await roleResponse.text()).trim()
 
       // Get credentials for the role
       const credsResponse = await fetch(
-        `http://169.254.169.254/latest/meta-data/iam/security-credentials/${roleName}`,
+        `http://169.254.169.254/latest/meta-data/iam/security-credentials/${encodeURIComponent(roleName)}`,
         {
           headers: { 'X-aws-ec2-metadata-token': token },
+          signal: AbortSignal.timeout(2000),
         },
       )
+      if (!credsResponse.ok) throw new Error(`IMDSv2 credentials failed (${credsResponse.status})`)
       const credsData = (await credsResponse.json()) as {
         AccessKeyId: string
         SecretAccessKey: string
@@ -433,10 +439,12 @@ export class AWSClient {
       }
 
       return credentials
-    } catch (error) {
-      throw new Error(
+    } catch {
+      const err = new Error(
         'AWS credentials not found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables, or run on an EC2 instance with an IAM role.',
-      )
+      ) as AWSError
+      err.code = 'CredentialsMissing'
+      throw err
     }
   }
 
@@ -620,11 +628,22 @@ export class AWSClient {
       host = `${service}.${region}.amazonaws.com`
     }
 
-    let url = `${protocol}://${host}${path}`
+    const mergedParams: Record<string, string> = { ...(queryParams || {}) }
+    let cleanPath = path
+    const qIndex = cleanPath.indexOf('?')
+    if (qIndex >= 0) {
+      const embedded = new URLSearchParams(cleanPath.slice(qIndex + 1))
+      cleanPath = cleanPath.slice(0, qIndex)
+      embedded.forEach((value, key) => {
+        if (!(key in mergedParams)) mergedParams[key] = value
+      })
+    }
 
-    if (queryParams && Object.keys(queryParams).length > 0) {
-      const queryString = Object.keys(queryParams)
-        .map((k) => `${this.uriEncode(k)}=${this.uriEncode(queryParams[k])}`)
+    let url = `${protocol}://${host}${cleanPath}`
+
+    if (Object.keys(mergedParams).length > 0) {
+      const queryString = Object.keys(mergedParams)
+        .map((k) => `${this.uriEncode(k)}=${this.uriEncode(mergedParams[k])}`)
         .join('&')
       url += `?${queryString}`
     }
@@ -636,10 +655,19 @@ export class AWSClient {
    * Sign the request using AWS Signature Version 4
    */
   private signRequest(options: AWSRequestOptions, credentials: AWSCredentials): Record<string, string> {
-    const { service, region, method, queryParams, body } = options
+    const { service, region, method, body } = options
     // `path` may be rewritten for S3-compatible path-style addressing; the
     // rewritten value becomes the SigV4 canonical URI (see canonicalUri below).
     let { path } = options
+    const queryParams: Record<string, string> = { ...(options.queryParams || {}) }
+    const qIndex = path.indexOf('?')
+    if (qIndex >= 0) {
+      const embedded = new URLSearchParams(path.slice(qIndex + 1))
+      path = path.slice(0, qIndex)
+      embedded.forEach((value, key) => {
+        if (!(key in queryParams)) queryParams[key] = value
+      })
+    }
 
     const now = new Date()
     const amzDate = this.getAmzDate(now)
@@ -705,19 +733,23 @@ export class AWSClient {
     headers['x-amz-content-sha256'] = payloadHash
 
     const canonicalUri = canonicalUriFor(service, path)
-    const canonicalQueryString = queryParams
+    const canonicalQueryString = Object.keys(queryParams).length > 0
       ? Object.keys(queryParams)
-          .sort()
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
           .map((k) => `${this.uriEncode(k)}=${this.uriEncode(queryParams[k])}`)
           .join('&')
       : ''
 
-    // Sort headers by lowercase key name (AWS SigV4 requirement)
-    const sortedHeaderKeys = Object.keys(headers).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+    // Normalize and deduplicate headers by lowercase key name, then sort in ASCII code-point order (AWS SigV4 requirement)
+    const normalizedHeaders = new Map<string, string>()
+    for (const [key, value] of Object.entries(headers)) {
+      normalizedHeaders.set(key.toLowerCase(), value.trim().replace(/\s+/g, ' '))
+    }
+    const sortedHeaderKeys = Array.from(normalizedHeaders.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 
-    const canonicalHeaders = sortedHeaderKeys.map((key) => `${key.toLowerCase()}:${headers[key].trim()}\n`).join('')
+    const canonicalHeaders = sortedHeaderKeys.map((key) => `${key}:${normalizedHeaders.get(key)}\n`).join('')
 
-    const signedHeaders = sortedHeaderKeys.map((key) => key.toLowerCase()).join(';')
+    const signedHeaders = sortedHeaderKeys.join(';')
 
     const canonicalRequest = [
       method,
@@ -731,11 +763,12 @@ export class AWSClient {
     // Create string to sign
     const algorithm = 'AWS4-HMAC-SHA256'
     const signingService = signingNameFor(service)
-    const credentialScope = `${dateStamp}/${region}/${signingService}/aws4_request`
+    const signingRegion = ['iam', 'cloudfront', 'route53', 'route53domains', 'budgets'].includes(service) ? 'us-east-1' : region
+    const credentialScope = `${dateStamp}/${signingRegion}/${signingService}/aws4_request`
     const stringToSign = [algorithm, amzDate, credentialScope, this.sha256(canonicalRequest)].join('\n')
 
     // Calculate signature
-    const signingKey = this.getSignatureKey(credentials.secretAccessKey, dateStamp, region, signingService)
+    const signingKey = this.getSignatureKey(credentials.secretAccessKey, dateStamp, signingRegion, signingService)
     const signature = this.hmac(signingKey, stringToSign)
 
     // Build authorization header
@@ -839,7 +872,7 @@ export class AWSClient {
     error.requestId = headers.get('x-amzn-requestid') || headers.get('x-amz-request-id') || undefined
 
     // Try to parse XML error
-    if (responseText.startsWith('<')) {
+    if (responseText.trimStart().startsWith('<')) {
       try {
         const parsed = coerceXmlValues(this.xmlParser.parse(responseText))
 
@@ -940,9 +973,8 @@ export class AWSClient {
    * Determine if an error should be retried
    */
   private shouldRetry(error: any): boolean {
-    // A credential_process that failed or hung already spent its own budget;
-    // running it again three times would only multiply a 30 second wait.
-    if (error?.code === 'CredentialProcessError') {
+    // A credential_process that failed or missing credentials must not multiply waits.
+    if (error?.code === 'CredentialProcessError' || error?.code === 'CredentialsMissing') {
       return false
     }
 
@@ -951,8 +983,9 @@ export class AWSClient {
       return true
     }
 
-    // Check by error code
-    if (error.code && this.isRetryableError(error.code)) {
+    // Check by error code (strip JSON protocol namespace prefix like com.amazonaws.xyz#ThrottlingException)
+    const normalizedCode = typeof error.code === 'string' ? error.code.split('#').pop()! : ''
+    if (normalizedCode && this.isRetryableError(normalizedCode)) {
       return true
     }
 

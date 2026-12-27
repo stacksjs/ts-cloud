@@ -126,7 +126,8 @@ project's sites, and adds its own additive rpx `sites.d/<slug>.json` fragment pl
 DNS. It never touches the owner's box lifecycle, firewall, or other tenants: the
 owner provisions and manages the shared box, attachers only deploy onto it.
 The box owner also controls `compute.hostCleanup`, including its deploy-time
-run and timer.
+run and timer. On a box where no owner has installed or turned off the cleanup,
+an attached deploy installs the default one and runs it, until the owner deploys.
 
 ### It widens what your CI credential can reach
 
@@ -355,7 +356,8 @@ sites: {
 
 Reach for it when the service needs something ts-cloud's generated unit cannot
 express. The case it was built for is a package registry whose unit carries
-`Requires=clamav-daemon.service` and hard memory and task caps: routing it with
+`Requires=ts-cloud-zavd.service` (or `clamav-daemon.service` on boxes not yet
+migrated to Guardian) and hard memory and task caps: routing it with
 `start` + `port` would have handed ts-cloud the unit and silently dropped that
 hardening, while leaving it out of `sites` entirely meant the host never made it
 into the gateway's certificate set.
@@ -530,6 +532,41 @@ configured stop timeout bounds worker draining. The configured release
 retention count still applies after reconciliation. A refused stop or disable stops the deploy
 before unit-file removal and this pruning step.
 
+### Memory ceilings for background units
+
+Every scheduler, queue worker and daemon unit gets a soft memory ceiling,
+`MemoryHigh=2G`, unless it declares its own. The default is sized for a process
+nobody has measured. Once you know what one needs, declare it, so a shared host
+is not committed many times over by ceilings far above what runs under them:
+
+```typescript
+sites: {
+  main: {
+    scheduler: { memoryHigh: '512M', memoryMax: '1G' },
+    queues: [{ queue: 'emails,default', memoryHigh: '384M', memoryMax: '768M' }],
+    daemons: [{ name: 'ingest', command: 'bun ingest.ts', memoryHigh: '256M' }],
+  },
+}
+```
+
+A queue worker's `memory` is a different limit, in megabytes: the worker
+finishes its job and restarts once it uses more than that. Set it below
+`memoryHigh`, so a worker that grows slowly is replaced before the kernel
+slows it down. A Stacks app needs Stacks 0.75.891 or later for it.
+
+Each queue process and each daemon process gets the declared values in its own
+unit. A declared value also clears a hand-set `systemctl set-property` override
+for that limit, which would otherwise outrank the unit file.
+
+Every deploy prints what the box has been promised, and names the units
+holding the most:
+
+```text
+[ts-cloud] memory commitment: 62730M declared against 31486M RAM (199%). Largest: ts-cloud-typesense 7500M, reviewos-runner 4096M, reportshq-api 3935M, reportshq-main 3935M, analyticshq-main-queue-0 2048M.
+```
+
+Past 100% is normal for soft ceilings. Past 300% the line becomes a warning.
+
 ### Liveness probe
 
 Every server-app site with a `port` gets a systemd timer,
@@ -685,8 +722,14 @@ What provisioning does on the box (idempotent, re-runnable):
    gateway on `:80`/`:443`.
 
 On every subsequent `buddy deploy`, after shipping the sites, ts-cloud
-regenerates the route config and restarts the gateway — so new
-server-app/server-static sites appear automatically. Leaving `proxy` unset
+regenerates the route config and has the running gateway take it, so new
+server-app/server-static sites appear automatically. The gateway swaps its
+routes without closing its listeners, so other sites on the box are not
+interrupted. It restarts only for what a running process cannot change: a new
+or renewed certificate, a different gateway runtime or service setting, or an
+installed rpx that predates live reloads. If the gateway refuses the new routes,
+the deploy fails, the previous routes are put back, and every site keeps
+serving. Leaving `proxy` unset
 keeps the prior behavior (no gateway installed; you run your own).
 
 ### Ports on a shared box
@@ -793,6 +836,34 @@ This is a scheduler, not an installer. Three properties belong to the tool's own
 disabling the unit, and survives reprovisioning: the env file is only written
 when absent, so a redeploy will not silently switch updates back on for a box
 someone deliberately pinned.
+
+## Restarts after library updates
+
+Ubuntu's images install security updates by themselves, and its `needrestart`
+then restarts every service that uses an updated library, all in the same
+second. On a box with many apps, a libc update takes all of them down together,
+the database and the search engine included.
+
+Every deploy to a box that has `needrestart` replaces that. Updates still go in,
+but `needrestart` only lists the services, and
+`ts-cloud-staggered-restart.timer` restarts them one at a time at 07:30 (the
+box's time zone), each once the one before it is up and the load has settled.
+This does not depend on `compute.autoUpdates`. A project attached to another
+project's box installs it only where there is none, and never over a
+`$nrconf{restart}` someone set by hand.
+
+A service on the list is still restarted, once a day at most. One that takes
+minutes to load its data, such as a large Typesense, is away for that long, so
+the app needs an answer without it. To keep a service from being restarted, add
+an override to `/etc/needrestart/conf.d/`; it then runs with the old library,
+security fixes included, until someone restarts it:
+
+```perl
+$nrconf{override_rc}{qr(^ts-cloud-typesense)} = 0;
+```
+
+See what the next run would do with
+`/usr/local/sbin/ts-cloud-staggered-restart --dry-run`.
 
 ## Host disk cleanup
 

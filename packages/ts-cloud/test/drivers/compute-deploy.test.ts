@@ -8,7 +8,8 @@ import {
   reloadRpxGateway,
   renewRpxCertificates,
 } from '../../src/drivers/shared/compute-deploy'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { buildAttachedHostCleanupDeployScript } from '../../src/drivers/shared/host-cleanup'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -137,7 +138,7 @@ describe('deploySiteRelease', () => {
     expect(deployCall.commands.join('\n')).toContain(
       'aws s3 cp "s3://my-app-production-deploy/releases/web/abc123.tar.gz"',
     )
-    expect(deployCall.commands.join('\n')).toContain('systemctl restart my-app-web@abc123.service')
+    expect(deployCall.commands.join('\n')).toContain('systemctl restart my-app-web@${TS_CLOUD_RELEASE_ID}.service')
     expect(deployCall.commands.join('\n')).toContain('/var/www/my-app-web/.ts-cloud/deploy-history.log')
     expect(deployCall.commands.join('\n')).toContain('ts_cloud_record_deploy')
   })
@@ -464,11 +465,15 @@ describe('deploySiteRelease host cleanup', () => {
     expect(script).toContain('systemctl disable --now ts-cloud-host-cleanup.timer')
   })
 
-  it('leaves the owner’s cleanup script and timer alone on attached deployments', async () => {
+  it('installs only the default cleanup on attached deployments, and only where the owner has none', async () => {
     const driver = createMockDriver()
-    await deploy(driver, undefined, 'owner')
+    await deploy(driver, { schedule: 'hourly', retention: { artifactMaxAgeDays: 1 } }, 'owner')
     expect(calls(driver)).toHaveLength(1)
-    expect(calls(driver)[0].commands.join('\n')).not.toContain('ts-cloud-host-cleanup')
+    const script = calls(driver)[0].commands.join('\n')
+    const cleanup = buildAttachedHostCleanupDeployScript().join('\n')
+    expect(script).toEndWith(cleanup)
+    expect(script.slice(0, -cleanup.length)).not.toContain('ts-cloud-host-cleanup')
+    expect(script).not.toContain('OnCalendar=hourly')
   })
 
   it('leaves host cleanup alone when an attached deployment fails with cleanup disabled', async () => {
@@ -739,6 +744,79 @@ describe('renewRpxCertificates', () => {
     expect(call.tags.Role).toBe('app')
   })
 
+  describe('with a wildcard alias', () => {
+    const wildcardConfig: CloudConfig = {
+      ...tlsConfig,
+      sites: {
+        web: { domain: 'my-app.example.com', aliases: ['*.my-app.example.com'], port: 3000, root: '.output', start: 'bun run server.ts' },
+      },
+    }
+    const file = '/etc/ts-cloud/dns-credentials/my-app.env'
+    const held = { PORKBUN_API_KEY: process.env.PORKBUN_API_KEY, PORKBUN_SECRET_KEY: process.env.PORKBUN_SECRET_KEY, PORKBUN_SECRET_API_KEY: process.env.PORKBUN_SECRET_API_KEY }
+    const setEnv = (values: Record<string, string | undefined>) => {
+      for (const [key, value] of Object.entries(values)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    afterEach(() => setEnv(held))
+
+    it('hands the renewal unit the DNS keys in a root-only file, whether or not the unit exists yet', async () => {
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      const ok = await renewRpxCertificates({
+        config: wildcardConfig,
+        environment: 'production',
+        driver,
+        dnsCredentials: { porkbunApiKey: 'pk1_passed', porkbunSecretKey: 'sk1_passed' },
+      })
+
+      expect(ok).toBe(true)
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands[0] as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_passed\nPORKBUN_SECRET_KEY=sk1_passed')
+      expect(script).toContain(`chmod 0600 ${file}`)
+      // Before the branch on the unit: an existing unit is only started, and it
+      // must find the file too.
+      expect(script.indexOf(`chmod 0600 ${file}`)).toBeLessThan(script.indexOf('if [ -f /etc/systemd/system/rpx-cert-renew-my-app.service ]; then'))
+      expect(script.split('pk1_passed').length).toBe(2)
+      expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+    })
+
+    it('falls back to the deploying process\'s own environment', async () => {
+      setEnv({ PORKBUN_API_KEY: 'pk1_env', PORKBUN_SECRET_KEY: 'sk1_env' })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      await renewRpxCertificates({ config: wildcardConfig, environment: 'production', driver })
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands[0] as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_env\nPORKBUN_SECRET_KEY=sk1_env')
+    })
+
+    it('writes no keys for a project without a wildcard, even when the deploy holds them', async () => {
+      setEnv({ PORKBUN_API_KEY: 'pk1_env', PORKBUN_SECRET_KEY: 'sk1_env' })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      await renewRpxCertificates({ config: tlsConfig, environment: 'production', driver })
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands.join('\n') as string
+      expect(script).not.toContain('pk1_env')
+      expect(script).not.toContain('sk1_env')
+    })
+
+    it('writes them on a gateway reload as well, the step every deploy runs', async () => {
+      setEnv({ PORKBUN_API_KEY: undefined, PORKBUN_SECRET_KEY: undefined, PORKBUN_SECRET_API_KEY: undefined })
+      const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
+      const ok = await reloadRpxGateway({
+        config: wildcardConfig,
+        environment: 'production',
+        driver,
+        sha: 'abc',
+        runtime: 'bun',
+        tarballForSite: () => '',
+        dnsCredentials: { porkbunApiKey: 'pk1_passed', porkbunSecretKey: 'sk1_passed' },
+      })
+      expect(ok).toBe(true)
+      const script = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands.join('\n') as string
+      expect(script).toContain('PORKBUN_API_KEY=pk1_passed\nPORKBUN_SECRET_KEY=sk1_passed')
+      expect(script).toContain(`chmod 0600 ${file}`)
+    })
+  })
+
   it('makes no remote calls when public TLS is held', async () => {
     const driver = createMockDriver({ name: 'hetzner', usesCloudFormation: false })
     expect(await renewRpxCertificates({ config: tlsConfig, environment: 'production', driver, holdPublicTls: true })).toBe(true)
@@ -766,6 +844,64 @@ describe('renewRpxCertificates', () => {
     const call = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0]
     expect(call.targets[0].id).toBe('lb-1')
     expect(call.tags.Role).toBe('lb')
+  })
+})
+
+describe('deployAllComputeSites with an environment\'s site overrides', () => {
+  const replicaConfig: CloudConfig = {
+    project: { name: 'App', slug: 'my-app', region: 'us-east-1' },
+    environments: {
+      'production': { type: 'production' },
+      'eu-replica': {
+        type: 'production',
+        region: 'eu-central-1',
+        sites: { web: { preStart: ['bun install --frozen-lockfile'], scheduler: false, queues: [{ queue: 'eu-releases' }] } },
+      },
+    },
+    sites: {
+      web: {
+        domain: 'my-app.example.com',
+        port: 3000,
+        root: '.output',
+        start: 'bun run server.ts',
+        framework: 'stacks',
+        preStart: ['bun install --frozen-lockfile', 'bun x buddy migrate --force'],
+        scheduler: true,
+        queues: [{ queue: 'default,releases' }],
+      },
+    },
+  }
+
+  async function deployed(environment: string): Promise<string> {
+    const tempDir = mkdtempSync(join(tmpdir(), 'ts-cloud-deploy-'))
+    const tarball = join(tempDir, 'release.tar.gz')
+    writeFileSync(tarball, 'fake tarball')
+    const driver = createMockDriver()
+    process.env.TS_CLOUD_UI_DISABLE = '1'
+    try {
+      const ok = await deployAllComputeSites({ config: replicaConfig, environment: environment as never, driver, sha: 'abc', runtime: 'bun', tarballForSite: () => tarball, managementDashboard: false })
+      expect(ok).toBe(true)
+    }
+    finally {
+      delete process.env.TS_CLOUD_UI_DISABLE
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+    return (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls.map(call => call[0].commands.join('\n')).join('\n')
+  }
+
+  it('runs the replica without the primary\'s migrations and scheduler, on its own queue', async () => {
+    const primary = await deployed('production')
+    expect(primary).toContain('buddy migrate --force')
+    expect(primary).toContain('my-app-web-scheduler')
+    expect(primary).toContain('default,releases')
+
+    const replica = await deployed('eu-replica')
+    expect(replica).not.toContain('buddy migrate --force')
+    expect(replica).not.toMatch(/my-app-web-scheduler\.service\b[^\n]*(enable|start)/)
+    expect(replica).toContain('eu-releases')
+    expect(replica).not.toContain('default,releases')
+    // The configuration itself is untouched, so the next deploy of the primary is too.
+    expect(replicaConfig.sites!.web!.scheduler).toBe(true)
   })
 })
 
@@ -1164,7 +1300,7 @@ describe('deployAllComputeSites attach-mode database ensure', () => {
     expect(ensure.comment).toBe('ts-cloud ensure database training/training')
     // The ensure strictly precedes the site deploy so the app's first boot
     // already finds its database.
-    expect(calls[3][0].commands.join('\n')).toContain('systemctl restart training-web@abc.service')
+    expect(calls[3][0].commands.join('\n')).toContain('systemctl restart training-web@${TS_CLOUD_RELEASE_ID}.service')
   })
 
   it('honors the deprecated infrastructure.compute.database alias (bughq shape)', async () => {
@@ -1287,6 +1423,51 @@ describe('deployAllComputeSites attach-mode service preflight', () => {
     expect(errors.join('\n')).toContain("'uptime-status'")
     // The probe ran; the release upload never did.
     expect(driver.uploadRelease).not.toHaveBeenCalled()
+  })
+
+  it('installs a Typesense the project owns on the host before checking for it, and stops when the host refuses', async () => {
+    const commands: string[][] = []
+    const options: Record<string, unknown>[] = []
+    const refuse = { value: false }
+    const driver = createMockDriver({
+      name: 'hetzner',
+      usesCloudFormation: false,
+      runRemoteDeploy: mock(async (run: { commands: string[], comment?: string }) => {
+        commands.push(run.commands)
+        options.push(run as Record<string, unknown>)
+        const reconcile = run.comment?.startsWith('ts-cloud reconcile tenant Typesense')
+        return {
+          success: !(reconcile && refuse.value),
+          error: reconcile && refuse.value ? 'Typesense on this host belongs to the host owner' : undefined,
+          instanceCount: 1,
+          perInstance: [{ instanceId: 'i-abc123', status: 'Success', output: 'ts-cloud-service:postgres:present\nts-cloud-service:typesense:present' }],
+        }
+      }),
+    })
+    const config = attachedConfig()
+    config.infrastructure!.compute!.managedServices = { postgres: true, typesense: { apiKey: 'fixture-typesense-administrator-key-0123456789', dataDir: '/data/typesense', readyTimeoutSeconds: 1200, tenantOwned: true } }
+    const errors: string[] = []
+    expect(await run(driver, config, errors)).toBe(true)
+    const reconcileAt = options.findIndex(run => String(run.comment).startsWith('ts-cloud reconcile tenant Typesense loghq'))
+    const probeAt = commands.findIndex(run => run.join('\n').includes('ts_cloud_probe typesense'))
+    expect(reconcileAt).toBeGreaterThanOrEqual(0)
+    expect(reconcileAt).toBeLessThan(probeAt)
+    expect(commands[reconcileAt].join('\n')).toContain("printf '%s\\n' 'loghq' > '/etc/ts-cloud/typesense.owner'")
+    expect(options[reconcileAt].timeoutSeconds).toBe(2100)
+
+    refuse.value = true
+    const refused: string[] = []
+    expect(await run(driver, config, refused)).toBe(false)
+    expect(refused.join('\n')).toContain("Reconciling Typesense on 'uptime-status' failed")
+    expect(refused.join('\n')).toContain('belongs to the host owner')
+
+    // Declared without tenantOwned, the host's Typesense stays the owner's business.
+    commands.length = 0
+    options.length = 0
+    refuse.value = false
+    delete (config.infrastructure!.compute!.managedServices!.typesense as { tenantOwned?: boolean }).tenantOwned
+    expect(await run(driver, config, [])).toBe(true)
+    expect(options.some(run => String(run.comment).startsWith('ts-cloud reconcile tenant Typesense'))).toBe(false)
   })
 
   it('proceeds when the host provides what was declared', async () => {
@@ -1466,7 +1647,7 @@ describe('compute release background lifecycle', () => {
       expect(prune).toBeGreaterThan(restart)
       expect(commands.filter(line => line === command)).toHaveLength(1)
     }
-    expect(commands.join('\n')).toContain(selected ? 'ExecStart=/var/www/my-app-background/releases/abc123/runtime/bin/bun' : 'ExecStart=/usr/local/bin/bun')
+    expect(commands.join('\n')).toContain(selected ? 'ExecStart=/var/www/my-app-background/releases/TS_CLOUD_SELECTED_RELEASE/runtime/bin/bun' : 'ExecStart=/usr/local/bin/bun')
   })
 })
 
@@ -1488,7 +1669,51 @@ describe('removing all managed background services', () => {
 })
 
 
-describe('background drain before a same-ID directory replacement', () => {
+describe('a commit deployed again', () => {
+  it('a background recipe names the folder the box chose', async () => {
+    const driver = createMockDriver()
+    const site: SiteConfig = { root: '.', deploy: 'server', start: 'bun server.ts', port: 3000, scheduler: true, backgroundBun: 'runtime/bin/bun' }
+    await deploySiteRelease(driver, { config, environment: 'production', siteName: 'background', site, slug: 'my-app', sha: 'abc123', runtime: 'bun', localTarballPath: '/tmp/fixture-release.tar.gz' })
+    const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
+    const from = commands.findIndex(line => line.startsWith('sed "s|TS_CLOUD_SELECTED_RELEASE|'))
+    const to = commands.indexOf('TS_CLOUD_BACKGROUND_RECIPE_EOF', from)
+    expect(from).toBeGreaterThan(-1)
+    expect(to).toBeGreaterThan(from)
+
+    const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-recipe-'))
+    try {
+      const recipe = join(dir, 'recipe.sh')
+      const script = ['set -euo pipefail', 'TS_CLOUD_RELEASE_ID=abc123-redeploy', `TS_CLOUD_BG_TMP=${recipe}`, ...commands.slice(from, to + 1)].join('\n')
+      expect(Bun.spawnSync(['bash', '-c', script]).exitCode).toBe(0)
+      const written = readFileSync(recipe, 'utf8')
+      expect(written).toContain('ExecStart=/var/www/my-app-background/releases/abc123-redeploy/runtime/bin/bun')
+      expect(written).not.toContain('TS_CLOUD_SELECTED_RELEASE')
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a PHP site keeps the replaced copy until php-fpm and its workers restarted', async () => {
+    const driver = createMockDriver()
+    const site: SiteConfig = { root: '.', deploy: 'server', type: 'laravel', domain: 'app.test', repository: { url: 'git@github.com:acme/app.git' }, queues: [{ queue: 'default' }] }
+    const result = await deploySiteRelease(driver, { config, environment: 'production', siteName: 'web', site, slug: 'my-app', sha: 'abc123', runtime: 'bun', localTarballPath: '/tmp/unused.tar.gz' })
+    expect(result.success).toBe(true)
+    const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
+    const chosen = commands.indexOf('TS_CLOUD_RELEASE_ID=abc123')
+    const wiped = commands.indexOf('rm -rf /var/www/my-app-web/releases/${TS_CLOUD_RELEASE_ID}')
+    const fpm = commands.findIndex(line => line.includes('pantry restart php-fpm'))
+    const worker = commands.findIndex(line => line.startsWith('systemctl restart my-app-web-queue-'))
+    const removed = commands.findIndex(line => line.includes('rm -rf "$TS_CLOUD_TWIN"'))
+    expect(chosen).toBeGreaterThan(-1)
+    expect(wiped).toBeGreaterThan(chosen)
+    expect(fpm).toBeGreaterThan(wiped)
+    expect(worker).toBeGreaterThan(fpm)
+    expect(removed).toBeGreaterThan(worker)
+  })
+})
+
+describe('background drain before an existing release directory is replaced', () => {
   for (const kind of ['app', 'static'] as const) for (const selected of [false, true]) it(`${kind} drains existing units before reset with runtime option ${selected}`, async () => {
     const driver = createMockDriver()
     const site: SiteConfig = { root: '.', deploy: 'server', scheduler: true, ...(kind === 'app' ? { start: 'bun server.ts', port: 3000 } : {}), ...(selected ? { backgroundBun: 'runtime/bin/bun' } : {}) }
@@ -1496,8 +1721,8 @@ describe('background drain before a same-ID directory replacement', () => {
     expect(result.success).toBe(true)
     const commands: string[] = (driver.runRemoteDeploy as ReturnType<typeof mock>).mock.calls[0][0].commands
     const stop = commands.findIndex(line => line.includes('systemctl stop "$unit"'))
-    const reset = commands.indexOf('rm -rf /var/www/my-app-background/releases/abc123.incoming')
-    const guard = commands.findIndex(line => line.startsWith("if [ -e '/var/www/my-app-background/releases/abc123' ]"))
+    const reset = commands.indexOf('rm -rf /var/www/my-app-background/releases/${TS_CLOUD_RELEASE_ID}')
+    const guard = commands.findIndex(line => line.startsWith('if [ -e "/var/www/my-app-background/releases/${TS_CLOUD_RELEASE_ID}" ]'))
     expect(guard).toBeGreaterThan(-1)
     expect(stop).toBeGreaterThan(guard)
     expect(reset).toBeGreaterThan(stop)

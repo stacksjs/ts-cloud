@@ -42,6 +42,7 @@ Scope it to the single zone you're deploying:
 | Zone → **Cache Purge** → Purge | Zone | Purging the edge cache after a deploy |
 | Zone → **Cache Rules** → Edit | Zone | Per-extension edge/browser TTLs |
 | Zone → **Transform Rules** → Edit | Zone | The origin-guard header (only if `secret` is set) |
+| Zone → **Firewall Services** → Edit | Zone | `allowedServers` (only if declared) |
 
 Zone Resources: **Include → Specific zone → `<your domain>`**.
 
@@ -91,7 +92,7 @@ export default {
               hsts: { enabled: true, maxAge: 31536000, includeSubdomains: true },
             },
             cache: {
-              assetEdgeTtl: 2592000,     // 30d for fingerprinted build output
+              assetEdgeTtl: 2592000,     // 30d at the edge for static assets
               documentEdgeTtl: 3600,     // 1h for HTML
             },
           },
@@ -139,6 +140,45 @@ certificate, step 3 finds it and flips them orange.
 Set `cloudflare.skipOriginProbe: true` to skip the check when you know the
 certificate is already in place.
 
+## Moving a site to another server
+
+A deploy points each site's `A` record at its server, and the `AAAA` too when
+the server has an IPv6 address. If a name moves to a server **without** one, the
+previous server's `AAAA` is removed. Left in place it would keep sending part of
+the traffic to the old server, proxied or not. The deploy names each record it
+removes.
+
+An `AAAA` beside an `A` record that did not change is left alone, because the
+server may have an IPv6 address ts-cloud was not told about.
+
+## Letting your own servers through
+
+Bot Fight Mode challenges every script, including your own CI runners and
+workers, and on the free plan it can only be skipped by address:
+
+```ts
+infrastructure: {
+  dns: {
+    provider: 'cloudflare',
+    domain: 'example.com',
+    zone: {
+      allowedServers: [
+        { address: '192.0.2.10', note: 'CI runner' },
+        '2001:db8::10',
+      ],
+    },
+  },
+}
+```
+
+Each entry becomes an IP Access rule that skips the zone's bot and security
+checks. Ranges work where Cloudflare takes them: IPv4 `/16` and `/24`, IPv6
+`/32`, `/48` and `/64`. List only fixed addresses you control.
+
+The list is kept true on every deploy. Dropping an address removes its rule,
+`[]` removes them all, and leaving `allowedServers` out changes nothing. Rules
+made by hand in the dashboard are never changed or removed.
+
 ## Proxy state is sticky
 
 Cloudflare's record update is a **full PUT**, and its default for `proxied` is
@@ -168,9 +208,14 @@ that have nothing to do with this deploy, and an unscoped catch-all would start
 caching someone else's dynamic responses. In order:
 
 1. **bypass** — any `bypassPaths` prefixes, uncached.
-2. **fingerprinted assets** — `.js`, `.css`, images, fonts, `.wasm` and friends:
-   30d edge / 1y browser by default. Their URLs contain a content hash, so the
-   bytes at a URL never change.
+2. **assets** — `.js`, `.css`, images, fonts, `.wasm` and friends: 30d at the
+   edge by default, where each deploy's purge takes stale copies back. The
+   browser lifetime is whatever the origin sent. Only the origin knows which
+   URLs carry a content hash: stx and Stacks answer those with a year and
+   `immutable`, and a name that never changes (`/favicon.svg`, `/og-image.png`)
+   with an hour or less. Set `assetBrowserTtl` to force one lifetime onto every
+   matching extension, which is only right when every asset URL changes with
+   its content: no purge reaches a browser's cache.
 3. **documents** — everything else (HTML): 1h edge, browser revalidates. HTML
    carries the references to the fingerprinted files, so caching it as long
    would pin visitors to a stale deploy.
@@ -182,6 +227,10 @@ rewrite only its own rules and carry yours through untouched.
 
 The edge cache is purged for the fronted hosts at the end of each deploy
 (`cloudflare.purgeOnDeploy: false` to disable).
+
+A Stacks app whose hosts were proxied by hand in the dashboard, with no
+`cloudflare` block, sets `infrastructure.dns.purgeOnDeploy: true` instead, and
+`buddy deploy` clears the zone's cache.
 
 ## Origin lockdown
 
@@ -208,6 +257,70 @@ tenant declares a different one, its hosts are left **unguarded** rather than
 being guarded with the wrong value — which would reject every request and take a
 working host down. The mismatch is logged by the gateway assembler.
 :::
+
+## Telling your app who the visitor is
+
+The gateway tells each upstream who connected, in `X-Forwarded-For` and
+`X-Real-IP`. Behind Cloudflare the one who connects is Cloudflare, so with
+`provider: 'cloudflare'` the gateway passes on the visitor's address instead.
+There is nothing to turn on: rate limits, IP allowlists and logs in your app see
+the visitor.
+
+It reads `CF-Connecting-IP`, and only on connections from
+[Cloudflare's published ranges](https://www.cloudflare.com/ips/). A connection
+from anywhere else is still reported by its own address, and its copy of the
+header is dropped, so nobody can claim to be someone else by finding the box.
+
+It applies to every proxied route (`start`, `proxyTo`) of the fronted hosts,
+aliases included. Static sites and redirects have no upstream to tell. To keep
+passing on Cloudflare's own address, set `trustedProxies: false`:
+
+```ts
+cdn: {
+  provider: 'cloudflare',
+  trustedProxies: false,
+}
+```
+
+The gateway needs rpx 0.11.68 or later. An older one keeps reporting
+Cloudflare's address, and the deploy says so. To upgrade it:
+
+```sh
+cloud gateway:upgrade
+```
+
+Every site on the server is cut off for a moment while the gateway restarts. The
+command asks each of them for a page before and after, and puts the old gateway
+back if any answers worse. On a server another project owns (`cloud.attachTo`),
+add `--shared` to confirm that you mean the gateway all of its sites use.
+
+The command also brings the gateway's route loader up to date, even when rpx is
+already the newest. With a current one, a deploy that changes routes no longer
+restarts the gateway. A deploy says so when the loader is too old for that. A
+loader you wrote yourself is kept.
+
+### Where the ranges come from
+
+ts-cloud ships a copy of Cloudflare's list and a weekly check compares it with
+the published one. An update arrives with a ts-cloud release and reaches the box
+on your next deploy. Until then, visitors who come through a new range are
+reported by Cloudflare's address. To use a list of your own, give both values:
+
+```ts
+import { CLOUDFLARE_IP_RANGES } from '@stacksjs/ts-cloud'
+
+cdn: {
+  provider: 'cloudflare',
+  trustedProxies: {
+    header: 'CF-Connecting-IP',
+    ranges: [...CLOUDFLARE_IP_RANGES, '192.0.2.0/24'],
+  },
+}
+```
+
+List only ranges the CDN controls: anyone who can connect from one can claim to
+be any visitor. An invalid range or header name stops the deploy before anything
+is sent to the box.
 
 ## Declaring records (mail, verification, third-party)
 
@@ -414,6 +527,8 @@ export default {
         bindings: {
           r2Buckets: { TILES: 'my-app-tiles' }, // env.TILES is the bucket
           vars: { CACHE_SECONDS: '86400' },     // env.CACHE_SECONDS, plain text
+          kvNamespaces: { KEYS: 'my-app-keys' }, // env.KEYS, by namespace title
+          analyticsEngineDatasets: { USAGE: 'my_app_usage' }, // env.USAGE
         },
         customDomains: ['tiles.example.com'],
       },
@@ -427,6 +542,8 @@ export default {
 interface Env {
   TILES: R2Bucket
   CACHE_SECONDS: string
+  KEYS: KVNamespace
+  USAGE: AnalyticsEngineDataset
 }
 
 export default {
@@ -447,17 +564,23 @@ reading **Zone → DNS** and **Workers R2 Storage** lets the deploy explain a
 conflicting hostname precisely (see below). `CLOUDFLARE_ACCOUNT_ID` is
 required, `CLOUDFLARE_ZONE_ID` is used the same way as for R2. When Cloudflare
 answers with a bare "Authentication error", the deploy reports which of these
-permissions the call needed.
+permissions the call needed. A Worker that binds a KV namespace also needs
+**Account → Workers KV Storage → Edit**.
 
 ### What a deploy does
 
 For each Worker, in order:
 
-1. **Bundle.** The entry is built into one minified ES module
+1. **KV namespaces.** Each namespace in `bindings.kvNamespaces` is looked up
+   by title and created when it does not exist, so the upload can bind it by
+   id. The account's namespaces are listed once per deploy. Removing a binding
+   never deletes the namespace or its data. Analytics Engine datasets need
+   nothing here: Cloudflare creates one on its first write.
+2. **Bundle.** The entry is built into one minified ES module
    (`target: 'browser'`, `format: 'esm'`; `cloudflare:*` imports stay external
    for the runtime). A build that fails, or that emits more than one file (an
    imported image or `.wasm`), stops the deploy with the reason.
-2. **Upload, when changed.** The upload carries a plain-text binding,
+3. **Upload, when changed.** The upload carries a plain-text binding,
    `TS_CLOUD_CONTENT_HASH`, holding a SHA-256 over the bundle, the bindings
    and the compatibility settings. Cloudflare returns plain-text bindings from
    the script's settings, so the next deploy compares hashes and reports
@@ -465,11 +588,32 @@ For each Worker, in order:
    also triggers an upload, putting it back. The Worker itself can read
    `env.TS_CLOUD_CONTENT_HASH` to tell which build is live. Secrets set with
    `wrangler secret put` or in the dashboard are kept across uploads.
-3. **Custom domains.** Each hostname not already attached to this Worker is
+4. **Custom domains.** Each hostname not already attached to this Worker is
    attached as a [Workers Custom
    Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/);
    Cloudflare creates the DNS record and certificate, so a new domain shows as
    `pending` for a minute or two.
+5. **Routes.** Each pattern in `routes` that the zone does not have yet is added
+   as a [Worker route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+   running this Worker. A route sits in front of the hostname's own origin:
+   only matching requests reach the Worker, every other path and the DNS
+   record stay as they are, and a `fetch()` of the same URL from the Worker
+   goes on to the origin. Use one to put a Worker in front of part of an
+   application, such as a cache on two API paths:
+
+   ```ts
+   workers: {
+     apiEdge: {
+       name: 'api-edge',
+       entry: 'cloud/workers/api-edge.ts',
+       routes: ['api.example.com/v1/suggest*', 'api.example.com/v1/search*'],
+     },
+   },
+   ```
+
+   The zone is looked up from the pattern's hostname, and the token needs
+   `Workers Routes: Edit` on it. A pattern without a scheme matches both
+   `http` and `https`.
 
 A hostname something else already serves is **never taken over**. The deploy
 warns and leaves it alone when the hostname:
@@ -480,6 +624,9 @@ warns and leaves it alone when the hostname:
 - is attached to a different Worker. Detach it there first.
 - has an existing DNS record. Delete the record first.
 
+A route pattern is never taken over either: one that runs another Worker, or
+that turns Workers off for its requests, is left as it is with a warning.
+
 Nothing is deleted by default: removing a Worker or a custom domain from the
 config leaves it in place. ts-cloud records the hostnames it attached to each
 Worker (in the state directory, `workers/<account id>.json`), and a recorded
@@ -488,6 +635,11 @@ hostname that is no longer declared is listed as a warning on every deploy. Set
 Cloudflare removes the DNS record the custom domain created. A hostname attached
 outside ts-cloud is never detached, pruning or not, and a dry run reports
 `would detach custom domain <hostname>`.
+
+Routes work the same way: ts-cloud records the patterns it added, warns about a
+recorded pattern that is no longer declared, and deletes it only with
+`pruneRoutes: true`, and only while it still runs this Worker. A dry run reports
+`would add route <pattern>` and `would delete route <pattern>`.
 
 `cloud deploy --dry-run` bundles each Worker and reports `would upload` and
 `would attach custom domain tiles.example.com` without writing anything. The
@@ -506,5 +658,66 @@ const summary = await reconcileCloudflareWorkers(config, {
   projectRoot: process.cwd(),
   log: line => console.log(line),
 })
-// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }] }], warnings: string[] }
+// { workers: [{ name, changes: ['bundled 4.2 KB', 'uploaded', ...], domains: [{ domain, status }], staleDomains: [{ domain, action }],
+//              routes: [{ pattern, status }], staleRoutes: [{ pattern, action }] }], warnings: string[] }
 ```
+
+### Writing to KV from an application
+
+A Worker often reads data an application publishes, such as which API keys it
+accepts. `KvProvider` gives the application the same account API the deploy
+uses, from the light `@stacksjs/ts-cloud/kv` entry (or the package root):
+
+```ts
+import { KvProvider } from '@stacksjs/ts-cloud/kv'
+
+const kv = new KvProvider({
+  apiToken: process.env.CLOUDFLARE_API_TOKEN!, // Workers KV Storage: Edit
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+})
+
+const { namespace } = await kv.ensureNamespace('my-app-keys')
+await kv.putMany(namespace!.id, [
+  { key: 'a1b2', value: JSON.stringify({ active: true }) },
+  { key: 'c3d4', value: JSON.stringify({ active: true }), expirationTtl: 3600 },
+])
+const keys = await kv.listKeys(namespace!.id)          // follows the cursor
+await kv.deleteMany(namespace!.id, ['c3d4'])
+const value = await kv.getValue(namespace!.id, 'a1b2') // string, or null when missing
+```
+
+`putMany` and `deleteMany` send up to 10,000 pairs per request and split
+larger batches. A bulk write Cloudflare accepts but in which it refuses some
+pairs throws, naming them, instead of reporting success. Keys are checked
+against KV's rules (not empty, not `.` or `..`, at most 512 bytes) before
+anything is sent. KV is eventually consistent: a Worker can read an old value
+for up to about a minute after a write.
+
+### Reading Analytics Engine from an application
+
+A Worker writes data points to an Analytics Engine dataset it binds
+(`analyticsEngineDatasets`). `AnalyticsEngineProvider` reads them back with
+SQL, from `@stacksjs/ts-cloud/analytics-engine` (or the package root):
+
+```ts
+import { AnalyticsEngineProvider, sqlDateTime, sqlIdentifier } from '@stacksjs/ts-cloud/analytics-engine'
+
+const ae = new AnalyticsEngineProvider({
+  apiToken: process.env.CLOUDFLARE_API_TOKEN!, // Account Analytics: Read
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+})
+
+const { rows } = await ae.query<{ key: string, hour: string, requests: number }>(`
+  SELECT index1 AS key, toStartOfHour(timestamp) AS hour, SUM(_sample_interval) AS requests
+  FROM ${sqlIdentifier('my_usage')}
+  WHERE timestamp >= ${sqlDateTime(from)} AND timestamp < ${sqlDateTime(to)}
+  GROUP BY key, hour
+`)
+```
+
+Analytics Engine samples, so count with `SUM(_sample_interval)` and sum a value
+with `SUM(_sample_interval * double1)`. Numeric columns come back as numbers,
+including 64-bit sums the API sends as strings. The API takes no parameters:
+build names with `sqlIdentifier`, strings with `sqlString` and times with
+`sqlDateTime` (UTC). A refused token throws `AnalyticsEngineApiError` with the
+HTTP status. Data is kept for three months.

@@ -1,3 +1,5 @@
+import type { IAMPolicyStatement } from '@ts-cloud/aws-types'
+
 /**
  * Top-level cloud provider selection
  */
@@ -453,6 +455,64 @@ export interface EnvironmentConfig {
    * @see ServerlessAppConfig
    */
   app?: ServerlessAppConfig
+  /**
+   * Per-environment changes to a site's processes, by site name. A second
+   * environment of the same app often must not run everything the first
+   * does: a regional replica reading the primary's database must not run
+   * its migrations (`preStart`), its scheduler, or workers on its queues.
+   * `env` is merged over the site's; every other field replaces the site's.
+   *
+   * @example
+   * ```ts
+   * environments: {
+   *   'eu-replica': {
+   *     type: 'production',
+   *     region: 'eu-central-1',
+   *     sites: { api: { preStart: ['bun install --frozen-lockfile'], scheduler: false, queues: [{ queue: 'eu-releases' }] } },
+   *   },
+   * }
+   * ```
+   * @see sitesForEnvironment
+   */
+  sites?: Record<string, EnvironmentSiteOverride>
+  /**
+   * Reach another environment's box over a private, encrypted link: a
+   * WireGuard tunnel between the two boxes, through which this environment's
+   * apps use the other box's PostgreSQL and Redis (`DB_HOST` and `REDIS_HOST`
+   * point at it). For a regional replica that reads and writes the primary's
+   * accounts. @see EnvironmentLinkConfig
+   */
+  link?: EnvironmentLinkConfig
+}
+
+/** A link from one environment's box to another's. @see EnvironmentConfig.link */
+export interface EnvironmentLinkConfig {
+  /** The environment whose box is reached. It must be another environment of this config, and must not link onward. */
+  to: string
+  /** The services of that box used through the link. Each must run on the box itself (`managedServices`). */
+  services: Array<'postgres' | 'redis'>
+  /** UDP port the tunnel listens on, on the box reached. @default 51820 */
+  port?: number
+}
+
+/** The parts of a site an environment may change: its processes and its environment variables. */
+export type EnvironmentSiteOverride = Pick<SiteConfig, 'preStart' | 'queues' | 'scheduler' | 'daemons' | 'env'>
+
+export interface VpcFlowLogsConfig {
+  /** Enable VPC Flow Logs on the generated VPC. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Traffic to capture. Default `'ALL'` (CIS 3.9 / Security Hub EC2.6 accepts `'REJECT'` or `'ALL'`). */
+  trafficType?: 'ALL' | 'ACCEPT' | 'REJECT'
+  /** CloudWatch Logs log group name. Defaults to `/aws/vpc/flow-logs/<slug>-<environment>`. */
+  logGroupName?: string
+  /** CloudWatch Logs retention in days (valid AWS Logs retention value). Default `365`. */
+  logRetentionDays?: number
+  /** Existing customer-managed KMS key ARN encrypting the flow log group; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain the flow log group and any generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Maximum aggregation interval in seconds (`60` or `600`). Default `600`. */
+  maxAggregationInterval?: 60 | 600
 }
 
 /**
@@ -466,6 +526,17 @@ export interface NetworkConfig {
     private?: number
   }
   natGateway?: boolean | 'single' | 'perAz'
+  /**
+   * VPC Flow Logs delivering to KMS-encrypted CloudWatch Logs (stacksjs/stacks#3621).
+   * Off by default; pass `true` or a config object to enable.
+   */
+  flowLogs?: boolean | VpcFlowLogsConfig
+  /**
+   * Create private subnets (with NAT egress by default) and place the app tier
+   * (ECS Fargate services, realtime, cache, search) and databases in them with
+   * `AssignPublicIp: 'DISABLED'` (stacksjs/stacks#3621).
+   */
+  privateSubnets?: boolean
 }
 
 /**
@@ -768,6 +839,41 @@ export interface InfrastructureConfig {
    * not meter.
    */
   budget?: BudgetConfig
+
+  /**
+   * More AWS Budgets beside {@link budget}, by name: `ts-cloud-<slug>.<name>`.
+   * Each is reconciled the same way (created, updated in place, deleted with
+   * its declaration) and can be narrowed to regions, such as a low daily-ish
+   * cap on the region a build machine runs in, so a machine left running is
+   * caught within a day instead of at the end of the month.
+   *
+   * @example
+   * budgets: {
+   *   'build-region': { monthly: 40, regions: ['us-west-2'], thresholds: [{ percent: 100, forecast: true }], notify: { alarmTopic: true } },
+   * }
+   */
+  budgets?: Record<string, BudgetConfig>
+
+  /**
+   * Least-privilege IAM identities for the project, by name: an IAM user
+   * `<slug>-<name>` per entry, tagged for the project, whose only permissions
+   * are the statements given here (one inline policy, replaced on every
+   * apply). Used where the project does not own an instance role, such as an
+   * app that is a tenant on a shared box, or the credentials a CI deploy
+   * holds.
+   *
+   * Identities are created and their policies converged only by
+   * `cloud account:apply --identities`, run with credentials that may manage
+   * IAM; a deploy never touches them, so a deploy identity cannot widen its
+   * own rights. A new access key is written only where `--credentials-out`
+   * says, never logged.
+   *
+   * @example
+   * identities: {
+   *   box: { statements: [{ Effect: 'Allow', Action: ['s3:GetObject'], Resource: 'arn:aws:s3:::acme-artifacts/*' }] },
+   * }
+   */
+  identities?: Record<string, IdentityConfig>
   api?: ApiConfig
   loadBalancer?: LoadBalancerConfig
   ssl?: SslConfig
@@ -1291,7 +1397,8 @@ export interface SiteConfig {
    *
    * This is for a service that is provisioned by something else and must stay
    * that way. The motivating case is a package registry whose systemd unit
-   * carries `Requires=clamav-daemon.service` and hard memory/task caps that
+   * carries `Requires=ts-cloud-zavd.service` (or `clamav-daemon.service` on
+   * boxes not yet migrated to Guardian) and hard memory/task caps that
    * ts-cloud's generated unit template cannot express: before this existed the
    * only way to route it was `start` + `port`, which forces ts-cloud to own the
    * unit and would have silently dropped that hardening.
@@ -1655,11 +1762,19 @@ export interface SiteConfig {
    * Each alias gets a gateway route, an address record and a certificate.
    * A literal alias (`app.example.com`) joins the site's normal http-01
    * certificates. A wildcard (`*.example.com`) is one Let's Encrypt
-   * wildcard certificate, which only the dns-01 challenge can issue: the
-   * renewal unit reads `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY` (and only
-   * those) from the site's shared `.env` on the box, so the site must keep
-   * that file (`sharedPaths: ['.env']`, the default for a server app) and
-   * the domain must be at Porkbun. Wildcards are never issued on demand.
+   * wildcard certificate, which only the dns-01 challenge can issue, so the
+   * zone must be served by Porkbun or Cloudflare. Say which with
+   * `infrastructure.dns.provider`: a registrar's keys do nothing for a zone
+   * whose nameservers have moved. The deploy takes `PORKBUN_API_KEY` /
+   * `PORKBUN_SECRET_KEY`, or `CLOUDFLARE_API_TOKEN` (`Zone / DNS / Edit`, plus
+   * `CLOUDFLARE_ZONE_ID` if it cannot look the zone up), from its own
+   * environment (the keys it already reconciles DNS with) and writes them to a root-only file on the box,
+   * `/etc/ts-cloud/dns-credentials/<slug>.env`, which the renewal unit
+   * reads. They do not belong in the site's `env`: the running app has no
+   * use for keys that can rewrite its DNS zone. A box last deployed by an
+   * older client has no such file, and there the unit still reads the two
+   * Porkbun keys (and only those) from the site's shared `.env`. Wildcards are never
+   * issued on demand.
    *
    * Under nginx they are extra `server_name`s on the same vhost.
    *
@@ -1913,10 +2028,34 @@ export interface QueueWorkerConfig {
   maxJobs?: number
   /** `--max-time`: restart the worker after N seconds (0 = unlimited). */
   maxTime?: number
-  /** `--memory`: restart the worker when it exceeds N MB. @default 128 */
+  /**
+   * `--memory`: restart the worker, between jobs, once it uses more than N MB.
+   * It bounds nothing while a job runs: that is {@link memoryHigh} and
+   * {@link memoryMax}, which should be higher.
+   *
+   * Laravel defaults to 128. A Stacks worker has no default, and needs
+   * Stacks 0.75.891 or later; earlier versions ignore it.
+   */
   memory?: number
   /** Seconds to wait for in-flight jobs to finish on stop/restart. @default 90 */
   stopWaitSecs?: number
+  /**
+   * systemd `MemoryHigh` for each of this worker's processes. @default '2G'
+   *
+   * The default is set for a worker nobody has measured. A worker that sits
+   * at 200M declaring 2G is most of what makes a shared box read as several
+   * times committed, so declare what it needs once you know. Declaring it
+   * also clears a hand-set `systemctl set-property MemoryHigh` on the unit.
+   */
+  memoryHigh?: string
+  /**
+   * systemd `MemoryMax` for each process: the hard limit. Unset by default.
+   * Should be higher than {@link memoryHigh}; declaring it clears a hand-set
+   * override.
+   */
+  memoryMax?: string
+  /** systemd `MemorySwapMax` for each process. See {@link SiteConfig.memorySwapMax}. @default '512M' */
+  memorySwapMax?: string
 }
 
 /**
@@ -1936,6 +2075,12 @@ export interface DaemonConfig {
   restart?: 'always' | 'on-failure' | 'no'
   /** Optional explicit unit name; defaults to a slug of the command. */
   name?: string
+  /** systemd `MemoryHigh` for each process. See {@link QueueWorkerConfig.memoryHigh}. @default '2G' */
+  memoryHigh?: string
+  /** systemd `MemoryMax` for each process. Unset by default. */
+  memoryMax?: string
+  /** systemd `MemorySwapMax` for each process. @default '512M' */
+  memorySwapMax?: string
 }
 
 /** A lifecycle event that can trigger a notification. */
@@ -2009,6 +2154,14 @@ export interface DatabaseConfig {
   password?: string
   /** Owned local PostgreSQL: require SCRAM passwords on loopback TCP, including replication. */
   requireLocalPasswordAuth?: boolean
+  /**
+   * Local PostgreSQL: let {@link username} create databases (`CREATEDB`), which
+   * a restore test needs for the scratch copy it restores into and drops
+   * (Stacks `db:restore-test`). Also applied to a tenant on a shared box,
+   * where the role is otherwise created without it. Setting it `false` takes
+   * the right away again; leaving it unset changes nothing.
+   */
+  createDatabases?: boolean
   /** Hostname for a managed/external database (default `127.0.0.1` on-box). */
   host?: string
   /** Port (defaults: mysql/mariadb/singlestore 3306, vitess 15306, postgres 5432). */
@@ -2281,6 +2434,21 @@ export interface DnsZoneConfig {
    * local to one data center.
    */
   tieredCache?: 'smart' | 'generic' | 'off'
+  /**
+   * Servers of your own whose requests skip Cloudflare's bot and security
+   * checks: CI runners, workers and other machines that call this zone. Bot
+   * Fight Mode challenges them like any other script, and on the free plan it
+   * cannot be skipped by a path rule, only by address.
+   *
+   * Each entry is an IPv4 or IPv6 address, or a range Cloudflare accepts
+   * (IPv4 /16 or /24, IPv6 /32, /48 or /64). List only fixed addresses you
+   * control: everything sent from them is trusted.
+   *
+   * The list is kept true on every deploy. An address dropped from it loses its
+   * rule, `[]` removes them all, and leaving it out changes nothing. Rules made
+   * by hand in the dashboard are never changed or removed.
+   */
+  allowedServers?: Array<string | { address: string, note?: string }>
 }
 
 /**
@@ -2371,6 +2539,20 @@ export interface DnsConfig {
    */
   zone?: DnsZoneConfig
   /**
+   * Clear the DNS provider's edge cache at the end of a deploy.
+   *
+   * For hosts proxied by hand in the Cloudflare dashboard, where nothing else
+   * in this config says there is an edge to clear. A cache rule there can keep
+   * HTML whatever the origin's `Cache-Control` says, and visitors then get the
+   * previous release until it expires. `false` never purges. Left out, the
+   * deploy decides from `registrar.proxied` and `zone`.
+   *
+   * Cloudflare only, and read by Stacks' `buddy deploy`; `cloud deploy` purges
+   * through {@link CloudflareCdnConfig.purgeOnDeploy}. The token needs
+   * `Zone > Cache Purge > Purge`.
+   */
+  purgeOnDeploy?: boolean
+  /**
    * Records to publish on every deploy, alongside the address records ts-cloud
    * derives from `sites`.
    *
@@ -2436,9 +2618,127 @@ export interface DnsRecordConfig {
   comment?: string
 }
 
+export interface CloudTrailStackConfig {
+  /** Turn the trail and its resources on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Trail name. Defaults to `<slug>-<environment>-trail`. */
+  name?: string
+  /** Bucket name for CloudTrail logs. Defaults to `<slug>-<environment>-cloudtrail-logs`. */
+  bucketName?: string
+  /** Bucket name for S3 server access logs of the trail bucket. Defaults to `<slug>-<environment>-cloudtrail-access-logs`. */
+  accessLogsBucketName?: string
+  /** CloudWatch Logs log group name. Defaults to `/aws/cloudtrail/<slug>-<environment>`. */
+  logGroupName?: string
+  /** CloudWatch Logs retention in days (must be a valid AWS CloudWatch Logs retention value). Default `365`. */
+  logRetentionDays?: number
+  /** Deliver trail events to CloudWatch Logs. Default `true`. */
+  cloudWatchLogs?: boolean
+  /** Multi-region trail covering all AWS Regions. Default `true`. */
+  multiRegion?: boolean
+  /** Include global service events (IAM, STS, CloudFront). Default `true`. */
+  includeGlobalServiceEvents?: boolean
+  /** Enable CloudTrail log file integrity validation. Default `true`. */
+  logFileValidation?: boolean
+  /** Existing customer-managed KMS key ARN to encrypt trail logs; omit to create a dedicated rotating key. */
+  kmsKeyArn?: string
+  /** Retain trail bucket, access logs bucket, log group, and KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Create the 14 CIS AWS Foundations CloudWatch metric filters and alarms. Default `true`. */
+  cisAlarms?: boolean
+  /** Existing SNS topic ARN for CIS alarm notifications; omit to create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created CIS alarm SNS topic. */
+  alarmEmails?: string[]
+  /** CloudWatch metric namespace for CIS metric filters. Default `'LogMetrics'`. */
+  metricNamespace?: string
+}
+
+export interface GuardDutyDetectorFeaturesConfig {
+  /** Monitor S3 data events for suspicious access. Default `true`. */
+  s3DataEvents?: boolean
+  /** Scan EBS volumes attached to EC2 instances with findings. Default `true`. */
+  ebsMalwareProtection?: boolean
+  /** Monitor RDS login events for anomalous database access. Default `true`. */
+  rdsLoginEvents?: boolean
+  /** Monitor Lambda VPC network activity logs. Default `true`. */
+  lambdaNetworkLogs?: boolean
+  /** Monitor EKS audit logs. Default `false` (opt-in for clusters). */
+  eksAuditLogs?: boolean
+}
+
+export interface GuardDutyStackConfig {
+  /** Turn the GuardDuty detector and finding alert rule on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** How often updated findings are published to EventBridge. Default `'FIFTEEN_MINUTES'`. */
+  findingPublishingFrequency?: 'FIFTEEN_MINUTES' | 'ONE_HOUR' | 'SIX_HOURS'
+  /** GuardDuty protection features enabled on the detector. */
+  features?: GuardDutyDetectorFeaturesConfig
+  /** Minimum finding severity (0 to 10) routed to alerts via EventBridge. Default `4` (Medium and above). */
+  minSeverity?: number
+  /** Existing customer-managed KMS key ARN for a generated SNS alert topic; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain any generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Existing SNS topic ARN for GuardDuty finding alerts; omit to reuse the stack's security alert topic or create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created alert SNS topic. */
+  alarmEmails?: string[]
+}
+
+export interface AwsConfigStackConfig {
+  /** Turn the AWS Config recorder, delivery channel, and alert rule on or off. Default `true` when an object is provided. */
+  enabled?: boolean
+  /** Configuration recorder name. Defaults to `<slug>-<environment>-config-recorder`. */
+  recorderName?: string
+  /** Delivery channel name. Defaults to `<slug>-<environment>-config-delivery`. */
+  deliveryChannelName?: string
+  /** S3 bucket name for AWS Config snapshots and history. Defaults to `<slug>-<environment>-aws-config-logs`. */
+  bucketName?: string
+  /** S3 bucket name for server access logs of the Config bucket (SSE-S3). Defaults to `<slug>-<environment>-aws-config-access-logs`. */
+  accessLogsBucketName?: string
+  /** Optional S3 key prefix for delivered AWS Config files. */
+  s3KeyPrefix?: string
+  /** Record all supported resource types. Default `true`. */
+  allSupported?: boolean
+  /** Include global resource types such as IAM. Default `true`. */
+  includeGlobalResourceTypes?: boolean
+  /** Recording frequency for configuration changes. Default `'CONTINUOUS'`. */
+  recordingFrequency?: 'CONTINUOUS' | 'DAILY'
+  /** Snapshot delivery frequency. Default `'TwentyFour_Hours'`. */
+  deliveryFrequency?: 'One_Hour' | 'Three_Hours' | 'Six_Hours' | 'Twelve_Hours' | 'TwentyFour_Hours'
+  /** Existing customer-managed KMS key ARN to encrypt Config S3 delivery and alert SNS topic; omit to reuse the stack's security key or create a rotating key. */
+  kmsKeyArn?: string
+  /** Retain the Config bucket, access logs bucket, and generated KMS key on stack delete or replacement. Default `true`. */
+  retain?: boolean
+  /** Optional SNS topic ARN for raw AWS Config delivery stream notifications (`DeliveryChannel.SnsTopicARN`). */
+  deliverySnsTopicArn?: string
+  /** Existing SNS topic ARN for non-compliant Config finding alerts routed via EventBridge; omit to reuse the stack's security alert topic or create a KMS-encrypted topic. */
+  alarmTopicArn?: string
+  /** Email addresses subscribed to the created alert SNS topic. */
+  alarmEmails?: string[]
+}
+
 export interface SecurityConfig {
   waf?: WafConfig
   kms?: boolean
+  /**
+   * AWS CloudTrail trail to CloudWatch Logs with CIS AWS Foundations alarms
+   * (stacksjs/stacks#3619). Off by default; pass `true` or a config object to
+   * enable.
+   */
+  cloudtrail?: boolean | CloudTrailStackConfig
+  /**
+   * AWS GuardDuty detector with finding alerts routed via EventBridge to SNS
+   * (stacksjs/stacks#3620). Off by default; pass `true` or a config object to
+   * enable.
+   */
+  guardDuty?: boolean | GuardDutyStackConfig
+  /**
+   * AWS Config recorder with hardened delivery channel and non-compliant
+   * finding alerts (stacksjs/stacks#3620). Off by default; pass `true` or a
+   * config object to enable.
+   */
+  awsConfig?: boolean | AwsConfigStackConfig
   /**
    * Pre-deployment secret scan.
    *
@@ -2500,9 +2800,20 @@ export interface WafConfig {
   rateLimit?: number
   /**
    * WAF rules to enable
-   * @example ['rateLimit', 'sqlInjection', 'xss']
+   * @example ['common', 'knownBadInputs', 'sqlInjection', 'rateLimit']
    */
   rules?: string[]
+  /**
+   * Rule action mode for managed rule groups: `'block'` enforces each group's
+   * default action (`OverrideAction: { None: {} }`); `'count'` logs matches
+   * without blocking (`OverrideAction: { Count: {} }`).
+   * @default 'block'
+   */
+  mode?: 'block' | 'count'
+  /**
+   * Sub-rules to exclude from `AWSManagedRulesCommonRuleSet`.
+   */
+  excludedRules?: string[]
 }
 
 export interface MonitoringConfig {
@@ -2675,6 +2986,20 @@ export interface WorkerBindingsConfig {
   r2Buckets?: Record<string, string>
   /** Plain-text environment variables, keyed by binding name. Visible in the dashboard; not for secrets. */
   vars?: Record<string, string>
+  /**
+   * Workers KV namespaces, keyed by the binding name the Worker reads
+   * (`env.KEYS`) with the namespace title as the value. The deploy creates a
+   * namespace that does not exist yet and binds it by id, so the same title
+   * names the same data on every deploy. Dropping a binding leaves the
+   * namespace and its data in place. The token needs `Workers KV Storage: Edit`.
+   */
+  kvNamespaces?: Record<string, string>
+  /**
+   * Workers Analytics Engine datasets, keyed by binding name (`env.USAGE`)
+   * with the dataset name as the value. Cloudflare creates a dataset on its
+   * first write, so nothing is created at deploy.
+   */
+  analyticsEngineDatasets?: Record<string, string>
 }
 
 /**
@@ -2714,6 +3039,28 @@ export interface WorkerConfig {
    * @default false
    */
   pruneCustomDomains?: boolean
+  /**
+   * Route patterns the Worker runs on, in front of the hostname's own origin,
+   * e.g. `api.example.com/v1/search*`. Unlike a custom domain, a route leaves
+   * the hostname, its DNS record and every other path where they are: the
+   * Worker sees only matching requests, and a `fetch()` of the same URL from
+   * it goes on to the origin. A pattern without a scheme matches both `http`
+   * and `https`. The zone is looked up from the pattern's hostname.
+   *
+   * A pattern another Worker already runs on is never moved: the deploy warns
+   * and leaves it. ts-cloud records the patterns it added; one later removed
+   * from this list is reported on every deploy and stays unless
+   * {@link pruneRoutes} is set. The token needs `Workers Routes: Edit` on the
+   * zone.
+   */
+  routes?: string[]
+  /**
+   * Delete routes ts-cloud added for this Worker that are no longer in
+   * {@link routes}. A route added outside ts-cloud, or one that now runs
+   * another Worker, is never deleted. A dry run lists the pending deletes.
+   * @default false
+   */
+  pruneRoutes?: boolean
 }
 
 export interface StorageItemConfig {
@@ -2726,8 +3073,61 @@ export interface StorageItemConfig {
    */
   public?: boolean
   versioning?: boolean
-  encryption?: boolean
+  /**
+   * How objects are encrypted at rest.
+   *
+   * - `true` (the default): SSE-S3, with keys S3 owns.
+   * - `'kms'`: SSE-KMS, under the account's AWS managed key `aws/s3`, or
+   *   under the customer managed key `kmsKeyArn` names.
+   *
+   * A KMS-encrypted bucket cannot be public, cannot be served through
+   * CloudFront under the AWS managed key, and cannot receive S3 server access
+   * logs or load balancer access logs: AWS delivers those to SSE-S3 buckets
+   * only.
+   */
+  encryption?: boolean | 'kms'
   encrypted?: boolean // Alias for encryption (for EFS compatibility)
+  /**
+   * ARN of the customer managed KMS key that encrypts this bucket, with
+   * `encryption: 'kms'`. An ARN, not a key id or an alias: the roles that
+   * use the bucket are granted the key by it. The key's policy has to let
+   * IAM policies in the account grant its use, as the default key policy
+   * does; for a bucket served through CloudFront it also has to let
+   * `cloudfront.amazonaws.com` decrypt.
+   *
+   * @example 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+   */
+  kmsKeyArn?: string
+  /**
+   * Keep the bucket, what it holds and its policy when the stack is deleted
+   * or an update would replace the bucket. For buckets of logs and backups,
+   * which have to outlive the app that wrote them.
+   */
+  retain?: boolean
+  /**
+   * Statements added to this bucket's policy, beside the ones the stack
+   * writes. The stack owns the policy of every bucket it creates: S3 keeps
+   * one policy per bucket, it always carries the deny on requests made
+   * without TLS, and CloudFormation will not create a policy for a bucket
+   * that already has one. So a grant you would otherwise put on the bucket
+   * by hand goes here.
+   *
+   * @example
+   * ```ts
+   * storage: {
+   *   exports: {
+   *     policy: [{
+   *       Sid: 'VendorRead',
+   *       Effect: 'Allow',
+   *       Principal: { AWS: 'arn:aws:iam::111122223333:root' },
+   *       Action: 's3:GetObject',
+   *       Resource: 'arn:aws:s3:::my-app-production-exports/*',
+   *     }],
+   *   },
+   * }
+   * ```
+   */
+  policy?: Array<Record<string, unknown>>
   website?:
     | boolean
     | {
@@ -2814,12 +3214,24 @@ export interface StorageItemConfig {
   lifecycleRules?: Array<{
     id?: string
     enabled?: boolean
+    /** Only objects under this key prefix. @default the whole bucket */
+    prefix?: string
     expirationDays?: number
+    /** Remove versions this many days after a newer one replaced them (versioned buckets). */
+    noncurrentVersionExpirationDays?: number
+    /** Abort multipart uploads left unfinished this many days. */
+    abortIncompleteMultipartUploadDays?: number
     transitions?: Array<{
       days?: number
       storageClass?: string
     }>
   }>
+  /**
+   * Region the bucket lives in, for buckets reconciled outside a
+   * CloudFormation stack (server mode, `cloud account:apply`).
+   * @default the project's region
+   */
+  region?: string
   /**
    * Performance mode (for EFS)
    */
@@ -3229,6 +3641,10 @@ export interface ServerItemConfig {
    * @example 'us-east-1'
    */
   region?: string
+  /** Open port 22 (SSH) to 0.0.0.0/0. Default `false` (use SSM Session Manager or `sshCidrs`). */
+  allowSsh?: boolean
+  /** CIDR ranges allowed to reach SSH (port 22) on this server (stacksjs/stacks#3621). */
+  sshCidrs?: string[]
 
   /**
    * Server role type
@@ -3282,6 +3698,12 @@ export interface ServerItemConfig {
    * Post-provision script (alias for startupScript)
    */
   userData?: string
+
+  /**
+   * What this server's role may reach in AWS: by default the app's own
+   * buckets, mail domain and parameters, and nothing on `*`.
+   */
+  permissions?: ServerPermissionsConfig
 
   /**
    * Direct AWS instance type override
@@ -3353,11 +3775,23 @@ export interface InstanceConfig {
  * }
  */
 export interface ContainerItemConfig {
+  /**
+   * The image the container runs, as `docker pull` takes it. A deploy that
+   * pushes a tag of its own names it here, so the stack update rolls the
+   * service to exactly that image.
+   * @default the `latest` tag of the ECR repository named after the project's slug
+   */
+  image?: string
   cpu?: number
   memory?: number
   port?: number
   healthCheck?: string
   desiredCount?: number
+  /**
+   * What the app in this container may reach in AWS: by default the app's
+   * own buckets, mail domain and parameters, and nothing on `*`.
+   */
+  permissions?: ServerPermissionsConfig
   autoScaling?: {
     min?: number
     max?: number
@@ -3680,8 +4114,10 @@ export interface ComputeConfig {
      * least-privilege role and profile named `<slug>-<environment>-box`
      * (and removes it on teardown). A profile you name here must grant at
      * least:
-     * - the AWS-managed `AmazonSSMManagedInstanceCore` policy, so deploys
-     *   (SSM Run Command) reach the box;
+     * - the AWS-managed `AmazonSSMManagedEC2InstanceDefaultPolicy`, so
+     *   deploys (SSM Run Command) reach the box. `AmazonSSMManagedInstanceCore`
+     *   does that too, and also lets the box read every parameter in the
+     *   account;
      * - `s3:GetObject` on `arn:aws:s3:::<slug>-<environment>-deploy/releases/*`
      *   and `.../bootstrap/*`, so the box can pull the releases it is sent
      *   and a first-boot script too large for user data;
@@ -3930,6 +4366,25 @@ export interface ComputeConfig {
   allowSsh?: boolean
 
   /**
+   * CIDR ranges allowed to reach SSH (port 22) (stacksjs/stacks#3621).
+   *
+   * - On AWS, SSH stays closed by default (SSM is used). When `sshCidrs` is
+   *   set, port 22 opens strictly to these CIDRs instead of `0.0.0.0/0`.
+   * - On Hetzner, SSH rules on app, load balancer, and services firewalls
+   *   restrict port 22 strictly to these CIDRs instead of `0.0.0.0/0` and `::/0`.
+   */
+  sshCidrs?: string[]
+
+  /**
+   * What the server's role may reach in AWS: by default the app's own
+   * buckets, mail domain and parameters, and nothing on `*`. Applies to the
+   * server of a generated CloudFormation stack. A box launched by the
+   * lightweight EC2 path runs as the role described at
+   * `server.iamInstanceProfile`, which this does not change.
+   */
+  permissions?: ServerPermissionsConfig
+
+  /**
    * Source ranges for inbound ports on the AWS security group (lightweight
    * EC2 path). Each entry replaces the default sources of its port, or opens
    * a port that is otherwise closed. Removing an entry revokes its rules on
@@ -4032,6 +4487,8 @@ export interface ComputeConfig {
   /**
    * Automatic unattended security/system updates (Forge's "maintenance"). When
    * enabled, installs `unattended-upgrades` and enables daily auto-updates.
+   * Off leaves the image's own setting, and Ubuntu's images have them on. Either
+   * way services are restarted one at a time after an update, not all at once.
    * @default true for PHP boxes
    */
   autoUpdates?: boolean
@@ -4082,11 +4539,79 @@ export interface ComputeConfig {
    * `pressure.highWaterPercent` it prunes on shorter windows and warns.
    *
    * The box owner configures this setting. Attached projects leave the
-   * owner's cleanup script and timer in place. On the owner, `false` turns
+   * owner's cleanup script and timer in place, and install the default one on
+   * a box that has none, as when no owner ever deploys. On the owner, `false` turns
    * the whole mechanism off, including a timer an earlier deploy installed.
    * Omit for the defaults.
    */
   hostCleanup?: boolean | ComputeHostCleanupConfig
+}
+
+/**
+ * What the role of a server in a generated stack may reach in AWS, beyond
+ * running the Systems Manager and CloudWatch agents and pulling its
+ * releases. Every statement names its resources; none is on `*`.
+ *
+ * Left alone, the role reaches what the stack itself declares for the app:
+ * the buckets under `infrastructure.storage` (with the KMS key of each that
+ * names one), the mail domain of `infrastructure.email` with the stack's
+ * configuration set, the parameters under `/<slug>/<environment>`, and the
+ * backup prefix of `compute.backups` when backups use the server's own
+ * credentials. A list given here replaces the default it has.
+ *
+ * @example
+ * ```ts
+ * compute: {
+ *   permissions: {
+ *     storage: ['uploads'],
+ *     emailIdentities: ['example.com', 'billing@other.example'],
+ *     parameterPaths: ['/my-app/production', '/shared'],
+ *     statements: [{
+ *       Sid: 'Jobs',
+ *       Effect: 'Allow',
+ *       Action: ['sqs:SendMessage', 'sqs:ReceiveMessage', 'sqs:DeleteMessage'],
+ *       Resource: 'arn:aws:sqs:us-east-1:111122223333:my-app-production-jobs',
+ *     }],
+ *   },
+ * }
+ * ```
+ */
+export interface ServerPermissionsConfig {
+  /**
+   * Entries of `infrastructure.storage` whose buckets the server lists,
+   * reads and writes (`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`).
+   * An empty list grants none of them.
+   * @default every entry
+   */
+  storage?: string[]
+  /** Buckets this stack does not declare that it lists, reads and writes, by bucket name. */
+  buckets?: string[]
+  /**
+   * ARNs of the customer managed KMS keys the buckets named in `buckets` are
+   * encrypted under. The key of a `storage` entry is granted with the entry.
+   */
+  bucketKeyArns?: string[]
+  /**
+   * SES identities it sends mail from: a domain, which covers every address
+   * at it, or one address.
+   * @default the domain of `infrastructure.email`
+   */
+  emailIdentities?: string[]
+  /**
+   * Names of the SES configuration sets it may send with.
+   * @default the stack's own, when `infrastructure.email` creates one
+   */
+  emailConfigurationSets?: string[]
+  /**
+   * Parameter Store paths it reads: each path, and every parameter under it.
+   * @default `/<slug>/<environment>`
+   */
+  parameterPaths?: string[]
+  /**
+   * Statements added as they are written, for anything the lists above do
+   * not cover: deleting objects, a queue, a table, a DNS zone.
+   */
+  statements?: IAMPolicyStatement[]
 }
 
 /** Inbound access to one port. See {@link ComputeConfig.ingress}. */
@@ -4185,7 +4710,7 @@ export interface ComputeReplaceStrategy {
   warmUp?: {
     /** Run on the new box after the release is deployed; a non-zero exit fails the deploy. */
     command?: string
-    /** Polled on the new box itself (over SSM, from loopback) until it answers 2xx/3xx. */
+    /** Polled on the new box itself (from loopback, over SSM on AWS and SSH on Hetzner) until it answers 2xx/3xx. */
     healthCheck?: {
       path: string
       /** @default 80 (the rpx gateway); without rpx, the checked site's own `port` */
@@ -4205,7 +4730,8 @@ export interface ComputeReplaceStrategy {
    *   old box stop for that moment.
    * - `'from-snapshot'`: a new volume is created from the volume's latest
    *   snapshot before the release is deployed, so the new box warms up on
-   *   its own copy and the old one keeps serving from the original.
+   *   its own copy and the old one keeps serving from the original. AWS
+   *   only: Hetzner has no volume snapshots.
    */
   volumes?: Record<string, 'move' | 'from-snapshot'>
 }
@@ -4385,15 +4911,21 @@ export interface ComputeMonitoringConfig {
    * instance itself is down or impaired; these can. Reconciled on every
    * provision: an alarm removed here is deleted, and alarms follow a
    * replacement instance.
+   *
+   * On the `ssh` provider, when the host is an EC2 instance in the
+   * project's region (found by its address), `cloud account:apply` and a
+   * Stacks deploy put the same alarms on that instance. A box the project
+   * does not own (a tenant on a shared host) never gets the recover action:
+   * moving the instance is its owner's call.
    */
   alarms?: ServerAlarmsConfig
 }
 
 /** An alarm on a box metric. `false` turns it off. */
 export interface ServerAlarmThreshold {
-  /** Seconds per evaluation period. @default 60 (status checks), 300 (CPU) */
+  /** Seconds per evaluation period. @default 60 (status checks), 300 (CPU), 3600 (network out) */
   periodSeconds?: number
-  /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU) */
+  /** Consecutive breaching periods before the alarm fires. @default 2 (status checks), 3 (CPU), 1 (network out) */
   evaluationPeriods?: number
 }
 
@@ -4415,7 +4947,44 @@ export interface BudgetConfig {
    * `<slug>-<environment>-alarms` topic of `compute.monitoring.alarms`). A
    * topic's access policy must allow `budgets.amazonaws.com` to publish.
    */
-  notify: { emails?: string[], topicArn?: string }
+  notify: {
+    emails?: string[]
+    topicArn?: string
+    /**
+     * Notify the environment's `<slug>-<environment>-alarms` topic of
+     * `compute.monitoring.alarms`, so budgets and alarms reach the same
+     * subscribers. ts-cloud lets `budgets.amazonaws.com` publish to it.
+     */
+    alarmTopic?: boolean
+  }
+  /**
+   * Only spend in these AWS regions counts, such as the region a build
+   * machine runs in. @default every region
+   */
+  regions?: string[]
+  /**
+   * Count credits and refunds against the budget. Off by default: an account
+   * running on credits nets to zero, so a budget that counted them would
+   * never fire however much was used. @default false
+   */
+  includeCredits?: boolean
+}
+
+/** One IAM policy statement, as AWS writes it. */
+export interface IamPolicyStatement {
+  Sid?: string
+  Effect: 'Allow' | 'Deny'
+  Action: string | string[]
+  Resource: string | string[]
+  Condition?: Record<string, Record<string, string | string[] | boolean>>
+}
+
+/** A least-privilege IAM identity. See {@link InfrastructureConfig.identities}. */
+export interface IdentityConfig {
+  /** What it is for, kept on the IAM user's `ts-cloud:purpose` tag. */
+  description?: string
+  /** Everything it may do; nothing else is allowed. */
+  statements: IamPolicyStatement[]
 }
 
 /** Box-level alarms. See {@link ComputeMonitoringConfig.alarms}. */
@@ -4432,11 +5001,27 @@ export interface ServerAlarmsConfig {
   /** Sustained CPU utilization. Off unless set. */
   cpu?: false | (ServerAlarmThreshold & { /** Percent. @default 80 */ threshold?: number })
   /**
+   * Bytes the instance sends, summed per period: a leak, a scrape or a runaway
+   * sync shows here before it shows on the bill, and it is the one bandwidth
+   * figure seen from outside the box. Off unless set.
+   */
+  networkOut?: false | (ServerAlarmThreshold & { /** Gigabytes (10^9 bytes) sent per period. */ gigabytes: number })
+  /**
    * Where alarms notify: an existing SNS topic, and/or email addresses (ts-cloud
    * creates `<slug>-<environment>-alarms` and subscribes them; each address
    * confirms once by email). Without either, alarms still fire and recover.
    */
-  notify?: { topicArn?: string, emails?: string[] }
+  notify?: {
+    topicArn?: string
+    emails?: string[]
+    /**
+     * HTTPS endpoints subscribed to the `<slug>-<environment>-alarms` topic,
+     * such as an app route that verifies each message (`verifySnsMessage`)
+     * and passes it on to mail and error tracking. The endpoint confirms the
+     * subscription itself, by fetching the `SubscribeURL` SNS sends it.
+     */
+    endpoints?: string[]
+  }
 }
 
 /** An application endpoint reporting its own object-storage egress. */
@@ -4555,6 +5140,11 @@ export interface ComputeWafConfig {
    * a root-only file on the box, never into the WAF config; the local audit log stays as fallback.
    */
   forward?: { url: string, token: string, intervalSeconds?: number }
+  /**
+   * HTTP methods CRS rule 911100 lets through. Unset keeps the CRS default, `GET HEAD POST OPTIONS`,
+   * which refuses an API's PUT, PATCH and DELETE once the mode is `blocking`.
+   */
+  allowedMethods?: string[]
 }
 
 /** One reviewed WAF rule exclusion. See {@link ComputeWafConfig.exclusions}. */
@@ -4758,7 +5348,7 @@ export interface VitessServiceConfig {
  */
 export interface PostgresServiceConfig {
   /**
-   * Exact Pantry release of `postgresql.org` to install (e.g. `'18.7'`).
+   * Exact Pantry release of `postgresql.org` to install (e.g. `'19.0'`).
    * Defaults to the release ts-cloud is tested against, so a box provisioned
    * later gets the same major as the ones before it. A deploy refuses to move
    * an existing box to another major in place and explains the
@@ -4805,6 +5395,137 @@ export interface TypesenseServiceConfig {
    * data directory) cannot be overridden here.
    */
   flags?: Record<string, string | number | boolean>
+  /**
+   * Seconds a deploy waits for Typesense to answer healthy after a restart.
+   * A restart reloads the whole index from disk, which takes minutes for
+   * millions of documents. Defaults to 60.
+   */
+  readyTimeoutSeconds?: number
+  /**
+   * On a host this project attaches to (`cloud.attachTo`): this project alone
+   * uses this Typesense, so its deploy installs it and keeps it current, as an
+   * owned box's deploy does. The host records the project as its owner, and
+   * the deploy refuses when the host's owner or another project already runs
+   * Typesense there. Has no effect on a box this project owns.
+   */
+  tenantOwned?: boolean
+}
+
+export interface ZigSearchBackupConfig {
+  /** S3 / GCS / Spaces / R2 bucket name holding content-addressed segment snapshots. */
+  bucket: string
+  /** Key prefix inside the bucket (e.g. `clusters/prod-eu`). */
+  prefix?: string
+  /** Optional custom S3-compatible endpoint (Hetzner Object Storage, R2, DO Spaces). */
+  endpoint?: string
+  /** Cloud region for the snapshot bucket. */
+  region?: string
+  /** systemd OnCalendar schedule (e.g. `'*-*-* 03:00:00'` or `'hourly'`). Defaults to `'hourly'`. */
+  schedule?: string
+  /** Days to retain daily snapshots. Defaults to 14. */
+  retentionDays?: number
+}
+
+export interface ZigSearchFirewallConfig {
+  /** Private VPC / WireGuard CIDR allowed to reach replication (8108) and metrics. Defaults to `'10.0.0.0/8'`. */
+  privateCidr?: string
+  /** Restrict SSH (22/tcp) to a bastion/control-plane CIDR; omit or `'none'` to disable public SSH (e.g. AWS SSM). */
+  sshCidr?: string
+  /** Open 80/tcp + 443/tcp+udp publicly for TLS search traffic. Defaults to true. */
+  allowPublicHttp?: boolean
+}
+
+export interface ZigSearchRaftPeerConfig {
+  /** Stable positive Raft voter ID (1..65535). */
+  id: number
+  /** Private VPC/WireGuard HTTP origin of the peer (e.g. `http://10.42.0.11:8108`). */
+  url: string
+}
+
+export interface ZigSearchRaftConfig {
+  /** This node's Raft voter ID (`--raft-node-id`). Must be >= 1. */
+  nodeId: number
+  /** Full private-network Raft peer mesh (`--raft-peers id=url,...`). */
+  peers: ZigSearchRaftPeerConfig[]
+}
+
+export interface ZigSearchServiceConfig {
+  /** Pinned zig-search release installed via Pantry. Defaults to '1.0.0'. */
+  version?: string
+  /** Private admin key: 32-256 URL-safe characters. Kept in root-only EnvironmentFile (`ZIG_SEARCH_ADMIN_KEY`). */
+  apiKey: string
+  /** Loopback by default; a dedicated or services node binds to its private/cluster IP. */
+  bindAddress?: string
+  /** HTTP port. Defaults to 8108. */
+  port?: number
+  /** Absolute data directory. Defaults to `/var/lib/ts-cloud-zig-search`. */
+  dataDir?: string
+  /** Worker threads (`--threads`). */
+  threads?: number
+  /** Result cache size in MiB (`--cache-mb`). Defaults to 64. */
+  cacheMb?: number
+  /** Default search timeout in ms (`--timeout-ms`). Defaults to 1000. */
+  timeoutMs?: number
+  /** Disable fsync on writes (`--no-sync`). Default false (durable). */
+  noSync?: boolean
+  /** systemd `MemoryMax` ceiling (e.g. `'4G'`). */
+  memoryMax?: string
+  /** systemd `MemoryHigh` reclaim threshold (e.g. `'3G'`). */
+  memoryHigh?: string
+  /** systemd `CPUQuota` (e.g. `'400%'`). */
+  cpuQuota?: string
+  /** Seconds to wait for authenticated `/health` + `/v1/collections` readiness. Defaults to 30. */
+  readyTimeoutSeconds?: number
+  /** Optional TLS hostname for dedicated clusters (e.g. `c-abc123.clusters.searchhq.org`). */
+  tlsDomain?: string
+  /** Reverse proxy terminating TLS on dedicated nodes (`'rpx'` or `'caddy'`). Defaults to `'caddy'`. */
+  proxyEngine?: 'rpx' | 'caddy'
+  /** Optional primary node URL (over private VPC/WireGuard) when running as a read replica. */
+  replicaOf?: string
+  /** Segment-shipping poll interval in seconds when `replicaOf` is set. Defaults to 5. */
+  replicaSyncIntervalSeconds?: number
+  /** Multi-writer Raft consensus configuration (`--raft-node-id`, `--raft-peers`). */
+  raft?: ZigSearchRaftConfig
+  /** Apply Linux kernel, mmap, THP, NVMe and BBR TCP tuning (`/etc/sysctl.d/99-zig-search.conf`). */
+  tuneKernel?: boolean
+  /** Optional raw NVMe/EBS block device (e.g. `/dev/nvme1n1`) to format XFS (`noatime`) and mount at `dataDir`. */
+  nvmeDevice?: string
+  /** Private VPC / WireGuard CIDR allowed to scrape `/metrics` and pull segment manifests. */
+  privateCidr?: string
+  /** Configure default-deny host firewall rules (UFW/nftables). */
+  firewall?: boolean | ZigSearchFirewallConfig
+  /** Automated zero-copy hard-link snapshots uploaded at idle I/O priority to object storage. */
+  backup?: ZigSearchBackupConfig
+  /** Attached tenant ownership flag (mirrors Typesense `tenantOwned`). */
+  tenantOwned?: boolean
+}
+
+/**
+ * On-box Guardian anti-malware daemon (`zavd`). See {@link ComputeServicesConfig.guardian}.
+ */
+export interface GuardianServiceConfig {
+  /** Pinned `zig-utils/zig-anti-virus` release version (e.g. `'0.5.0'`). @default '0.5.0' */
+  version?: string
+  /** Shared Unix socket path reachable by tenant units. @default '/run/zav/zavd.sock' */
+  socketPath?: string
+  /** Shared POSIX group owning the Unix socket. @default 'zav' */
+  socketGroup?: string
+  /** Optional loopback TCP port for clients that only speak TCP (disabled by default). */
+  tcpPort?: number
+  /** Loopback bind address when `tcpPort` is enabled (`'127.0.0.1'` or `'::1'`). @default '127.0.0.1' */
+  tcpAddr?: string
+  /** Worker threads for `zavd` (1..64). @default 8 */
+  maxThreads?: number
+  /** Hard systemd `MemoryMax` ceiling sized to `zavd`'s measured footprint. @default '128M' */
+  memoryMax?: string
+  /** Soft systemd `MemoryHigh` ceiling. @default '96M' */
+  memoryHigh?: string
+  /** systemd `OnCalendar` schedule for out-of-process signature updates. @default 'hourly' */
+  updateSchedule?: string
+  /** Allow unsigned local or development `.zavdb` databases. @default false */
+  allowUnsigned?: boolean
+  /** Tenant POSIX usernames added to `socketGroup` so their units can connect to `socketPath`. */
+  tenantUsers?: string[]
 }
 
 export interface ComputeServicesConfig {
@@ -4827,10 +5548,22 @@ export interface ComputeServicesConfig {
   postgres?: boolean | PostgresServiceConfig
   /** `version`: exact Pantry release of `redis.io`; defaults to the tested one. */
   redis?: boolean | { version?: string }
+  /** `version`: exact Pantry release of `valkey.io` (BSD Redis-compatible fork); defaults to the tested one. */
+  valkey?: boolean | { version?: string }
+  /** `version`: exact Pantry release of `dragonflydb.io` (multi-threaded Redis/Memcached-compatible store); defaults to the tested one. */
+  dragonfly?: boolean | { version?: string }
   memcached?: boolean | { version?: string }
   meilisearch?: boolean | { version?: string }
   /** Persistent authenticated search, with no development/default administrator key. */
   typesense?: false | TypesenseServiceConfig
+  /** Persistent on-disk full-text & vector search engine (`zig-search`). */
+  zigSearch?: false | ZigSearchServiceConfig
+  /**
+   * Provision the **Guardian** anti-malware daemon (`zavd`) on this box with a
+   * small `MemoryMax` ceiling, an out-of-process signature update timer, and a
+   * shared Unix socket reachable by tenant units.
+   */
+  guardian?: boolean | GuardianServiceConfig
 
   /**
    * Provision the **mail server** on this box - `mail`, the Zig SMTP/IMAP
@@ -5284,6 +6017,25 @@ export interface RpxLoadBalancerConfig {
   }
 }
 
+/**
+ * Which connections may name the visitor, and in which header. Mirrors rpx's
+ * own `TrustedProxiesConfig`, for the reason {@link RpxLoadBalancerConfig} does.
+ */
+export interface CdnTrustedProxiesConfig {
+  /**
+   * Request header holding the visitor's address, as exactly one address. The
+   * CDN must overwrite it on every request, which rules out `X-Forwarded-For`
+   * on most CDNs: they append to what the visitor sent.
+   */
+  header: string
+  /**
+   * IPv4 and IPv6 addresses or CIDR ranges the CDN connects from. List only
+   * addresses the CDN controls: whoever connects from one can claim to be
+   * any visitor.
+   */
+  ranges: string[]
+}
+
 /** CDN-in-front-of-gateway configuration (see {@link ComputeProxyConfig.cdn}). */
 export interface CdnFrontConfig {
   /**
@@ -5318,6 +6070,26 @@ export interface CdnFrontConfig {
   secret?: string
   /** Header name carrying {@link secret}. @default 'X-Origin-Verify' */
   secretHeader?: string
+  /**
+   * Tell upstreams the visitor's address instead of the CDN's.
+   *
+   * The gateway forwards the address that connected to it as `X-Forwarded-For`
+   * and `X-Real-IP`, and behind a CDN that is the CDN. With this set, a
+   * connection from one of the CDN's ranges may name the visitor in a header.
+   * It applies to the proxied routes of {@link frontedHosts}. Connections from
+   * anywhere else are treated as before, and their copy of the header is
+   * dropped.
+   *
+   * On by default when {@link provider} is `'cloudflare'`: it uses
+   * `CF-Connecting-IP` and the ranges Cloudflare publishes, as shipped with
+   * this version of ts-cloud. `false` turns it off. For another CDN, give the
+   * header and ranges.
+   *
+   * Needs rpx 0.11.68 or later on the box. A deploy says so when the gateway is
+   * older, and `cloud gateway:upgrade` upgrades it. An invalid value stops the
+   * deploy. @default true for Cloudflare, false otherwise
+   */
+  trustedProxies?: boolean | CdnTrustedProxiesConfig
   /** Enable CloudFront Origin Shield for the gateway origin. @default false */
   originShield?: boolean
   /** AWS region used by Origin Shield. Required when {@link originShield} is enabled. */
@@ -5447,11 +6219,16 @@ export interface CloudflareZoneSettingsConfig {
 export interface CloudflareCacheRulesConfig {
   /** Generate cache rules at all. @default true */
   enabled?: boolean
-  /** Extensions treated as immutable, fingerprinted build output. */
+  /** Extensions treated as static assets. */
   assetExtensions?: string[]
   /** Edge TTL for those assets, in seconds. @default 2592000 (30 days) */
   assetEdgeTtl?: number
-  /** Browser TTL for those assets, in seconds. @default 31536000 (1 year) */
+  /**
+   * Browser TTL for those assets, in seconds. Unset, the origin's own
+   * `Cache-Control` reaches the browser as sent: a year for the fingerprinted
+   * urls it knows, far less for names like `/favicon.svg` that never change.
+   * Set a number only when every asset url changes with its content.
+   */
   assetBrowserTtl?: number
   /** Edge TTL for HTML documents, in seconds. @default 3600 */
   documentEdgeTtl?: number
@@ -5479,22 +6256,43 @@ export interface DatabaseItemConfig {
   engine?: 'dynamodb' | 'postgres' | 'mysql'
   partitionKey?: string | { name: string; type: string }
   sortKey?: string | { name: string; type: string }
+  /**
+   * The Postgres or MySQL master user.
+   * @default 'postgres' for Postgres, 'admin' for MySQL
+   */
   username?: string
-  password?: string
+  /**
+   * Not accepted. The master password is generated in AWS Secrets Manager and
+   * the instance reads it from there, so a password is never written into the
+   * template. The stack output `<name>DatabaseSecretArn` names the secret.
+   */
+  password?: never
   storage?: number
   instanceClass?: string
+  /** The engine version. A major version alone takes RDS's current minor. @default '16' for Postgres, '8.4' for MySQL */
   version?: string
   allocatedStorage?: number
   maxAllocatedStorage?: number
+  /** A standby in a second availability zone that RDS fails over to. @default false */
   multiAZ?: boolean
+  /** Days of automated backups RDS keeps, from 7 to 35. @default 7 */
   backupRetentionDays?: number
+  /**
+   * The ARN of the KMS key that encrypts the storage, its backups and
+   * snapshots. Storage is always encrypted; unset, RDS uses the account's AWS
+   * managed key for RDS. Set it before the first deploy: CloudFormation
+   * replaces the instance when the key changes.
+   */
+  kmsKeyId?: string
   preferredBackupWindow?: string
   preferredMaintenanceWindow?: string
+  /** @default true */
   deletionProtection?: boolean
   streamEnabled?: boolean
   pointInTimeRecovery?: boolean
   billingMode?: string
   parameters?: Record<string, string | number>
+  /** The database created on the instance, and the app's `DB_DATABASE`. @default the database's key in `databases` */
   databaseName?: string
   enablePerformanceInsights?: boolean
   performanceInsightsRetention?: number
@@ -7295,12 +8093,30 @@ export interface LoadBalancerConfig {
   idleTimeout?: number
 
   /**
-   * Enable access logs
+   * Prevent accidental deletion of the load balancer (`deletion_protection.enabled`).
+   * @default false
    */
-  accessLogs?: {
+  deletionProtection?: boolean
+
+  /**
+   * Attach a regional AWS WAFv2 Web ACL directly to the Application Load Balancer
+   * (with `AWSManagedRulesCommonRuleSet` enabled by default).
+   * Pass `true` for the managed core rule set, `false` to opt out, or a config object.
+   */
+  waf?: boolean | WafConfig
+
+  /**
+   * Enable ALB access logs delivered to an S3 bucket (must use SSE-S3, because
+   * Elastic Load Balancing delivers access logs to SSE-S3 buckets only).
+   * Pass `true` to deliver to the stack's `logs` bucket (or a dedicated retained
+   * SSE-S3 bucket if no `storage.logs` bucket is declared), `false` to opt out,
+   * or an object to customize `bucket`, `prefix`, or `retain`.
+   */
+  accessLogs?: boolean | {
     enabled?: boolean
     bucket?: string
     prefix?: string
+    retain?: boolean
   }
 }
 

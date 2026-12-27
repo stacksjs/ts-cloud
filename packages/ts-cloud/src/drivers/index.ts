@@ -9,7 +9,7 @@ export { withComputeTargets } from './shared/pinned-driver'
 export { awsReplaceTransport, REPLACEMENT_ROLE, STANDBY_ROLE } from './aws/replace-transport'
 export { applyAwsSnapshotPolicies, buildAwsSnapshotPolicyDetails, planAwsSnapshotPolicies } from './aws/volume-snapshots'
 export type { AwsSnapshotPolicyPlan } from './aws/volume-snapshots'
-export { awsJobMachineApi, buildJobRunnerScript, judgeJobRun, launchJobMachine, reapJobMachines, resolveJobMachine } from './aws/job-machine'
+export { awsJobMachineApi, buildJobRunnerScript, jobRunKeys, judgeJobRun, launchJobMachine, listJobRuns, readJobLog, readJobRun, reapJobMachines, resolveJobMachine, resolveJobMachines } from './aws/job-machine'
 export type { JobLaunchResult, JobMachineApi, JobReapEvent, JobReapReport, JobStatus, JobStore, ResolvedJobMachine } from './aws/job-machine'
 export { AwsDriver } from './aws/driver'
 export {
@@ -197,6 +197,7 @@ export type {
   ProvisionedBox,
 } from './shared/box-provision'
 export {
+  buildAttachedHostCleanupDeployScript,
   buildHostCleanupDeployScript,
   buildHostCleanupExecutable,
   buildHostCleanupInstallScript,
@@ -247,6 +248,9 @@ export {
   RPX_LAUNCHER_PATH,
   RPX_PUBLIC_TLS_HOLD_VERSION,
   RPX_SERVICE_NAME,
+  resolveWildcardDnsCredentials,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardDnsCredentialsPath,
 } from './shared/rpx-gateway'
 export {
   CERT_COVERAGE_SOURCE,
@@ -267,6 +271,8 @@ export type {
   RpxGatewayConfig,
   RpxLbAppBox,
   RpxRoute,
+  WildcardDnsCredentials,
+  WildcardDnsProvider,
 } from './shared/rpx-gateway'
 export {
   buildCloudFrontOriginConfig,
@@ -275,3 +281,5 @@ export {
   MANAGED_ORIGIN_REQUEST_POLICY_ALL_VIEWER,
 } from './shared/cloudfront-origin'
 export type { BuildCloudFrontOriginOptions, OriginFrontedBehavior } from './shared/cloudfront-origin'
+export { AccountApplyError, accountReconcileStatements, applyAwsAccount, awsAccountApi, iamTagValue, hasAccountDeclarations, identityPath, identityPolicy, identityPolicyName, identityUserName, jobLauncherStatements, reconcileAwsAccount, s3ReadStatements, s3ReadWriteStatements, s3StorageEntries } from './aws/account'
+export type { AccountApi, AccountApplyOptions, AccountApplyResult, IdentityKey } from './aws/account'

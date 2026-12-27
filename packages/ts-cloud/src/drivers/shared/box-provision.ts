@@ -302,6 +302,8 @@ export class AwsBoxProvisioner implements BoxProvisioner {
       // char (an emoji in an echo line) would kill provisioning with an
       // InvalidCharacterError. Encode as UTF-8 first.
       UserData: Buffer.from(buildBoxUserData(spec), 'utf8').toString('base64'),
+      // IMDSv2 only: a request forged through the box cannot read its role's credentials.
+      MetadataOptions: { HttpTokens: 'required', HttpEndpoint: 'enabled' },
       TagSpecifications: [{ ResourceType: 'instance', Tags: tags }],
     })
     const instanceId = result.Instances?.[0]?.InstanceId

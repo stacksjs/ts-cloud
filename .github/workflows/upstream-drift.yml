@@ -22,6 +22,8 @@ on:
     paths:
       - 'packages/ts-cloud/src/deploy/dashboard-vitess.ts'
       - 'scripts/check-vitess-upstream.ts'
+      - 'packages/ts-cloud/src/cdn/cloudflare-ips.ts'
+      - 'scripts/check-cloudflare-ips.ts'
       - '.github/workflows/upstream-drift.yml'
 
 permissions:
@@ -33,6 +35,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A changed list fails the run, and the log names the ranges to edit.
+  cloudflare-ips:
+    name: Cloudflare address ranges
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Compare with the published list
+        run: bun scripts/check-cloudflare-ips.ts
+
   vitess:
     name: Vitess release assumptions
     runs-on: ubuntu-latest

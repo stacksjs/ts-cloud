@@ -254,6 +254,19 @@ describe('validateDeploymentConfig', () => {
     expect(warnings).toEqual([])
   })
 
+  it('reports an invalid CDN trustedProxies setting before the build', () => {
+    const validate = (cdn: object) => {
+      const config = makeConfig({ app: { root: '.', domain: 'a.example.com', start: 'bun run a', port: 3000 } }, true)
+      config.infrastructure!.compute!.proxy = { engine: 'rpx', cdn }
+      return validateDeploymentConfig(config).errors
+    }
+
+    expect(validate({ provider: 'cloudflare', trustedProxies: true })).toEqual([])
+    const errors = validate({ trustedProxies: { header: 'X-Client', ranges: ['10.0.0.0/33'] } })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('"10.0.0.0/33" is not an IP address or CIDR range')
+  })
+
   it('accepts a redirect site (domain + target, no root) with compute', () => {
     const { errors } = validateDeploymentConfig(
       makeConfig(

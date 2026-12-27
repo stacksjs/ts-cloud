@@ -1,8 +1,10 @@
-import type { ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
+import type { CdnFrontConfig, ComputeProxyConfig, SiteConfig } from '@ts-cloud/core'
 import { describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { CLOUDFLARE_IP_RANGES } from '../../src/cdn/cloudflare-ips'
 import {
   buildCertManagementCommands,
   buildRpxConfig,
@@ -23,7 +25,11 @@ import {
   RPX_LAUNCHER_PATH,
   RPX_SERVICE_NAME,
   RPX_SITES_DIR,
+  resolveWildcardDnsCredentials,
   usesRpxProxy,
+  WILDCARD_DNS_CREDENTIALS_DIR,
+  wildcardCertLines,
+  wildcardDnsCredentialsPath,
 } from '../../src/drivers/shared/rpx-gateway'
 
 const rpxProxy: ComputeProxyConfig = { engine: 'rpx' }
@@ -215,6 +221,118 @@ describe('buildRpxConfig', () => {
       cdn: { originDomain: 'origin.x.com', frontedHosts: ['x.com'] },
     }
     expect(buildRpxConfig(sites, { proxy }).originGuard).toBeUndefined()
+  })
+
+  describe('proxy.cdn.trustedProxies', () => {
+    const fronted: Record<string, SiteConfig> = {
+      app: { domain: 'example.com', root: '.', start: 'bun run server.ts', port: 3000, aliases: ['example.org', '*.example.com'] },
+      docs: { domain: 'example.com', path: '/docs', deploy: 'server', root: 'dist' },
+      pool: { domain: 'pool.example.com', proxyTo: '127.0.0.1:7700' },
+      old: { domain: 'old.example.com', redirect: 'https://example.com' },
+    }
+    const build = (cdn: CdnFrontConfig, from = fronted) => buildRpxConfig(from, { proxy: { engine: 'rpx', cdn }, slug: 'demo' })
+    const trusting = (cdn: CdnFrontConfig, from = fronted) =>
+      build(cdn, from).proxies.filter(route => route.trustedProxies).map(route => route.to).sort()
+
+    it('trusts Cloudflare on every proxied route, aliases included', () => {
+      const cdn: CdnFrontConfig = { provider: 'cloudflare' }
+      expect(trusting(cdn)).toEqual(['*.example.com', 'example.com', 'example.org', 'pool.example.com'])
+      // Static and redirect routes have no upstream to tell.
+      expect(build(cdn).proxies.filter(route => route.trustedProxies && (route.static || route.redirect))).toEqual([])
+      expect(build(cdn).proxies.find(route => route.to === 'pool.example.com')?.trustedProxies).toEqual({
+        header: 'CF-Connecting-IP',
+        ranges: [...CLOUDFLARE_IP_RANGES],
+      })
+    })
+
+    it('covers only the frontedHosts when they are listed', () => {
+      const only = (...frontedHosts: string[]) => trusting({ provider: 'cloudflare', trustedProxies: true, frontedHosts })
+      expect(only('Pool.example.com')).toEqual(['*.example.com', 'pool.example.com'])
+      expect(only('example.org')).toEqual(['example.org'])
+      expect(only('*.example.com')).toEqual(['*.example.com', 'pool.example.com'])
+      expect(only('elsewhere.net')).toEqual([])
+    })
+
+    it('takes an explicit header and ranges for another CDN', () => {
+      const config = build({ provider: 'cloudfront', trustedProxies: { header: ' X-Client ', ranges: [' 192.0.2.0/24', '2001:db8::1'] } })
+      expect(config.proxies.find(route => route.to === 'pool.example.com')?.trustedProxies)
+        .toEqual({ header: 'X-Client', ranges: ['192.0.2.0/24', '2001:db8::1'] })
+    })
+
+    it('covers a load-balanced route', () => {
+      const config = buildRpxLbConfig(fronted, [{ privateIp: '10.0.0.2' }, { privateIp: '10.0.0.3' }] as Parameters<typeof buildRpxLbConfig>[1], {
+        proxy: { engine: 'rpx', cdn: { provider: 'cloudflare', trustedProxies: true } },
+      })
+      const route = config.proxies.find(entry => entry.to === 'example.com' && entry.from)
+      expect(route?.from).toEqual(['10.0.0.2:3000', '10.0.0.3:3000'])
+      expect(route?.trustedProxies?.header).toBe('CF-Connecting-IP')
+    })
+
+    it('refuses what would stop the gateway', () => {
+      const ranges = (...list: unknown[]) => () => build({ trustedProxies: { header: 'X-Client', ranges: list as string[] } })
+      for (const bad of ['10.0.0.0/33', '2001:db8::/129', '10.0.0.0/', '10.0.0.0/8/8', '10.0.0', 'cloudflare', 'fe80::1%eth0', '', 7, null])
+        expect(ranges('192.0.2.1', bad)).toThrow('is not an IP address or CIDR range')
+      expect(ranges()).toThrow('at least one')
+      for (const header of ['', 'X Client', 'X-Client:', 'X-Client\r\nX-Other'])
+        expect(() => build({ trustedProxies: { header, ranges: ['192.0.2.1'] } })).toThrow('.header must name')
+      expect(() => build({ trustedProxies: 'yes' as unknown as true })).toThrow('must be true or')
+    })
+
+    it('has a short form for Cloudflare only', () => {
+      expect(() => build({ trustedProxies: true })).toThrow("needs provider: 'cloudflare'")
+      expect(() => build({ provider: 'cloudfront', trustedProxies: true })).toThrow("needs provider: 'cloudflare'")
+    })
+
+    it('is on for Cloudflare alone, and can be turned off', () => {
+      expect(JSON.stringify(build({ provider: 'cloudflare' }))).toBe(JSON.stringify(build({ provider: 'cloudflare', trustedProxies: true })))
+      expect(trusting({ provider: 'cloudflare', trustedProxies: false })).toEqual([])
+      expect(trusting({ provider: 'cloudfront' })).toEqual([])
+      expect(trusting({})).toEqual([])
+    })
+
+    it('says so when the gateway is too old for it', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'rpx-old-'))
+      const notice = async (version: string, cdn: CdnFrontConfig) => {
+        await mkdir(join(root, 'node_modules/@stacksjs/rpx'), { recursive: true })
+        await writeFile(join(root, 'node_modules/@stacksjs/rpx/package.json'), JSON.stringify({ name: '@stacksjs/rpx', version }, null, 2))
+        const script = buildRpxFragmentRefreshScript({ config: build(cdn), slug: 'demo' })
+        const from = script.findIndex(line => line.startsWith('__tsc_rpx_version='))
+        if (from < 0) return undefined
+        const child = Bun.spawn(['bash', '-c', ['set -euo pipefail', ...script.slice(from)].join('\n').replaceAll('/opt/rpx-gateway', root)], { stdout: 'pipe' })
+        const said = await new Response(child.stdout).text()
+        expect(await child.exited).toBe(0)
+        return said.trim()
+      }
+      try {
+        expect(await notice('0.11.65', { provider: 'cloudflare' })).toMatch(/^\[ts-cloud\] the gateway runs rpx 0\.11\.65, .*cloud gateway:upgrade$/)
+        for (const version of ['0.11.68', '0.11.70', '0.12.0']) expect(await notice(version, { provider: 'cloudflare' })).toBe('')
+        expect(await notice('0.11.65', { provider: 'cloudflare', trustedProxies: false })).toBeUndefined()
+      }
+      finally { await rm(root, { recursive: true, force: true }) }
+      for (const tenant of [true, false])
+        expect(buildRpxProvisionScript({ proxy: rpxProxy, config: build({ provider: 'cloudflare' }), slug: 'demo', tenant }).join('\n')).toContain('cloud gateway:upgrade')
+    })
+
+    it('changes nothing when it is off', () => {
+      const cdn: CdnFrontConfig = { provider: 'cloudflare', secret: 'shh', trustedProxies: false }
+      const pool = { pool: fronted.pool! }
+      expect(JSON.stringify(build(cdn, pool))).toBe(
+        '{"proxies":[{"to":"pool.example.com","from":"127.0.0.1:7700","id":"pool.example.com"}],'
+        + '"productionCerts":{"certsDir":"/etc/rpx/certs","certsDirServerNames":["pool.example.com"]},'
+        + '"https":true,"hostsManagement":false,"cleanup":{"hosts":false,"certs":false},'
+        + '"originGuard":{"header":"X-Origin-Verify","value":"shh","hosts":["pool.example.com"]}}',
+      )
+      // Turned on, the routes gain the one key and nothing else moves.
+      const on = build({ ...cdn, trustedProxies: true })
+      for (const route of on.proxies) delete route.trustedProxies
+      expect(JSON.stringify(on)).toBe(JSON.stringify(build(cdn)))
+    })
+
+    it('reaches rpx through the fragment merge', () => {
+      const merged = mergeRpxFragments([build({ provider: 'cloudflare', trustedProxies: true }), build({}, { other: { domain: 'other.net', proxyTo: '127.0.0.1:9' } })])
+      expect(merged.proxies.find(route => route.to === 'pool.example.com')?.trustedProxies?.ranges).toContain('173.245.48.0/20')
+      expect(merged.proxies.find(route => route.to === 'other.net')).not.toHaveProperty('trustedProxies')
+    })
   })
 
   it('skips a server-app without a port (not routable)', () => {
@@ -527,7 +645,8 @@ describe('buildRpxProvisionScript', () => {
     expect(script).toContain('rpx gateway assembler')
     expect(script).toContain('/opt/rpx-gateway')
     expect(script).toContain('ln -sfn /opt/rpx-gateway/node_modules /etc/rpx/node_modules')
-    expect(script).toContain('bun build --production --compile --outfile /etc/rpx/gateway.next /etc/rpx/gateway.ts')
+    // rpx's optional malware scanner is not on the host, so the bundler must not look for it.
+    expect(script).toContain('bun build --production --compile --external @zig-utils/anti-virus --outfile /etc/rpx/gateway.next /etc/rpx/gateway.ts')
     expect(script).toContain('ExecStart=/etc/rpx/gateway')
     expect(script).toContain('Environment=APP_ENV=production')
     expect(script).toContain('Environment=NODE_ENV=production')
@@ -590,7 +709,7 @@ describe('buildRpxProvisionScript', () => {
     // The launcher must be renamed into place BEFORE the gateway is (re)started,
     // or the restart reads a stale/absent launcher.
     expect(script.lastIndexOf(`mv -f "$__tsc_tmp" ${RPX_LAUNCHER_PATH}`)).toBeLessThan(
-      script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`),
+      script.indexOf(`\nsystemctl restart ${RPX_SERVICE_NAME}`),
     )
   })
 
@@ -753,19 +872,20 @@ describe('buildRpxProvisionScript for an attached tenant', () => {
 
     expect(script).toContain(`__tsc_rpx_before="$(sha256sum ${RPX_SITES_DIR}/wildloop.json 2>/dev/null | cut -d' ' -f1 || true)"`)
     expect(script).toContain(`__tsc_rpx_after="$(sha256sum ${RPX_SITES_DIR}/wildloop.json 2>/dev/null | cut -d' ' -f1 || true)"`)
-    expect(script).toContain('if [ "$__tsc_rpx_before" != "$__tsc_rpx_after" ]')
+    expect(script).toContain('elif [ "$__tsc_rpx_before" = "$__tsc_rpx_after" ]; then')
 
-    // The restart is inside that guard, never on its own line.
+    // One for a dead gateway, one for a change it cannot take live. Both sit
+    // inside a guard, never on their own line.
     const restartLines = script.split('\n').filter(line => line.includes(`systemctl restart ${RPX_SERVICE_NAME}`))
-    expect(restartLines).toHaveLength(1)
-    expect(restartLines[0].startsWith('  ')).toBe(true)
+    expect(restartLines).toHaveLength(2)
+    expect(restartLines.every(line => line.startsWith('  '))).toBe(true)
   })
 
   // An unchanged fragment must never be a reason to leave a dead gateway dead.
   it('restarts anyway when the gateway is not currently serving', () => {
     const script = tenantScript()
 
-    expect(script).toContain(`|| ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then`)
+    expect(script).toContain(`if ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then\n  systemctl restart ${RPX_SERVICE_NAME}`)
   })
 
   it('fails loudly when the owner has not provisioned a gateway yet', () => {
@@ -826,10 +946,11 @@ systemctl() {
     *) return 2 ;;
   esac
 }
+flock() { :; }
 `
     function refresh(port: number, active = true) {
       const config = buildRpxConfig({ ...sites, main: { ...sites.main, port } }, { proxy: rpxProxy })
-      const commands = buildRpxFragmentRefreshScript({ config, slug: 'my-app' }).join('\n').replaceAll(RPX_SITES_DIR, directory)
+      const commands = buildRpxFragmentRefreshScript({ config, slug: 'my-app' }).join('\n').replaceAll(RPX_SITES_DIR, directory).replaceAll('/etc/rpx', directory)
       const outcome = Bun.spawnSync(['bash', '-c', gatewayCommand + commands], {
         env: { ...process.env, GATEWAY_ACTIVE: active ? 'yes' : 'no' },
         stderr: 'pipe',
@@ -966,6 +1087,60 @@ describe('managed TLS (acmeChallengeWebroot + cert renewal)', () => {
     expect(script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`)).toBeLessThan(script.indexOf('acme:renew'))
   })
 
+  // Every restart takes every site on the box offline for a moment, so the
+  // script itself is run here with stand-ins for tlsx, bun and systemctl.
+  function runRenewal(setup: (certs: string) => void, tlsx: string): number {
+    const dir = mkdtempSync(join(tmpdir(), 'rpx-renew-'))
+    try {
+      const certs = join(dir, 'certs')
+      mkdirSync(certs)
+      setup(certs)
+      const cmds = buildCertManagementCommands({ proxy: tlsProxy, config: buildRpxConfig({ web: { domain: 'a.com', root: '.out', start: 'bun run a', port: 3000 } }, { proxy: tlsProxy }) })
+      const lines = cmds.join('\n').split('\n')
+      const script = lines.slice(lines.indexOf('#!/bin/sh'), lines.indexOf('TS_CLOUD_RENEW_EOF')).join('\n')
+        .replace(/^CERTS=.*$/m, `CERTS='${certs}'`)
+        .replace(/^TLSX=.*$/m, 'TLSX=tlsx')
+        .replace(/^BUN=.*$/m, 'BUN=true')
+      const log = join(dir, 'restarts')
+      writeFileSync(log, '')
+      const stubs = `systemctl() { echo "$@" >> '${log}'; }\nsha256sum() { cksum; }\ntlsx() {\n${tlsx}\n}\n`
+      const result = Bun.spawnSync(['sh', '-c', stubs + script], { stdout: 'pipe', stderr: 'pipe' })
+      expect(result.exitCode).toBe(0)
+      return readFileSync(log, 'utf8').split('\n').filter(line => line === `restart ${RPX_SERVICE_NAME}`).length
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const issue = 'if [ "$1" = acme:issue ]; then echo new > "$CERTS/$3.crt"; echo chain > "$CERTS/$3.chain.crt"; fi'
+
+  it('restarts the gateway once for a new certificate, not twice', () => {
+    // www.a.com has its certificate already, so only a.com is issued.
+    expect(runRenewal(certs => writeFileSync(join(certs, 'www.a.com.crt'), 'old'), issue)).toBe(1)
+  })
+
+  it('restarts the gateway once for a renewed certificate, and not at all when nothing changed', () => {
+    const existing = (certs: string) => ['a.com', 'www.a.com'].forEach(name => writeFileSync(join(certs, `${name}.crt`), 'old'))
+    expect(runRenewal(existing, 'if [ "$1" = acme:renew ]; then echo renewed > "$CERTS/a.com.crt"; fi')).toBe(1)
+    expect(runRenewal(existing, ':')).toBe(0)
+  })
+
+  it('puts the start limit where systemd reads it, and waits only for ports it had to clear', () => {
+    const lines = buildRpxProvisionScript({ proxy: rpxProxy, config: buildRpxConfig(sites, { proxy: rpxProxy }) }).join('\n').split('\n')
+    const unit = lines.slice(lines.indexOf('Description=rpx reverse-proxy gateway (managed by ts-cloud)'))
+    const service = unit.indexOf('[Service]')
+    expect(unit.slice(0, service)).toContain('StartLimitIntervalSec=120')
+    expect(unit.slice(0, service)).toContain('StartLimitBurst=5')
+    expect(unit.slice(service).join('\n')).not.toContain('StartLimit')
+
+    const pre = /^ExecStartPre=\/bin\/sh -c '(.*)'$/.exec(unit.find(line => line.startsWith('ExecStartPre='))!)![1]
+    const run = (fuser: number) => Bun.spawnSync(['sh', '-c', `fuser() { return ${fuser}; }; sleep() { echo waited; }; ${pre}`])
+    expect(run(1).stdout.toString()).toBe('')
+    expect(run(1).exitCode).toBe(0)
+    expect(run(0).stdout.toString()).toBe('waited\n')
+  })
+
   it('is a no-op without onDemandTls (no cert machinery in the script)', () => {
     const config = buildRpxConfig(sites, { proxy: rpxProxy })
     expect(buildCertManagementCommands({ proxy: rpxProxy, config })).toEqual([])
@@ -1025,7 +1200,7 @@ describe('per-app gateway registry (independent deploys)', () => {
     try {
       const proxy = { engine: 'rpx', onDemandTls: true } as const
       const site = (domain: string) => ({ web: { domain, port: 3000, root: '.output', start: 'bun api.ts' } })
-      const script = renderRpxAssembler(dir).replace("import { startProxies } from '@stacksjs/rpx'", `
+      const script = renderRpxAssembler(dir, undefined, join(dir, 'status')).replace("import { startProxies } from '@stacksjs/rpx'", `
 const startProxies = config => {
   const tls = config.onDemandTls
   const hosts = ['example.com', 'held.example.com', 'live.example.com']
@@ -1148,7 +1323,7 @@ const startProxies = config => {
     expect(script).toContain(`verbose: process.env.RPX_VERBOSE !== 'false'`)
     // Written as part of the launcher heredoc, before the unit starts it.
     expect(script.indexOf(`verbose: process.env.RPX_VERBOSE !== 'false'`)).toBeLessThan(
-      script.indexOf(`systemctl restart ${RPX_SERVICE_NAME}`),
+      script.indexOf(`\nsystemctl restart ${RPX_SERVICE_NAME}`),
     )
   })
 })
@@ -1329,6 +1504,169 @@ describe('site aliases', () => {
     expect(script).not.toMatch(/^\s*\.\s+"?\$envfile/m)
   })
 
+  it('reads the DNS keys from a root-only file outside the site, before the site env', () => {
+    expect(wildcardDnsCredentialsPath('training')).toBe('/etc/ts-cloud/dns-credentials/training.env')
+    const script = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training' }).join('\n')
+    expect(script).toContain(`DNS_CREDENTIALS='/etc/ts-cloud/dns-credentials/training.env'`)
+    const own = script.indexOf('dns_env "$DNS_CREDENTIALS" PORKBUN_API_KEY')
+    const fallback = script.indexOf('dns_env "$envfile" PORKBUN_API_KEY')
+    expect(own).toBeGreaterThan(-1)
+    expect(fallback).toBeGreaterThan(own)
+  })
+
+  it('writes the DNS keys the deploy holds to that file, owner-only, and nowhere else', () => {
+    const dnsCredentials = { porkbunApiKey: 'pk1_test-key', porkbunSecretKey: 'sk1_test-secret' }
+    const commands = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training', dnsCredentials })
+    const script = commands.join('\n')
+    const file = '/etc/ts-cloud/dns-credentials/training.env'
+    expect(script).toContain(`install -d -m 0700 ${WILDCARD_DNS_CREDENTIALS_DIR}`)
+    expect(script).toContain('PORKBUN_API_KEY=pk1_test-key\nPORKBUN_SECRET_KEY=sk1_test-secret')
+    expect(script).toContain(`chmod 0600 ${file}`)
+    // Each value appears once: in the credentials file, never in the renewal
+    // script (0755 under /etc/rpx) or a unit file.
+    expect(script.split('pk1_test-key').length).toBe(2)
+    expect(script.split('sk1_test-secret').length).toBe(2)
+    // In place before the first renewal run needs it.
+    expect(script.indexOf(`chmod 0600 ${file}`)).toBeLessThan(script.lastIndexOf('/etc/rpx/renew-certs-training.sh || true'))
+    expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+  })
+
+  it('leaves the file on the box alone when the deploy holds no DNS keys', () => {
+    const script = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training' }).join('\n')
+    expect(script).not.toContain('TS_CLOUD_DNS_CREDENTIALS_EOF')
+    expect(script).not.toContain('rm -f /etc/ts-cloud/dns-credentials/training.env')
+  })
+
+  it('removes the file once the project has no wildcard left', () => {
+    const plain = buildRpxConfig({ main: { domain: 'hq.training', root: '.', start: 'bun serve.js', port: 3032 } }, { proxy: tlsProxy, slug: 'training' })
+    const dnsCredentials = { porkbunApiKey: 'pk1_test-key', porkbunSecretKey: 'sk1_test-secret' }
+    const script = buildCertManagementCommands({ config: plain, proxy: tlsProxy, slug: 'training', dnsCredentials }).join('\n')
+    expect(script).toContain('rm -f /etc/ts-cloud/dns-credentials/training.env')
+    expect(script).not.toContain('pk1_test-key')
+  })
+
+  it('resolves the deploy\'s DNS keys from its environment, refusing values a file line cannot hold', () => {
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: ' pk1 ', PORKBUN_SECRET_KEY: 'sk1' })).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_API_KEY: 'sk1' })).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1' })).toBeUndefined()
+    expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1\nINJECTED=1', PORKBUN_SECRET_KEY: 'sk1' })).toBeUndefined()
+    expect(resolveWildcardDnsCredentials({})).toBeUndefined()
+  })
+
+  describe('a zone on Cloudflare', () => {
+    const both = { PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_KEY: 'sk1', CLOUDFLARE_API_TOKEN: ' cf-token ' }
+    const onCloudflare = buildRpxConfig(aliased, { proxy: tlsProxy, slug: 'training', dnsProvider: 'cloudflare' })
+
+    it('takes the declared provider\'s keys and never the registrar\'s', () => {
+      expect(resolveWildcardDnsCredentials(both, 'cloudflare')).toEqual({ cloudflareApiToken: 'cf-token' })
+      expect(resolveWildcardDnsCredentials({ ...both, CLOUDFLARE_ZONE_ID: 'zone1' }, 'cloudflare')).toEqual({ cloudflareApiToken: 'cf-token', cloudflareZoneId: 'zone1' })
+      expect(resolveWildcardDnsCredentials({ PORKBUN_API_KEY: 'pk1', PORKBUN_SECRET_KEY: 'sk1' }, 'cloudflare')).toBeUndefined()
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf-token' }, 'porkbun')).toBeUndefined()
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf\nINJECTED=1' }, 'cloudflare')).toBeUndefined()
+    })
+
+    it('without a declared provider keeps Porkbun first, then Cloudflare', () => {
+      expect(resolveWildcardDnsCredentials(both)).toEqual({ porkbunApiKey: 'pk1', porkbunSecretKey: 'sk1' })
+      expect(resolveWildcardDnsCredentials({ CLOUDFLARE_API_TOKEN: 'cf-token' })).toEqual({ cloudflareApiToken: 'cf-token' })
+    })
+
+    it('names the provider in the renewal script and writes only its token to the root-only file', () => {
+      const script = buildCertManagementCommands({ config: onCloudflare, proxy: tlsProxy, slug: 'training', dnsCredentials: { cloudflareApiToken: 'cf-token' } }).join('\n')
+      expect(script).toContain(`wildcard 'hq.training' '/var/www/training-main/shared/.env' 'cloudflare'`)
+      expect(script).toContain('\nCLOUDFLARE_API_TOKEN=cf-token\n')
+      expect(script.split('cf-token').length).toBe(2)
+      expect(Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(script) }).exitCode).toBe(0)
+    })
+
+    it('declares no provider for one the renewal unit cannot write to', () => {
+      const config = buildRpxConfig(aliased, { proxy: tlsProxy, slug: 'training', dnsProvider: 'route53' })
+      expect(config.wildcardCerts?.[0]).not.toHaveProperty('dnsProvider')
+    })
+  })
+
+  describe('the renewal script, run', () => {
+    // The wildcard lines under sh with a stand-in tlsx that prints the keys it
+    // was handed: which file wins is behaviour, not a string in the script.
+    function renew(files: { credentials?: string, siteEnv?: string, dnsProvider?: 'porkbun' | 'cloudflare', issued?: boolean }): string {
+      const dir = mkdtempSync(join(tmpdir(), 'ts-cloud-wildcard-'))
+      try {
+        const credentialsFile = join(dir, 'dns-credentials.env')
+        const siteEnvFile = join(dir, 'site.env')
+        if (files.credentials !== undefined) writeFileSync(credentialsFile, files.credentials)
+        if (files.siteEnv !== undefined) writeFileSync(siteEnvFile, files.siteEnv)
+        const stub = join(dir, 'tlsx.sh')
+        writeFileSync(stub, files.dnsProvider === 'cloudflare' || files.credentials?.includes('CLOUDFLARE')
+          ? 'echo "tlsx $1 $(echo "$*" | grep -o -- "--dns-provider [a-z]*") token=$CLOUDFLARE_API_TOKEN zone=$CLOUDFLARE_ZONE_ID porkbun=${PORKBUN_API_KEY-unset}"\n'
+          : 'echo "tlsx key=$PORKBUN_API_KEY secret=$PORKBUN_SECRET_KEY"\n')
+        if (files.issued) writeFileSync(join(dir, '_wildcard.hq.training.crt'), 'pem')
+        const script = [
+          'set -u',
+          `CERTS='${dir}'`,
+          `EMAIL='hello@hq.training'`,
+          `TLSX='sh ${stub}'`,
+          ...wildcardCertLines([{ domain: '*.hq.training', dnsProvider: files.dnsProvider, dnsEnvFile: siteEnvFile }], credentialsFile),
+        ].join('\n')
+        const env = { PATH: process.env.PATH }
+        const result = Bun.spawnSync(['sh'], { stdin: Buffer.from(script), env })
+        expect(result.exitCode).toBe(0)
+        return result.stdout.toString().trim()
+      }
+      finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    it('renews with the root-only file when the site env holds no keys', () => {
+      expect(renew({ credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n', siteEnv: 'APP_NAME=Training\n' }))
+        .toBe('tlsx key=pk-root secret=sk-root')
+      expect(renew({ credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n' }))
+        .toBe('tlsx key=pk-root secret=sk-root')
+    })
+
+    it('prefers the root-only file over keys an older deploy left in the site env', () => {
+      expect(renew({
+        credentials: 'PORKBUN_API_KEY=pk-root\nPORKBUN_SECRET_KEY=sk-root\n',
+        siteEnv: 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n',
+      })).toBe('tlsx key=pk-root secret=sk-root')
+    })
+
+    it('falls back to the site env on a box an older client deployed', () => {
+      expect(renew({ siteEnv: 'PORKBUN_API_KEY="pk-site"\nPORKBUN_SECRET_KEY=\'sk-site\'\n' }))
+        .toBe('tlsx key=pk-site secret=sk-site')
+    })
+
+    it('never mixes a key from one file with a secret from the other', () => {
+      expect(renew({
+        credentials: 'PORKBUN_API_KEY=pk-root\n',
+        siteEnv: 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n',
+      })).toBe('tlsx key=pk-site secret=sk-site')
+    })
+
+    it('issues and renews at Cloudflare with the token alone', () => {
+      const credentials = 'CLOUDFLARE_API_TOKEN=cf-token\n'
+      const siteEnv = 'PORKBUN_API_KEY=pk-site\nPORKBUN_SECRET_KEY=sk-site\n'
+      expect(renew({ credentials, siteEnv, dnsProvider: 'cloudflare' }))
+        .toBe('tlsx acme:issue --dns-provider cloudflare token=cf-token zone= porkbun=unset')
+      expect(renew({ credentials: `${credentials}CLOUDFLARE_ZONE_ID=zone1\n`, siteEnv, dnsProvider: 'cloudflare', issued: true }))
+        .toBe('tlsx acme:renew --dns-provider cloudflare token=cf-token zone=zone1 porkbun=unset')
+      // No declared provider: the token the box holds says where the zone is.
+      expect(renew({ credentials, siteEnv, issued: true }))
+        .toBe('tlsx acme:renew --dns-provider cloudflare token=cf-token zone= porkbun=unset')
+    })
+
+    it('never falls back to the registrar when the zone is declared at Cloudflare', () => {
+      const output = renew({ credentials: 'PORKBUN_API_KEY=pk\nPORKBUN_SECRET_KEY=sk\n', dnsProvider: 'cloudflare', issued: true })
+      expect(output).toContain('wildcard *.hq.training skipped: no CLOUDFLARE_API_TOKEN')
+      expect(output).not.toContain('tlsx ')
+    })
+
+    it('skips, without failing the unit, when neither file holds the keys', () => {
+      const output = renew({ siteEnv: 'APP_NAME=Training\n' })
+      expect(output).toContain('wildcard *.hq.training skipped')
+      expect(output).not.toContain('tlsx key=')
+    })
+  })
+
   it('names dns-01 in the renewal unit when it renews a wildcard', () => {
     const script = buildCertManagementCommands({ config, proxy: tlsProxy, slug: 'training' }).join('\n')
     expect(script).toContain('Description=Issue/renew rpx gateway TLS certs for training (tlsx http-01 + dns-01 wildcard)')
@@ -1370,9 +1708,11 @@ describe('gateway package-only upgrades', () => {
     const commands = buildRpxUpgradeScript({ version: '0.11.61' })
     const script = commands.join('\n')
     expect(script).toContain('add @stacksjs/rpx@0.11.61')
+    expect(script).toContain('build --production --compile --external @zig-utils/anti-virus --outfile')
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.indexOf('mv /opt/rpx-gateway'))
     expect(script.indexOf('build --production --compile')).toBeLessThan(script.lastIndexOf('systemctl restart'))
-    expect(script).not.toContain('sites.d')
+    // It reads the routes to check them, and writes none.
+    expect(script).not.toContain('sites.d/')
     expect(script).not.toContain('/etc/systemd/system')
     expect(script).not.toContain('daemon-reload')
     expect(script).not.toContain('acme:')

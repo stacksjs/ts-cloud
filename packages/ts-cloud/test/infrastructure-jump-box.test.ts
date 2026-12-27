@@ -58,8 +58,18 @@ describe('infrastructure.jumpBox', () => {
     expect(instance.Properties.KeyName).toBeUndefined()
     expect(securityGroup.Properties.SecurityGroupIngress).toEqual([])
     expect(securityGroup.Properties.SecurityGroupEgress[0].CidrIp).toBe('0.0.0.0/0')
-    expect(role.Properties.ManagedPolicyArns).toContain('arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
+    expect(role.Properties.ManagedPolicyArns).toEqual(['arn:aws:iam::aws:policy/AmazonSSMManagedEC2InstanceDefaultPolicy'])
     expect(instance.Properties.SubnetId).toEqual({ Ref: 'PublicSubnet1' })
+  })
+
+  it('has a role that reaches nothing in the account but the agent\'s own service (stacksjs/stacks#3624)', () => {
+    // AmazonSSMManagedInstanceCore, the policy it carried, also allows
+    // ssm:GetParameter(s) on every parameter: anyone with a shell on the box
+    // could read them all.
+    const { role } = jumpBox(generate({ jumpBox: { databaseTools: true, keyName: 'ops' } }))
+
+    expect(role.Properties.ManagedPolicyArns).not.toContain('arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
+    expect(role.Properties.Policies).toBeUndefined()
   })
 
   it('adds SSH only when a key pair or source ranges are configured', () => {
@@ -100,6 +110,36 @@ describe('infrastructure.jumpBox', () => {
 
     expect(named.instance.Properties.UserData['Fn::Base64']['Fn::Sub'][1].FileSystemId.Ref).toContain('Logs')
     expect(byId.instance.Properties.UserData['Fn::Base64']['Fn::Sub'][1].FileSystemId).toBe('fs-0123abcd')
+  })
+
+  /** The one inline policy a mount adds to the role. */
+  const efsAccess = (fileSystemId: unknown) => [{
+    PolicyName: 'EFSAccess',
+    PolicyDocument: {
+      Version: '2012-10-17',
+      Statement: [{
+        Effect: 'Allow',
+        Action: ['elasticfilesystem:ClientMount', 'elasticfilesystem:ClientWrite', 'elasticfilesystem:ClientRootAccess'],
+        Resource: { 'Fn::Sub': ['arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${FileSystemId}', { FileSystemId: fileSystemId }] },
+      }],
+    },
+  }]
+
+  it('lets the role act as a client of the file system it mounts, and of no other (stacksjs/stacks#3624)', () => {
+    // The grant used to be on `*`: every file system in the account.
+    const template = generate({ jumpBox: { mountEfs: 'logs' }, fileSystem: { shared: {}, logs: {} } } as never)
+    const { instance, role } = jumpBox(template)
+    const mounted = instance.Properties.UserData['Fn::Base64']['Fn::Sub'][1].FileSystemId
+
+    expect(mounted.Ref).toContain('Logs')
+    expect(template.Resources[mounted.Ref].Type).toBe('AWS::EFS::FileSystem')
+    expect(role.Properties.Policies).toEqual(efsAccess(mounted))
+  })
+
+  it('scopes the grant to an EFS id given as one', () => {
+    const { role } = jumpBox(generate({ jumpBox: { mountEfs: 'fs-0123abcd' } }))
+
+    expect(role.Properties.Policies).toEqual(efsAccess('fs-0123abcd'))
   })
 
   it('refuses mountEfs: true without exactly one file system to mount', () => {

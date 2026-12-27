@@ -53,6 +53,8 @@ export interface ManagedRuleGroup {
   vendorName: string
   ruleName: string
   excludedRules?: string[]
+  /** Defaults to `'none'` (enforce rule group actions); pass `'count'` to count matches without blocking. */
+  overrideAction?: 'none' | 'count'
 }
 
 /**
@@ -360,6 +362,7 @@ export class Security {
       Name: rule.name,
       Priority: rule.priority,
       Statement: managedRuleStatement,
+      OverrideAction: rule.overrideAction === 'count' ? { Count: {} } : { None: {} },
       VisibilityConfig: {
         SampledRequestsEnabled: true,
         CloudWatchMetricsEnabled: true,

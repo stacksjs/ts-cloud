@@ -51,6 +51,7 @@ const config: BunPressConfig = {
       text: 'Features',
       items: [
         { text: 'AWS Resources', link: '/features/aws' },
+        { text: 'AWS Hardening', link: '/features/aws-hardening' },
         { text: 'Serverless (Vapor replacement)', link: '/features/serverless' },
         { text: 'Laravel (Forge replacement)', link: '/features/laravel' },
         { text: 'Dashboard & Collaborators', link: '/features/dashboard-collaborators' },

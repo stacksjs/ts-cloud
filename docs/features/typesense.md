@@ -70,6 +70,32 @@ by the reconcile that runs once the volume is mounted.
 are accepted; the ones ts-cloud sets itself (key, addresses, ports, data
 directory) cannot be overridden.
 
+A restart reloads the whole index from disk before Typesense answers healthy,
+which takes minutes for millions of documents. A deployment waits
+`readyTimeoutSeconds` for it (default 60, at most 7200) before it fails.
+
+### On a host you attach to
+
+Attach mode (`cloud.attachTo`) installs nothing on the owner's host. When this
+project is the only one using a Typesense on that host, declare it
+`tenantOwned: true` and the project's deployment installs and reconciles it as
+an owned box's deployment would:
+
+```ts
+typesense: {
+  apiKey: process.env.TYPESENSE_API_KEY || '',
+  dataDir: '/data/typesense',
+  readyTimeoutSeconds: 1200,
+  tenantOwned: true,
+}
+```
+
+The host records the project in `/etc/ts-cloud/typesense.owner`. A deployment
+refuses a Typesense the host owner runs, one another project owns, and the
+owner's own reconcile refuses one a tenant owns. A unit written by hand in
+ts-cloud's shape before ownership was recorded, with the description
+`ts-cloud managed Typesense` and the same `--data-dir`, is taken over.
+
 ### Moving the data directory
 
 ts-cloud records the directory it last started Typesense with. If `dataDir`
@@ -129,7 +155,7 @@ The application receives matching `TYPESENSE_HOST`, `TYPESENSE_PORT`,
 `TYPESENSE_PROTOCOL` and `TYPESENSE_API_KEY` settings. Dashboard responses redact
 the key, and generic golden images exclude the authenticated instance. Attach
 mode checks that the owner provides the declared engine and does not install it
-on somebody else's server.
+on somebody else's server, unless the project declares it `tenantOwned`.
 
 The optional real-host regression uses a Pantry-equipped Linux host reached as
 root over SSH. It creates randomly named fixture resources, verifies real

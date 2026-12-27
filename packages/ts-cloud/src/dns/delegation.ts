@@ -27,6 +27,7 @@
  */
 
 import type { CreateRecordResult, DnsProvider, DnsRecord, DnsRecordResult, DnsRecordType } from './types'
+import { isParkingRecord } from '../deploy/server-dns'
 import { PROXIABLE_RECORD_TYPES } from './types'
 
 /**
@@ -229,6 +230,19 @@ export async function delegateZone(options: DelegationOptions): Promise<Delegati
         record,
         status: 'skipped',
         reason: `${record.type} describes the delegation itself; ${host.name} owns it`,
+      })
+      continue
+    }
+
+    // A registrar's parking placeholder is not something the owner set up, and
+    // the apex one is an `ALIAS`, a type most hosts cannot hold. Copying it
+    // would either park the new zone too or, where the type does not exist,
+    // fail and block the delegation of every freshly bought domain.
+    if (isParkingRecord(record)) {
+      report.records.push({
+        record,
+        status: 'skipped',
+        reason: `${registrar.name}'s parking placeholder; the deploy publishes the real records`,
       })
       continue
     }

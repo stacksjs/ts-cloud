@@ -6,6 +6,7 @@
  * view of it so the driver, the dashboard and the CLI read `serverId` and
  * friends without a cast at every call site.
  */
+import type { ReplaceDeployState } from '../shared/replace-deploy'
 import type { DriverState } from '../shared/driver-state'
 import { driverStatePath as sharedDriverStatePath, readDriverState as sharedReadDriverState, writeDriverState as sharedWriteDriverState } from '../shared/driver-state'
 
@@ -42,6 +43,15 @@ export interface HetznerDriverState {
    */
   lbServerId?: number
   appServerIds?: number[]
+  /**
+   * The Floating IPs DNS points at when `compute.deployStrategy` is `replace`:
+   * a replace deploy moves them to the new box in one call each, which the
+   * primary IP (movable only while its server is off) cannot do.
+   */
+  floatingIpv4?: string
+  floatingIpv6?: string
+  /** The last replace deploy, for rollback and finalize. */
+  replace?: ReplaceDeployState
 }
 
 /**

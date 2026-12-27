@@ -1,7 +1,24 @@
 import type { ApplicationLoadBalancer, AutoScalingGroup, AutoScalingLaunchConfiguration, AutoScalingScalingPolicy, EC2Instance, EC2SecurityGroup, ECSCluster, ECSService, ECSTaskDefinition, IAMRole, LambdaFunction, Listener, TargetGroup } from '@ts-cloud/aws-types'
 import type { EnvironmentType } from '../types'
+import type { ServerPermissions } from './server-permissions'
 import { Fn } from '../intrinsic-functions'
 import { generateLogicalId, generateResourceName } from '../resource-naming'
+import { serverPermissionStatements, SSM_AGENT_POLICY_ARN } from './server-permissions'
+
+/**
+ * The metadata options every instance this module builds is launched with:
+ * the instance metadata service answers only a request that carries a session
+ * token (IMDSv2). A request forged through the app (SSRF) is a plain GET and
+ * cannot fetch one, so it cannot read the instance role's credentials. The
+ * CIS AWS Foundations benchmark asks for it of every instance.
+ *
+ * The hop limit is left as the instance has it: lowering it to 1 would cut
+ * off a container on the box that uses the instance's role.
+ */
+export const IMDSV2_REQUIRED: Readonly<{ HttpTokens: 'required', HttpEndpoint: 'enabled' }> = Object.freeze({
+  HttpTokens: 'required',
+  HttpEndpoint: 'enabled',
+})
 
 export interface ServerOptions {
   slug: string
@@ -242,6 +259,7 @@ export class Compute {
       Properties: {
         ImageId: imageId,
         InstanceType: instanceType,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         Tags: [
           { Key: 'Name', Value: resourceName },
           { Key: 'Environment', Value: environment },
@@ -989,6 +1007,7 @@ echo "Bun server setup complete!"
       Properties: {
         ImageId: imageId,
         InstanceType: instanceType,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         BlockDeviceMappings: [
           {
             DeviceName: '/dev/xvda',
@@ -1508,9 +1527,14 @@ echo "Bun server setup complete!"
    * Create a JumpBox (Bastion Host) for access to private resources.
    *
    * Shell access is SSM Session Manager (`aws ssm start-session`): the role
-   * carries AmazonSSMManagedInstanceCore and Amazon Linux 2023 ships the
-   * agent, so no key pair and no open port are needed. `keyName` adds SSH on
-   * top, and only then - or when `allowedCidrs` is given - is port 22 opened.
+   * carries the agent's policy and Amazon Linux 2023 ships the agent, so no
+   * key pair and no open port are needed. `keyName` adds SSH on top, and only
+   * then - or when `allowedCidrs` is given - is port 22 opened.
+   *
+   * The role reaches nothing else in the account. Its agent policy is
+   * AmazonSSMManagedEC2InstanceDefaultPolicy, which is
+   * AmazonSSMManagedInstanceCore without the read of every parameter, and
+   * `mountEfs` adds an NFS client's permissions on that one file system.
    *
    * The image is the region's current Amazon Linux 2023, resolved from AWS's
    * public SSM parameter for the instance type's architecture. It used to be
@@ -1614,9 +1638,8 @@ echo "Bun server setup complete!"
             },
           ],
         },
-        ManagedPolicyArns: [
-          'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore', // For SSM Session Manager
-        ],
+        // For SSM Session Manager.
+        ManagedPolicyArns: [SSM_AGENT_POLICY_ARN],
         Policies: mountEfs
           ? [
               {
@@ -1631,7 +1654,8 @@ echo "Bun server setup complete!"
                         'elasticfilesystem:ClientWrite',
                         'elasticfilesystem:ClientRootAccess',
                       ],
-                      Resource: '*',
+                      // The file system it mounts, not every one in the account.
+                      Resource: Fn.Sub('arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${FileSystemId}', { FileSystemId: mountEfs.fileSystemId }),
                     },
                   ],
                 },
@@ -1693,6 +1717,7 @@ echo "\${FileSystemId}:/ ${mountPath} efs _netdev,tls,nofail 0 0" >> /etc/fstab
         SubnetId: subnetId,
         SecurityGroupIds: [Fn.Ref(securityGroupLogicalId)] as any,
         IamInstanceProfile: Fn.Ref(instanceProfileLogicalId) as any,
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         UserData: (mountEfs
           ? { 'Fn::Base64': Fn.Sub(userDataScript, { FileSystemId: mountEfs.fileSystemId }) }
           : Fn.Base64(userDataScript)) as any,
@@ -3247,8 +3272,17 @@ ufw --force enable
     domain?: string
     userData?: string
     allowedPorts?: number[]
+    /** CIDR ranges allowed to reach SSH (port 22). When non-empty, port 22 opens strictly to these CIDRs instead of 0.0.0.0/0. */
+    sshCidrs?: string[]
     volumeSize?: number
     volumeType?: 'gp2' | 'gp3' | 'io1' | 'io2'
+    /**
+     * What the server's role may do beyond running the Systems Manager and
+     * CloudWatch agents: the buckets, mail identities and parameters that
+     * are the app's own, and any statements added to them. Nothing when
+     * omitted.
+     */
+    permissions?: ServerPermissions
   }): {
     instance: EC2Instance
     securityGroup: EC2SecurityGroup
@@ -3282,8 +3316,10 @@ ufw --force enable
       domain,
       userData,
       allowedPorts = [22, 80, 443],
+      sshCidrs,
       volumeSize = 20,
       volumeType = 'gp3',
+      permissions,
     } = options
 
     const resources: Record<string, any> = {}
@@ -3292,19 +3328,43 @@ ufw --force enable
     const sgResourceName = generateResourceName({ slug, environment, resourceType: 'server-sg' })
     const securityGroupLogicalId = generateLogicalId(sgResourceName)
 
+    const ingressRules: Array<Record<string, unknown>> = []
+    for (const port of allowedPorts) {
+      if (port === 22 && sshCidrs && sshCidrs.length > 0)
+        continue
+      ingressRules.push({
+        IpProtocol: 'tcp',
+        FromPort: port,
+        ToPort: port,
+        CidrIp: '0.0.0.0/0',
+        Description: `Port ${port}`,
+      })
+    }
+    if (sshCidrs && sshCidrs.length > 0) {
+      const uniqueCidrs = [...new Set(sshCidrs.map(c => c.trim()).filter(Boolean))]
+      for (const cidr of uniqueCidrs) {
+        const isIpv4 = /^(?:\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/.test(cidr)
+        const isIpv6 = /^[\da-f:]+\/\d{1,3}$/i.test(cidr) && cidr.includes(':')
+        if (!isIpv4 && !isIpv6) {
+          throw new Error(`Invalid SSH CIDR ${JSON.stringify(cidr)}: expected an IPv4 or IPv6 CIDR range (e.g. 203.0.113.0/24).`)
+        }
+        ingressRules.push({
+          IpProtocol: 'tcp',
+          FromPort: 22,
+          ToPort: 22,
+          ...(isIpv6 ? { CidrIpv6: cidr } : { CidrIp: cidr }),
+          Description: `SSH from ${cidr}`,
+        })
+      }
+    }
+
     const securityGroup: EC2SecurityGroup = {
       Type: 'AWS::EC2::SecurityGroup',
       Properties: {
         GroupName: sgResourceName,
         GroupDescription: `Security group for ${slug} server`,
         VpcId: vpcId,
-        SecurityGroupIngress: allowedPorts.map((port) => ({
-          IpProtocol: 'tcp',
-          FromPort: port,
-          ToPort: port,
-          CidrIp: '0.0.0.0/0',
-          Description: `Port ${port}`,
-        })),
+        SecurityGroupIngress: ingressRules as any,
         SecurityGroupEgress: [
           {
             IpProtocol: '-1',
@@ -3324,6 +3384,12 @@ ufw --force enable
     const roleResourceName = generateResourceName({ slug, environment, resourceType: 'server-role' })
     const roleLogicalId = generateLogicalId(roleResourceName)
 
+    // What the app on the server may reach: its own buckets, mail identities
+    // and parameters, and nothing when none are named. The role used to
+    // allow S3, SES, Route 53 and Parameter Store actions on every resource
+    // in the account (stacksjs/stacks#3624).
+    const appStatements = serverPermissionStatements(permissions)
+
     const instanceRole: IAMRole = {
       Type: 'AWS::IAM::Role',
       Properties: {
@@ -3339,51 +3405,21 @@ ufw --force enable
           ],
         },
         ManagedPolicyArns: [
-          'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore',
+          // The agent's permissions without AmazonSSMManagedInstanceCore's
+          // read of every parameter in the account.
+          SSM_AGENT_POLICY_ARN,
           'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy',
         ],
-        Policies: [
-          {
-            PolicyName: 'StacksServerPermissions',
-            PolicyDocument: {
-              Version: '2012-10-17',
-              Statement: [
+        ...(appStatements.length > 0
+          ? {
+              Policies: [
                 {
-                  Effect: 'Allow',
-                  Action: [
-                    'ses:SendEmail',
-                    'ses:SendRawEmail',
-                    'ses:SendBulkEmail',
-                    'ses:VerifyDomainIdentity',
-                    'ses:VerifyDomainDkim',
-                    'ses:GetIdentityDkimAttributes',
-                    'ses:GetIdentityVerificationAttributes',
-                  ],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: ['s3:GetObject', 's3:PutObject', 's3:ListBucket'],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: [
-                    'route53:ChangeResourceRecordSets',
-                    'route53:ListResourceRecordSets',
-                    'route53:GetHostedZone',
-                  ],
-                  Resource: '*',
-                },
-                {
-                  Effect: 'Allow',
-                  Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                  Resource: '*',
+                  PolicyName: 'StacksServerPermissions',
+                  PolicyDocument: { Version: '2012-10-17', Statement: appStatements },
                 },
               ],
-            },
-          },
-        ],
+            }
+          : {}),
       },
     }
     resources[roleLogicalId] = instanceRole
@@ -3415,6 +3451,9 @@ ufw --force enable
         SubnetId: subnetId,
         SecurityGroupIds: [Fn.Ref(securityGroupLogicalId) as unknown as string],
         IamInstanceProfile: Fn.Ref(profileLogicalId) as unknown as string,
+        // Changing MetadataOptions updates the running instance in place;
+        // CloudFormation does not replace it.
+        MetadataOptions: { ...IMDSV2_REQUIRED },
         BlockDeviceMappings: [
           {
             DeviceName: '/dev/xvda',
@@ -3491,6 +3530,8 @@ ufw --force enable
       domain: string
       runtime?: 'bun' | 'node'
       webServer?: 'nginx' | 'caddy'
+      /** What the app on the server may reach. Nothing when omitted. */
+      permissions?: ServerPermissions
     }): {
       instance: EC2Instance
       securityGroup: EC2SecurityGroup
@@ -3534,6 +3575,8 @@ ufw --force enable
       keyName: string
       runtime?: 'bun' | 'node'
       installRedis?: boolean
+      /** What the app on the server may reach. Nothing when omitted. */
+      permissions?: ServerPermissions
     }): {
       instance: EC2Instance
       securityGroup: EC2SecurityGroup

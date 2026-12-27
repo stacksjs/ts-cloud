@@ -57,7 +57,7 @@ export function resolveSessionSecret(cwd: string): string {
   const secret = randomBytes(32).toString('base64url')
   try {
     mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, `${secret}\n`)
+    writeFileSync(file, `${secret}\n`, { mode: 0o600 })
     chmodSync(file, 0o600)
   } catch {
     // Can't persist (read-only checkout) — the secret still works for this
@@ -131,7 +131,13 @@ export function readCookie(header: string | null, name: string): string | undefi
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
     if (eq < 0) continue
-    if (part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim())
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim())
+      } catch {
+        return undefined
+      }
+    }
   }
   return undefined
 }

@@ -15,7 +15,7 @@ import { runtimeIsolationDirectives, runtimeIsolationSetup, runtimeIsolationUser
 import type { SharedPathEntry, SiteLivenessConfig } from '@ts-cloud/core'
 import type { ReleasePaths } from './releases'
 import { formatEnvFile } from './env-file'
-import { buildActivateRelease, buildDeployLock, buildDisableStaleInstances, buildRecordPreviousRelease, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPromoteStagedRelease, buildPruneReleases, buildResetReleaseDir, buildStrandedReleaseTrap, dedupeSharedPaths, DEFAULT_KEEP_RELEASES, releasePaths, stxBundleCacheDir, stxImageCacheDir } from './releases'
+import { buildActivateRelease, buildDeployLock, buildDisableStaleInstances, buildRecordPreviousRelease, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPruneReleases, buildRemoveTwinRelease, buildResetReleaseDir, buildSelectRelease, buildStrandedReleaseTrap, dedupeSharedPaths, DEFAULT_KEEP_RELEASES, releasePaths, SELECTED_RELEASE_ID, stxBundleCacheDir, stxImageCacheDir } from './releases'
 import { sqliteSharedPaths } from './sqlite-shared-path'
 import { PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
 
@@ -235,20 +235,31 @@ export function buildClearAutoMemoryHigh(
  * and being committed past 100 per cent is normal and fine. What is not fine
  * is being at 500 per cent and nobody knowing.
  */
-export function buildCommitmentReport(): string[] {
+export function buildCommitmentReport(cgroupRoot = '/sys/fs/cgroup', meminfo = '/proc/meminfo'): string[] {
+  const slice = `${cgroupRoot}/system.slice`
   return [
     // Leaf `.service` cgroups only. A glob that also matched slice directories
     // would count a slice AND every service inside it, and a warning that
     // overstates is worse than none - the first person to check it stops
-    // believing the next one. This total does include infrastructure services
-    // (clamav, postgres) alongside app units, which is correct: they are
-    // claiming the same RAM.
-    `TS_CLOUD_COMMIT=$(for f in /sys/fs/cgroup/system.slice/*.service/memory.high /sys/fs/cgroup/system.slice/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; echo "$v"; done | awk '{s+=$1} END {print int(s/1048576)}')`,
-    `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)`,
+    // believing the next one. This total counts infrastructure services
+    // (such as ts-cloud-zavd.service and postgres, as well as legacy clamd
+    // units on boxes not yet migrated) alongside app units, which is correct:
+    // they are claiming the same RAM.
+    //
+    // One line per unit, "<MB> <unit>", largest first. The unit is named
+    // without its release (`acme-web@3f2a1c9` is `acme-web`), so the report
+    // says whose the memory is: a total on its own is read as the deploying
+    // project's problem, when on a shared box it is usually someone else's.
+    `TS_CLOUD_CLAIMS=$(for f in ${slice}/*.service/memory.high ${slice}/*.slice/*.service/memory.high; do [ -f "$f" ] || continue; v=$(cat "$f" 2>/dev/null); [ "$v" = "max" ] && continue; u=\${f%/memory.high}; u=\${u##*/}; u=\${u%.service}; echo "$((v / 1048576)) \${u%%@*}"; done | sort -k1,1nr -k2,2)`,
+    `TS_CLOUD_COMMIT=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | awk '{s+=$1} END {print int(s)}')`,
+    // awk picks the first five itself. `head -5` stops reading, and under
+    // `pipefail` that fails the deploy whenever printf is still writing.
+    `TS_CLOUD_TOP=$(printf '%s\\n' "$TS_CLOUD_CLAIMS" | awk 'NF && n < 5 {printf "%s%s %sM", (n++ ? ", " : ""), $2, $1}')`,
+    `TS_CLOUD_RAM=$(awk '/^MemTotal:/{print int($2/1024)}' ${meminfo})`,
     `if [ -n "$TS_CLOUD_COMMIT" ] && [ "$TS_CLOUD_COMMIT" -gt 0 ] && [ "$TS_CLOUD_RAM" -gt 0 ]; then`
     + ` TS_CLOUD_PCT=$((TS_CLOUD_COMMIT * 100 / TS_CLOUD_RAM));`
-    + ` if [ "$TS_CLOUD_PCT" -gt 300 ]; then echo "[ts-cloud] WARNING: services on this box declare \${TS_CLOUD_COMMIT}M of MemoryHigh against \${TS_CLOUD_RAM}M of RAM (\${TS_CLOUD_PCT}% committed). Soft ceilings, so this is not fatal - but no ceiling can protect the box once enough of them are drawn on at once.";`
-    + ` else echo "[ts-cloud] memory commitment: \${TS_CLOUD_COMMIT}M declared against \${TS_CLOUD_RAM}M RAM (\${TS_CLOUD_PCT}%)"; fi; fi`,
+    + ` if [ "$TS_CLOUD_PCT" -gt 300 ]; then echo "[ts-cloud] WARNING: services on this box declare \${TS_CLOUD_COMMIT}M of MemoryHigh against \${TS_CLOUD_RAM}M of RAM (\${TS_CLOUD_PCT}% committed). Soft ceilings, so this is not fatal - but no ceiling can protect the box once enough of them are drawn on at once. Largest: \${TS_CLOUD_TOP}.";`
+    + ` else echo "[ts-cloud] memory commitment: \${TS_CLOUD_COMMIT}M declared against \${TS_CLOUD_RAM}M RAM (\${TS_CLOUD_PCT}%). Largest: \${TS_CLOUD_TOP}."; fi; fi`,
   ]
 }
 
@@ -558,10 +569,10 @@ export function buildZeroDowntimeCutover(options: ZeroDowntimeCutoverOptions): s
     // SO_REUSEPORT support can't share its port, so the very first
     // zero-downtime deploy does one last stop-then-start cutover.
     `if [ -f /etc/systemd/system/${serviceName} ] && systemctl is-active --quiet ${serviceName}; then echo "[ts-cloud] retiring pre-zero-downtime unit ${serviceName} (one-time restart cutover)"; systemctl stop ${serviceName}; TS_CLOUD_LEGACY_STOPPED=1; fi`,
-    // `restart` starts an inactive new-SHA instance just like `start`, but it
-    // also refreshes an already-active same-SHA instance after its release
-    // directory and EnvironmentFile were atomically replaced. A plain start
-    // is a no-op in that retry case and strands the process in a deleted cwd.
+    // `restart`, not `start`: an instance left running by a deploy that was
+    // interrupted before it went live has had its folder replaced since, and
+    // a plain start would leave it serving from the deleted one. The release
+    // being served is never this instance (see buildSelectRelease).
     'TS_CLOUD_STARTED_AT="@$(date +%s)"',
     `systemctl restart ${instance}`,
     // Gate 1: the instance must stay active for the whole window. A crash on
@@ -648,7 +659,8 @@ export function buildZeroDowntimeCutover(options: ZeroDowntimeCutoverOptions): s
 
 function buildBeforeReleaseReset(paths: ReleasePaths, commands: string[]): string[] {
   if (!commands.length) return []
-  const target = quoteShellArg(paths.release)
+  // Double quotes: the folder's name is a shell variable by now.
+  const target = `"${paths.release}"`
   return [`if [ -e ${target} ] || [ -L ${target} ]; then`, ...commands, 'fi']
 }
 
@@ -660,7 +672,10 @@ export interface BuildSiteDeployScriptOptions {
   artifactFetch: string[]
   /** Site base dir holding `releases/`, `shared/`, `current`. Default `/var/www/<site>`. */
   appDir?: string
-  /** Unique id for this release dir (typically the commit sha). */
+  /**
+   * What is being deployed (typically the commit sha), and the name of its
+   * release dir unless that is already live. See `buildSelectRelease`.
+   */
   releaseId: string
   execStart: string
   envEntries: Record<string, string>
@@ -848,7 +863,7 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
   ]
   const zeroDowntime = options.zeroDowntime ?? port != null
   const base = options.appDir ?? `/var/www/${siteName}`
-  const paths = releasePaths(base, releaseId)
+  const paths = releasePaths(base, SELECTED_RELEASE_ID)
   const unitBase = `${slug}-${siteName}`
   const serviceName = `${unitBase}.service`
   const tarball = releaseTarballTmpPath(slug, siteName, releaseId)
@@ -877,12 +892,11 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
     // buildDeployLock): a second deploy racing the first is how a release dir
     // gets `rm -rf`'d while it is still being extracted into.
     ...buildDeployLock(paths),
+    // Under the lock, so what is live cannot change before it is used.
+    ...buildSelectRelease(base, releaseId),
     ...artifactFetch,
     ...buildEnsureReleaseLayout(paths, sharedPaths),
-    // Unpack this deploy into its own release dir. When that id is the one
-    // being served — the same commit deployed twice, a retry after an
-    // interrupted run — it is staged beside the live tree and swapped in
-    // below, rather than deleted out from under the running service.
+    // Unpack this deploy into its own release dir, never the one being served.
     ...buildBeforeReleaseReset(paths, beforeResetCommands),
     // A refused drain must not give cleanup ownership of an existing target.
     // After the drain succeeds, remove any newly half-built non-current release.
@@ -891,7 +905,7 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
     // A laptop's archived uid/gid has no ownership authority on this host.
     // Root otherwise restores it (e.g. macOS uid 501), and Git refuses to
     // serve restored repositories as dubiously owned. Keep the deploy owner.
-    `tar xzf ${tarball} --no-same-owner -C "$TS_CLOUD_STAGED"`,
+    `tar xzf ${tarball} --no-same-owner -C ${paths.release}`,
     // Drop the staged tarball once extracted — don't leave a world-readable
     // copy of the release (or a stale one for a later deploy to trip over).
     `rm -f ${tarball}`,
@@ -907,7 +921,6 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
     // shared box — the "stacksjs.com intermittently served another site" bug.
     // Bun natively loads `.env`/`.env.<mode>`, so strip every env file here, not
     // just the shared one.
-    ...buildPromoteStagedRelease(paths),
     // `envEntries` is the authoritative, already-resolved runtime environment.
     // Remove deploy-time env files from the artifact before linking shared/.env:
     // Bun loads `.env.production` after `.env`, so committed ciphertext otherwise
@@ -921,7 +934,7 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
   ]
 
   if (zeroDowntime && port != null) {
-    const instance = `${unitBase}@${releaseId}.service`
+    const instance = `${unitBase}@${SELECTED_RELEASE_ID}.service`
     const gatePath = healthCheckPath
       ? healthCheckPath.startsWith('/')
         ? healthCheckPath
@@ -966,9 +979,10 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
         ? buildAutoMemoryHigh(`${unitBase}@.service`)
         : [...buildClearAutoMemoryHigh(`${unitBase}@.service`), ...buildCommitmentReport()]),
       ...buildSliceReconcile(instance),
-      ...buildZeroDowntimeCutover({ paths, unitBase, releaseId, port, healthCheckPath: gatePath, healthGateSeconds }),
+      ...buildZeroDowntimeCutover({ paths, unitBase, releaseId: SELECTED_RELEASE_ID, port, healthCheckPath: gatePath, healthGateSeconds }),
       ...postActivateCommands,
       ...buildPruneReleases(paths, keepReleases),
+      ...buildRemoveTwinRelease(paths),
       // The deploy gate proves this release came up. Nothing after today
       // proves it is still answering, which is what the timer below is for.
       ...(liveness === false
@@ -1035,10 +1049,11 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
     // check straight after `restart` passed a release that crashed a second
     // later, and the restart loop that followed was the live release. A
     // failure puts `current` back and restarts the previous release.
-    `for TS_CLOUD_I in $(seq 1 ${Math.max(1, healthGateSeconds)}); do sleep 1; systemctl is-active --quiet ${serviceName} || { echo "[ts-cloud] release ${releaseId} of ${serviceName} did not stay up — restoring the previous release" >&2; journalctl -u ${serviceName} -n 50 --no-pager >&2 || true; if [ -n "$TS_CLOUD_PREV_CURRENT" ] && [ -d "$TS_CLOUD_PREV_CURRENT" ] && [ "$(readlink -f "$TS_CLOUD_PREV_CURRENT")" != "$(readlink -f ${paths.release})" ]; then ln -sfn "$TS_CLOUD_PREV_CURRENT" ${paths.current}.tmp && mv -Tf ${paths.current}.tmp ${paths.current}; systemctl restart ${serviceName} || true; fi; exit 1; }; done`,
+    `for TS_CLOUD_I in $(seq 1 ${Math.max(1, healthGateSeconds)}); do sleep 1; systemctl is-active --quiet ${serviceName} || { echo "[ts-cloud] release ${SELECTED_RELEASE_ID} of ${serviceName} did not stay up — restoring the previous release" >&2; journalctl -u ${serviceName} -n 50 --no-pager >&2 || true; if [ -n "$TS_CLOUD_PREV_CURRENT" ] && [ -d "$TS_CLOUD_PREV_CURRENT" ] && [ "$(readlink -f "$TS_CLOUD_PREV_CURRENT")" != "$(readlink -f ${paths.release})" ]; then ln -sfn "$TS_CLOUD_PREV_CURRENT" ${paths.current}.tmp && mv -Tf ${paths.current}.tmp ${paths.current}; systemctl restart ${serviceName} || true; fi; exit 1; }; done`,
     ...buildRecordPreviousRelease(paths),
     ...postActivateCommands,
     ...buildPruneReleases(paths, keepReleases),
+    ...buildRemoveTwinRelease(paths),
     // Only a ported service can be probed over HTTP. A worker or scheduler has
     // no port to ask, so it gets no timer rather than a check that would call
     // every one of them dead.
@@ -1062,7 +1077,10 @@ export interface BuildStaticSiteDeployScriptOptions {
   artifactFetch: string[]
   /** Site base dir holding `releases/`, `current`. Default `/var/www/<site>`. */
   appDir?: string
-  /** Unique id for this release dir (typically the commit sha). */
+  /**
+   * What is being deployed (typically the commit sha), and the name of its
+   * release dir unless that is already live. See `buildSelectRelease`.
+   */
   releaseId: string
   /** Past releases to keep for rollback. @default {@link DEFAULT_KEEP_RELEASES} */
   keepReleases?: number
@@ -1089,7 +1107,7 @@ export interface BuildStaticSiteDeployScriptOptions {
 export function buildStaticSiteDeployScript(options: BuildStaticSiteDeployScriptOptions): string[] {
   const { siteName, artifactFetch, releaseId, keepReleases = DEFAULT_KEEP_RELEASES, preStartCommands = [], postActivateCommands = [], beforeResetCommands = [] } = options
   const base = options.appDir ?? `/var/www/${siteName}`
-  const paths = releasePaths(base, releaseId)
+  const paths = releasePaths(base, SELECTED_RELEASE_ID)
   const tarball = releaseTarballTmpPath(options.slug, siteName, releaseId)
 
   const preStart = releasePreStart(paths.release, preStartCommands)
@@ -1097,17 +1115,17 @@ export function buildStaticSiteDeployScript(options: BuildStaticSiteDeployScript
   return [
     'set -euo pipefail',
     ...buildDeployLock(paths),
+    // Same rule as buildSiteDeployScript: never unpack over the tree the
+    // docroot currently points at.
+    ...buildSelectRelease(base, releaseId),
     ...artifactFetch,
     ...buildEnsureReleaseLayout(paths, []),
-    // Same staging rule as buildSiteDeployScript: never delete the tree the
-    // docroot currently points at.
     ...buildBeforeReleaseReset(paths, beforeResetCommands),
     // A refused drain must not give cleanup ownership of an existing target.
     // After the drain succeeds, remove any newly half-built non-current release.
     buildStrandedReleaseTrap(paths),
     ...buildResetReleaseDir(paths),
-    `tar xzf ${tarball} --no-same-owner -C "$TS_CLOUD_STAGED"`,
-    ...buildPromoteStagedRelease(paths),
+    `tar xzf ${tarball} --no-same-owner -C ${paths.release}`,
     // Drop the staged tarball once extracted (see buildSiteDeployScript).
     `rm -f ${tarball}`,
     ...preStart,
@@ -1115,6 +1133,7 @@ export function buildStaticSiteDeployScript(options: BuildStaticSiteDeployScript
     ...buildActivateRelease(paths),
     ...postActivateCommands,
     ...buildPruneReleases(paths, keepReleases),
+    ...buildRemoveTwinRelease(paths),
   ]
 }
 

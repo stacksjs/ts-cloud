@@ -14,7 +14,7 @@
  *   the job's environment are written over that SSH session into a root-only
  *   file. The key pair is deleted before launch returns.
  * - **On the machine** a runner stripes the instance-store drives, proves the
- *   upload path, runs the script, uploads `$JOB_ARTIFACT_DIR`, and writes a
+ *   upload path, runs the script, uploads `$JOB_ARTIFACT_DIR` (on failure too), and writes a
  *   status record (state, step, log tail) to the bucket: every five minutes
  *   from a detached heartbeat, and once more with the final state before it
  *   shuts itself down. A twelve-hour (by default) shutdown is scheduled first
@@ -72,8 +72,12 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
   if (!artifact?.bucket || artifact.prefix === undefined) throw new Error(`${where}.artifact needs a bucket and a prefix`)
   for (const key of ['accessKeyIdEnv', 'secretAccessKeyEnv'] as const)
     if (!artifact[key] || !ENV_NAME.test(artifact[key])) throw new Error(`${where}.artifact.${key} must name an environment variable`)
-  for (const key of Object.keys(job.env ?? {}))
+  for (const [key, value] of Object.entries(job.env ?? {})) {
     if (!ENV_NAME.test(key) || key.startsWith('JOB_')) throw new Error(`${where}.env.${key}: names are upper-case identifiers, and JOB_ is reserved`)
+    // A config read through a typed env can hand over `true` or `42`: the
+    // machine gets text, so say which one is not, rather than fail at launch.
+    if (typeof value !== 'string') throw new Error(`${where}.env.${key} must be a string, not ${value === null ? 'null' : typeof value} (${String(value)}); wrap it in String()`)
+  }
   const maxAgeHours = job.maxAgeHours ?? 12
   if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0 || maxAgeHours > 72) throw new Error(`${where}.maxAgeHours must be above 0 and at most 72`)
   const silenceMinutes = job.silenceMinutes ?? 60
@@ -105,10 +109,12 @@ export function resolveJobMachine(config: CloudConfig, name: string): ResolvedJo
 }
 
 /** Where a run's records live in the artifact bucket. */
-export function jobRunKeys(job: Pick<ResolvedJobMachine, 'artifact'>, runId: string): { status: string, preflight: string, artifacts: string } {
+export function jobRunKeys(job: Pick<ResolvedJobMachine, 'artifact'>, runId: string): { status: string, log: string, preflight: string, artifacts: string } {
   const base = job.artifact.prefix ? `${job.artifact.prefix}/` : ''
   return {
     status: `${base}_runs/${runId}/status.json`,
+    /** The whole log, uploaded when the run ends, failed or not. */
+    log: `${base}_runs/${runId}/job.log`,
     preflight: `${base}_runs/${runId}/preflight`,
     artifacts: `${base}${runId}/`,
   }
@@ -152,8 +158,14 @@ put() { # file key content-type
     -H "Content-Type: $3" -T "$1" "\${JOB_S3_ENDPOINT}/\${JOB_BUCKET}/$2" >/dev/null
 }
 
-report() { # state [line]
-  python3 - "$1" "\${2:-}" > status.json.tmp <<'TS_CLOUD_JOB_STATUS'
+# The runner and the heartbeat both report. One at a time, each from a file of
+# its own: sharing one mixed two records into text no reader could parse. A
+# RUNNING that waited behind the final state is dropped, or it would replace it.
+report() { ( # state [line]
+  exec 9> status.lock
+  if command -v flock >/dev/null; then flock 9; fi
+  if [ "$1" = RUNNING ] && [ -f STATUS ]; then exit 0; fi
+  python3 - "$1" "\${2:-}" > "status.json.$1.$$" <<'TS_CLOUD_JOB_STATUS'
 import json, os, sys, datetime
 def read(path):
     try:
@@ -166,12 +178,21 @@ print(json.dumps({
     'tail': tail, 'updatedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }))
 TS_CLOUD_JOB_STATUS
-  mv status.json.tmp status.json
+  mv "status.json.$1.$$" status.json
   put status.json "\${JOB_STATUS_KEY}" application/json
+) }
+
+upload_artifacts() {
+  ( cd "$JOB_ARTIFACT_DIR" && find . -type f -print0 | while IFS= read -r -d '' file; do
+      put "$file" "\${JOB_ARTIFACT_PREFIX}\${file#./}" application/octet-stream
+    done )
 }
 
 finish() { # state [line]
   echo "$1" > STATUS
+  # The whole log, before the final status: a failed machine terminates, and
+  # the status keeps only its tail.
+  if [ -n "\${JOB_LOG_KEY:-}" ]; then put job.log "\${JOB_LOG_KEY}" 'text/plain; charset=utf-8' || true; fi
   for attempt in 1 2 3; do report "$1" "\${2:-}" && break; sleep 10; done
   # Reported; nothing left for this machine to do. A shutdown terminates it.
   shutdown -h +1 >/dev/null 2>&1 || true
@@ -194,7 +215,16 @@ echo $$ > runner.pid
 shutdown -P +${backstopMinutes} >/dev/null 2>&1 || true
 exec >> job.log 2>&1
 set -E
-trap 'finish FAILED "failed in step $(cat STEP 2>/dev/null) at line $LINENO"' ERR
+# A job that fails still uploads what it left in $JOB_ARTIFACT_DIR (its
+# reports, the reason it failed): the machine is about to go, and a failed run
+# is the one whose details are wanted. The status, FAILED, says what they are.
+fail() { # line
+  trap - ERR
+  set +e
+  if [ "$(cat STEP 2>/dev/null)" = job ] && [ -d "\${JOB_ARTIFACT_DIR:-}" ]; then upload_artifacts || true; fi
+  finish FAILED "$1"
+}
+trap 'fail "failed in step $(cat STEP 2>/dev/null) at line $LINENO"' ERR
 setsid nohup bash /root/ts-cloud-job/runner.sh heartbeat >/dev/null 2>&1 < /dev/null &
 report RUNNING "started" || true
 
@@ -228,9 +258,7 @@ step "job"
 bash /root/ts-cloud-job/job.sh
 
 step "upload"
-( cd "$JOB_ARTIFACT_DIR" && find . -type f -print0 | while IFS= read -r -d '' file; do
-    put "$file" "\${JOB_ARTIFACT_PREFIX}\${file#./}" application/octet-stream
-  done )
+upload_artifacts
 
 finish DONE "finished"
 `
@@ -404,6 +432,7 @@ export async function launchJobMachine(api: JobMachineApi, job: ResolvedJobMachi
       JOB_ACCESS_KEY_ID: accessKeyId,
       JOB_SECRET_ACCESS_KEY: secretAccessKey,
       JOB_STATUS_KEY: keys.status,
+      JOB_LOG_KEY: keys.log,
       JOB_PREFLIGHT_KEY: keys.preflight,
       JOB_ARTIFACT_PREFIX: keys.artifacts,
     }
@@ -462,9 +491,12 @@ async function readStatus(store: JobStore, key: string): Promise<JobStatus | nul
 
 /**
  * Terminate runs that are over, clean up what runs leaked, and report every
- * run whose outcome has not been reported yet.
+ * run whose outcome has not been reported yet. With `dryRun` it only reads:
+ * the report lists what a reap would terminate, report and delete, and
+ * nothing is terminated, written, notified or deleted.
  */
-export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachine[], notify: (event: JobReapEvent) => Promise<void>): Promise<JobReapReport> {
+export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachine[], notify: (event: JobReapEvent) => Promise<void>, options: { dryRun?: boolean } = {}): Promise<JobReapReport> {
+  const dryRun = options.dryRun === true
   const report: JobReapReport = { terminated: [], reported: [], deletedSecurityGroups: [], deletedKeyPairs: [] }
   const byName = new Map(jobs.map(job => [job.name, job]))
   const project = jobs[0]?.project
@@ -492,11 +524,11 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
       liveRuns.add(runId)
       continue
     }
-    await api.ec2.terminateInstances([machine.InstanceId])
+    if (!dryRun) await api.ec2.terminateInstances([machine.InstanceId])
     report.terminated.push({ instanceId: machine.InstanceId, job: job.name, runId, reason: judgement.reason! })
     // A run the reaper ended never wrote a final state; write it, so the
     // reporting pass below (and anyone reading the bucket) sees a failure.
-    if (judgement.reason === 'silent' || judgement.reason === 'too old') {
+    if (!dryRun && (judgement.reason === 'silent' || judgement.reason === 'too old')) {
       const failed: JobStatus = { ...(status ?? { job: job.name, runId, tail: [] }), state: 'FAILED', line: `terminated by the reaper: ${judgement.reason}`, updatedAt: new Date(now).toISOString() }
       delete failed.reportedAt
       await api.store.write(key, JSON.stringify(failed), 'application/json')
@@ -508,8 +540,11 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
   for (const job of jobs) {
     const prefix = `${job.artifact.prefix ? `${job.artifact.prefix}/` : ''}_runs/`
     for (const key of (await api.store.list(prefix)).filter(key => key.endsWith('/status.json'))) {
-      const status = await readStatus(api.store, key)
-      if (!status || status.reportedAt) continue
+      const recorded = await readStatus(api.store, key)
+      // A record that cannot be read still names its run, by its key: once the
+      // machine is gone nobody will write a better one.
+      const status: JobStatus = recorded ?? { state: 'RUNNING', job: job.name, runId: key.slice(prefix.length, -'/status.json'.length), tail: [], updatedAt: new Date(now).toISOString() }
+      if (status.reportedAt) continue
       let event: JobReapEvent | null = null
       if (status.state === 'DONE') event = { job: job.name, runId: status.runId, outcome: 'succeeded', reason: 'finished', tail: [] }
       else if (status.state === 'FAILED') event = { job: job.name, runId: status.runId, outcome: 'failed', reason: status.line ?? 'failed', tail: status.tail ?? [] }
@@ -520,8 +555,9 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
         status.line = event.reason
       }
       if (!event) continue
-      await notify(event)
       report.reported.push(event)
+      if (dryRun) continue
+      await notify(event)
       await api.store.write(key, JSON.stringify({ ...status, reportedAt: new Date(now).toISOString() }), 'application/json')
     }
   }
@@ -531,6 +567,10 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
   for (const group of groups) {
     const runId = tagValue(group.Tags, JOB_RUN_TAG)
     if (!group.GroupId || (runId && liveRuns.has(runId)) || report.terminated.some(entry => entry.runId === runId)) continue
+    if (dryRun) {
+      report.deletedSecurityGroups.push(group.GroupId)
+      continue
+    }
     try {
       await api.ec2.deleteSecurityGroup(group.GroupId)
       report.deletedSecurityGroups.push(group.GroupId)
@@ -544,7 +584,7 @@ export async function reapJobMachines(api: JobMachineApi, jobs: ResolvedJobMachi
     // A launch deletes its key within minutes; one older than an hour leaked.
     const created = Date.parse(pair.CreateTime ?? '')
     if (!pair.KeyName || (Number.isFinite(created) && now - created < 3_600_000)) continue
-    await api.ec2.deleteKeyPair(pair.KeyName)
+    if (!dryRun) await api.ec2.deleteKeyPair(pair.KeyName)
     report.deletedKeyPairs.push(pair.KeyName)
   }
   return report
@@ -574,6 +614,11 @@ export async function readJobRun(store: JobStore, job: ResolvedJobMachine, runId
   return (await listJobRuns(store, job))[0] ?? null
 }
 
+/** A run's whole log, once the run has ended (null while it runs). */
+export async function readJobLog(store: JobStore, job: ResolvedJobMachine, runId: string): Promise<string | null> {
+  return store.read(jobRunKeys(job, runId).log)
+}
+
 /** What a launch would do, without doing any of it. */
 export function planJobLaunch(job: ResolvedJobMachine): string[] {
   const destination = `${job.artifact.bucket}/${job.artifact.prefix ? `${job.artifact.prefix}/` : ''}`
@@ -582,7 +627,7 @@ export function planJobLaunch(job: ResolvedJobMachine): string[] {
     'create a temporary key pair and a security group admitting SSH from this machine only',
     `launch the first available of ${job.instanceTypes.join(', ')} (${job.market}) in ${job.region} with a ${job.diskGb} GB root disk, terminating on shutdown`,
     `hand over ${job.script} and the credentials over SSH, start it, and delete the key pair`,
-    `the machine reports every 5 min, uploads $JOB_ARTIFACT_DIR to ${destination}<run>/ and terminates itself; it shuts down after ${job.maxAgeHours} h regardless`,
+    `let the machine report every 5 min, upload $JOB_ARTIFACT_DIR to ${destination}<run>/ and terminate itself, with a shutdown after ${job.maxAgeHours} h regardless`,
   ]
 }
 

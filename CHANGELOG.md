@@ -1,3 +1,700 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.13...v0.17.14)
+
+## ✨ Features
+
+- **containers**: let a config name the image a container runs ([26f0e2e](https://github.com/stacksjs/ts-cloud/commit/26f0e2e)) _(by Chris <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **deploy**: record app and static site deploys in the deploy history ([83162c6](https://github.com/stacksjs/ts-cloud/commit/83162c6)) _(by Chris <chris@stacksjs.com>)_
+- **deploy**: stop the memory report failing a deploy ([b1eaf9b](https://github.com/stacksjs/ts-cloud/commit/b1eaf9b)) _(by Chris <chris@stacksjs.com>)_
+- **s3**: report the objects a batch delete left behind ([8ed9298](https://github.com/stacksjs/ts-cloud/commit/8ed9298)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.12...v0.17.13)
+
+## ✨ Features
+
+- **rpx**: bring the gateway's route loader up to date with gateway:upgrade ([4aa06ff](https://github.com/stacksjs/ts-cloud/commit/4aa06ff)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.13 ([fb53623](https://github.com/stacksjs/ts-cloud/commit/fb53623)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.11...v0.17.12)
+
+## ✨ Features
+
+- **cdn**: pass on the visitor's address behind Cloudflare without a setting ([8444d36](https://github.com/stacksjs/ts-cloud/commit/8444d36)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.12 ([9da0518](https://github.com/stacksjs/ts-cloud/commit/9da0518)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.10...v0.17.11)
+
+## 🐛 Bug Fixes
+
+- **deploy**: redeploy the live commit beside the running copy ([074064f](https://github.com/stacksjs/ts-cloud/commit/074064f)) _(by Chris <chris@stacksjs.com>)_
+- **maintenance**: install the staggered restart on every box with needrestart ([29cc0e0](https://github.com/stacksjs/ts-cloud/commit/29cc0e0)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.9...v0.17.10)
+
+## ✨ Features
+
+- **cdn**: tell upstreams the visitor's address behind a CDN ([968a483](https://github.com/stacksjs/ts-cloud/commit/968a483)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.17.10 ([70e5426](https://github.com/stacksjs/ts-cloud/commit/70e5426)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.8...v0.17.9)
+
+## 🐛 Bug Fixes
+
+- **rpx**: change routes on the shared gateway without restarting it ([9c61b44](https://github.com/stacksjs/ts-cloud/commit/9c61b44)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.9 ([e3e0571](https://github.com/stacksjs/ts-cloud/commit/e3e0571)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.7...v0.17.8)
+
+## 🐛 Bug Fixes
+
+- **queue**: hand a Stacks worker its memory limit ([7bae703](https://github.com/stacksjs/ts-cloud/commit/7bae703)) _(by Chris <chris@stacksjs.com>)_
+- **host-cleanup**: clean a shared box that no owner deploys to ([bde9b60](https://github.com/stacksjs/ts-cloud/commit/bde9b60)) _(by Chris <chris@stacksjs.com>)_
+- **rpx**: keep the shared gateway's restarts short, and to one per certificate ([8fdd450](https://github.com/stacksjs/ts-cloud/commit/8fdd450)) _(by Chris <chris@stacksjs.com>)_ ([#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **jobs**: keep a job machine's status record whole, and its final state last ([337c060](https://github.com/stacksjs/ts-cloud/commit/337c060)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.8 ([7092a3f](https://github.com/stacksjs/ts-cloud/commit/7092a3f)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.6...v0.17.7)
+
+## ✨ Features
+
+- **core**: type dns.purgeOnDeploy, which buddy deploy already reads ([345b1f5](https://github.com/stacksjs/ts-cloud/commit/345b1f5)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.7 ([a19ffa5](https://github.com/stacksjs/ts-cloud/commit/a19ffa5)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.5...v0.17.6)
+
+## 🐛 Bug Fixes
+
+- **rpx**: renew wildcards at the declared DNS provider ([f928892](https://github.com/stacksjs/ts-cloud/commit/f928892)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.6 ([fd4770e](https://github.com/stacksjs/ts-cloud/commit/fd4770e)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.4...v0.17.5)
+
+## ✨ Features
+
+- **cloudflare**: let a project's own servers through with dns.zone.allowedServers ([0c46611](https://github.com/stacksjs/ts-cloud/commit/0c46611)) _(by Chris)_
+- **compute**: link one environment's box to another's over WireGuard ([1cb24e9](https://github.com/stacksjs/ts-cloud/commit/1cb24e9)) _(by Chris)_ ([#275](https://github.com/stacksjs/ts-cloud/issues/275))
+- **deploy**: let an environment change a site's processes (#276) ([1b0ea61](https://github.com/stacksjs/ts-cloud/commit/1b0ea61)) _(by Chris)_ ([#276](https://github.com/stacksjs/ts-cloud/issues/276), [#276](https://github.com/stacksjs/ts-cloud/issues/276), [#275](https://github.com/stacksjs/ts-cloud/issues/275))
+
+## 🐛 Bug Fixes
+
+- **dns**: remove the old server's AAAA when a site moves to one without IPv6 ([d3ed505](https://github.com/stacksjs/ts-cloud/commit/d3ed505)) _(by Chris)_
+- **compute**: require Redis to answer PING through the private link ([cb875e6](https://github.com/stacksjs/ts-cloud/commit/cb875e6)) _(by Chris)_ ([#277](https://github.com/stacksjs/ts-cloud/issues/277), [#275](https://github.com/stacksjs/ts-cloud/issues/275))
+
+## Contributors
+
+- _Chris_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.3...v0.17.4)
+
+## ✨ Features
+
+- **server**: name the units holding the most memory in the commitment report ([c8b2120](https://github.com/stacksjs/ts-cloud/commit/c8b2120)) _(by Chris)_
+- **server**: let queue workers and daemons declare their memory ceilings ([d1e1ce3](https://github.com/stacksjs/ts-cloud/commit/d1e1ce3)) _(by Chris)_
+- **zig-search**: add multi-writer Raft quorum provisioning and private /v1/raft/* isolation ([330c402](https://github.com/stacksjs/ts-cloud/commit/330c402)) _(by Chris Breuer)_
+- **zig-search**: provision caddy and awscli via Pantry and export Pantry PATH in timers ([72b7338](https://github.com/stacksjs/ts-cloud/commit/72b7338)) _(by Chris Breuer)_
+
+## 🐛 Bug Fixes
+
+- **server**: read buildSiteServicesScript's verifyStartup without a destructured default the linter misreads ([e461c7c](https://github.com/stacksjs/ts-cloud/commit/e461c7c)) _(by Chris)_
+
+## 📝 Documentation
+
+- background unit memory ceilings and the commitment report ([6fb2eb9](https://github.com/stacksjs/ts-cloud/commit/6fb2eb9)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+- _Chris Breuer_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.2...v0.17.3)
+
+## 🐛 Bug Fixes
+
+- **pantry**: register zigSearch in PANTRY_PACKAGES as github.com/zig-utils/zig-search ([33cc252](https://github.com/stacksjs/ts-cloud/commit/33cc252)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.1...v0.17.2)
+
+## ✨ Features
+
+- **zig-search**: add kernel/NVMe tuning, multi-cloud BYOC profiles, replica sync, idle-IO snapshots, firewall and IAM generator ([e8062e0](https://github.com/stacksjs/ts-cloud/commit/e8062e0)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.0...v0.17.1)
+
+## ✨ Features
+
+- **managed-services**: add zigSearch systemd provisioning and dedicated cluster lifecycle plans ([7c3832a](https://github.com/stacksjs/ts-cloud/commit/7c3832a)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.188...v0.17.0)
+
+## ✨ Features
+
+- **gcp,monitoring,storage,cdn**: add native GCP clients, multi-cloud monitor, unified storage adapter, and CDN purge ([ad2f140](https://github.com/stacksjs/ts-cloud/commit/ad2f140)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.17.0 ([aad505d](https://github.com/stacksjs/ts-cloud/commit/aad505d)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.187...v0.16.188)
+
+## ✨ Features
+
+- **generator**: wire ALB WAFv2, access logs and deletion protection into stacks ([e214637](https://github.com/stacksjs/ts-cloud/commit/e214637)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3622](https://github.com/stacksjs/ts-cloud/issues/3622))
+- **aws**: add ALB hardening module for regional WAFv2 and ELB access logs ([f2dbdbd](https://github.com/stacksjs/ts-cloud/commit/f2dbdbd)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3622](https://github.com/stacksjs/ts-cloud/issues/3622))
+
+## 🔧 Chores
+
+- release v0.16.188 ([0fe1ba1](https://github.com/stacksjs/ts-cloud/commit/0fe1ba1)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _glennmichael123 <gtorregosa@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.186...v0.16.187)
+
+## ✨ Features
+
+- **drivers**: restrict Hetzner and AWS SSH firewall rules to configured sshCidrs ([37102f1](https://github.com/stacksjs/ts-cloud/commit/37102f1)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+- **generator**: add private app subnets, VPC flow logs, and closed/CIDR SSH ([5612dfe](https://github.com/stacksjs/ts-cloud/commit/5612dfe)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+- **aws**: add VPC flow logs module and CIDR-scoped SSH support ([b9e4f6c](https://github.com/stacksjs/ts-cloud/commit/b9e4f6c)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3621](https://github.com/stacksjs/ts-cloud/issues/3621))
+
+## 🔧 Chores
+
+- release v0.16.187 ([bb207c3](https://github.com/stacksjs/ts-cloud/commit/bb207c3)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _glennmichael123 <gtorregosa@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.185...v0.16.186)
+
+## ✨ Features
+
+- **generator**: wire infrastructure.security.guardDuty and awsConfig into stacks ([b9c0979](https://github.com/stacksjs/ts-cloud/commit/b9c0979)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3620](https://github.com/stacksjs/ts-cloud/issues/3620))
+- **aws**: add GuardDuty and AWS Config CloudFormation modules with alert routing ([f458006](https://github.com/stacksjs/ts-cloud/commit/f458006)) _(by glennmichael123 <gtorregosa@gmail.com>)_ ([#3620](https://github.com/stacksjs/ts-cloud/issues/3620))
+
+## 🐛 Bug Fixes
+
+- **jobs**: make job:reap --dry-run change nothing ([10a3d1b](https://github.com/stacksjs/ts-cloud/commit/10a3d1b)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.186 ([9618df0](https://github.com/stacksjs/ts-cloud/commit/9618df0)) _(by glennmichael123 <gtorregosa@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+- _glennmichael123 <gtorregosa@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.184...v0.16.185)
+
+## 🐛 Bug Fixes
+
+- **typesense**: restart only when Typesense's own settings change ([81a8bf2](https://github.com/stacksjs/ts-cloud/commit/81a8bf2)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.185 ([2b204c0](https://github.com/stacksjs/ts-cloud/commit/2b204c0)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.183...v0.16.184)
+
+## ✨ Features
+
+- **typesense**: let an attached project own and reconcile its Typesense on the shared host ([f3f536f](https://github.com/stacksjs/ts-cloud/commit/f3f536f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.184 ([e56801a](https://github.com/stacksjs/ts-cloud/commit/e56801a)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.182...v0.16.183)
+
+## 🐛 Bug Fixes
+
+- **provision**: link the client tools on boxes built before they were linked ([6ac3cda](https://github.com/stacksjs/ts-cloud/commit/6ac3cda)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.183 ([7efc817](https://github.com/stacksjs/ts-cloud/commit/7efc817)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.181...v0.16.182)
+
+## 🐛 Bug Fixes
+
+- **provision**: link managed services' client tools onto the system PATH ([38a5e02](https://github.com/stacksjs/ts-cloud/commit/38a5e02)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#95](https://github.com/stacksjs/ts-cloud/issues/95))
+
+## 🔧 Chores
+
+- release v0.16.182 ([f862ccd](https://github.com/stacksjs/ts-cloud/commit/f862ccd)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.180...v0.16.181)
+
+## 🐛 Bug Fixes
+
+- **jobs**: upload a failed job's artifacts before it reports FAILED ([e05222f](https://github.com/stacksjs/ts-cloud/commit/e05222f)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.181 ([8784ae6](https://github.com/stacksjs/ts-cloud/commit/8784ae6)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.179...v0.16.180)
+
+## 🐛 Bug Fixes
+
+- **database**: reach a distribution PostgreSQL as its postgres user, and fail a setup that did not run ([8b89b3e](https://github.com/stacksjs/ts-cloud/commit/8b89b3e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.180 ([96e731d](https://github.com/stacksjs/ts-cloud/commit/96e731d)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.178...v0.16.179)
+
+## 🐛 Bug Fixes
+
+- **account**: keep keys a failed run made, check identities first, and make descriptions valid tags ([7e68549](https://github.com/stacksjs/ts-cloud/commit/7e68549)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.179 ([03d5753](https://github.com/stacksjs/ts-cloud/commit/03d5753)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.177...v0.16.178)
+
+## 🐛 Bug Fixes
+
+- **alarms**: resend the confirmation to an HTTPS endpoint that missed it ([884366f](https://github.com/stacksjs/ts-cloud/commit/884366f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.178 ([6ab1ea6](https://github.com/stacksjs/ts-cloud/commit/6ab1ea6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.176...v0.16.177)
+
+## 🐛 Bug Fixes
+
+- **account**: let the job launcher request spot instances ([8833acb](https://github.com/stacksjs/ts-cloud/commit/8833acb)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.177 ([430c011](https://github.com/stacksjs/ts-cloud/commit/430c011)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.175...v0.16.176)
+
+## ✨ Features
+
+- **account**: derive a deploy identity's rights from the config with accountReconcileStatements ([237a95b](https://github.com/stacksjs/ts-cloud/commit/237a95b)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **alarms**: alarm on the bytes a box sends with monitoring.alarms.networkOut ([5a46f12](https://github.com/stacksjs/ts-cloud/commit/5a46f12)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.176 ([be90fec](https://github.com/stacksjs/ts-cloud/commit/be90fec)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.174...v0.16.175)
+
+## ✨ Features
+
+- **database**: let the app role create databases with appDatabase.createDatabases ([7863712](https://github.com/stacksjs/ts-cloud/commit/7863712)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **account**: give identities a managed policy, since IAM caps inline user policies at 2,048 characters ([7182500](https://github.com/stacksjs/ts-cloud/commit/7182500)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **budget**: count usage, not the bill after credits ([23efba6](https://github.com/stacksjs/ts-cloud/commit/23efba6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.175 ([7a86d4e](https://github.com/stacksjs/ts-cloud/commit/7a86d4e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.173...v0.16.174)
+
+## ✨ Features
+
+- **account**: converge buckets, identities, budgets and alarms for SSH-deployed projects ([c7a71bc](https://github.com/stacksjs/ts-cloud/commit/c7a71bc)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.174 ([23c0476](https://github.com/stacksjs/ts-cloud/commit/23c0476)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.171...v0.16.172)
+
+## ✨ Features
+
+- **generator**: wire infrastructure.security.cloudtrail into generated stacks ([89289b4](https://github.com/stacksjs/ts-cloud/commit/89289b4)) _(by glennmichael123)_ ([stacksjs/stacks#3619](https://github.com/stacksjs/stacks/issues/3619))
+- **aws**: CloudTrail module delivering to CloudWatch Logs with 14 CIS alarms ([63f9b3c](https://github.com/stacksjs/ts-cloud/commit/63f9b3c)) _(by glennmichael123)_ ([stacksjs/stacks#3619](https://github.com/stacksjs/stacks/issues/3619))
+
+## 🐛 Bug Fixes
+
+- **jobs**: name a job env value that is not a string ([071cab9](https://github.com/stacksjs/ts-cloud/commit/071cab9)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _glennmichael123 <gtorregosa@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.170...v0.16.171)
+
+## ✨ Features
+
+- **jobs**: keep every run's whole log, failed runs included ([226517e](https://github.com/stacksjs/ts-cloud/commit/226517e)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **jobs**: make job:run --dry-run's last step read as a sentence ([fcdee89](https://github.com/stacksjs/ts-cloud/commit/fcdee89)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.171 ([a5e5483](https://github.com/stacksjs/ts-cloud/commit/a5e5483)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.169...v0.16.170)
+
+## ✨ Features
+
+- **jobs**: job:setup creates a job's artifact bucket and a writer limited to it ([95776a9](https://github.com/stacksjs/ts-cloud/commit/95776a9)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#38](https://github.com/stacksjs/ts-cloud/issues/38))
+- **workers**: run a Worker on route patterns, in front of a hostname's origin ([10bd819](https://github.com/stacksjs/ts-cloud/commit/10bd819)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#62](https://github.com/stacksjs/ts-cloud/issues/62))
+
+## 🔧 Chores
+
+- release v0.16.170 ([c0a5b0a](https://github.com/stacksjs/ts-cloud/commit/c0a5b0a)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chrisbreuer93@gmail.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.168...v0.16.169)
+
+## 🐛 Bug Fixes
+
+- **aws**: keep a generated database's password in Secrets Manager ([5d2a91a](https://github.com/stacksjs/ts-cloud/commit/5d2a91a)) _(by glennmichael123)_ ([stacksjs/stacks#3623](https://github.com/stacksjs/stacks/issues/3623))
+
+## 📝 Documentation
+
+- **aws**: what a generated database is given ([a54398f](https://github.com/stacksjs/ts-cloud/commit/a54398f)) _(by glennmichael123)_ ([stacksjs/stacks#3623](https://github.com/stacksjs/stacks/issues/3623))
+
+## 🔧 Chores
+
+- release v0.16.169 _(by glennmichael123)_
+
+## Contributors
+
+- _glennmichael123_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.167...v0.16.168)
+
+## 🐛 Bug Fixes
+
+- **cloudflare**: leave an asset's browser lifetime to the origin ([f37b23f](https://github.com/stacksjs/ts-cloud/commit/f37b23f)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.168 ([9e71c07](https://github.com/stacksjs/ts-cloud/commit/9e71c07)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.166...v0.16.167)
+
+## ✨ Features
+
+- **aws**: plan and apply the account's password policy and root-user alarm ([960eaea](https://github.com/stacksjs/ts-cloud/commit/960eaea)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **aws**: a CloudTrail client, metric filters and the alarms on a metric ([f777b31](https://github.com/stacksjs/ts-cloud/commit/f777b31)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **deploy**: add ephemeral staging/dev environment helpers and Buddy command generator ([32292e8](https://github.com/stacksjs/ts-cloud/commit/32292e8)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: add managed Dragonfly 2.1 service support via Pantry ([8b43f55](https://github.com/stacksjs/ts-cloud/commit/8b43f55)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: add managed Valkey 9.2.1 service support via Pantry ([d52dd4e](https://github.com/stacksjs/ts-cloud/commit/d52dd4e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🐛 Bug Fixes
+
+- **aws**: a failed read in account hardening keeps AWS's error ([03a80bf](https://github.com/stacksjs/ts-cloud/commit/03a80bf)) _(by glennmichael123)_ ([stacksjs/stacks#3625](https://github.com/stacksjs/stacks/issues/3625))
+- **waf**: let compute.waf set the methods CRS rule 911100 allows ([eca3008](https://github.com/stacksjs/ts-cloud/commit/eca3008)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.167 _(by glennmichael123)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+- _glennmichael123_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.165...v0.16.166)
+
+## ✨ Features
+
+- **analytics-engine**: read Workers Analytics Engine datasets with SQL ([214d69c](https://github.com/stacksjs/ts-cloud/commit/214d69c)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.166 ([a01c8eb](https://github.com/stacksjs/ts-cloud/commit/a01c8eb)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **db**: bump DEFAULT_POSTGRES_VERSION from 18.7 to 19.0 ([6c999e3](https://github.com/stacksjs/ts-cloud/commit/6c999e3)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.164...v0.16.165)
+
+## ✨ Features
+
+- **workers**: bind KV namespaces and Analytics Engine datasets, with a KV client ([6bf65b7](https://github.com/stacksjs/ts-cloud/commit/6bf65b7)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **guardian**: use zav v0.5.1, correct zav update --db flag, and disk spill dir ([f64a6b6](https://github.com/stacksjs/ts-cloud/commit/f64a6b6)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.16.165 ([6cfea5e](https://github.com/stacksjs/ts-cloud/commit/6cfea5e)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.163...v0.16.164)
+
+## Upgrade notes
+
+This release hardens what ts-cloud creates on AWS. [AWS hardening](https://github.com/stacksjs/ts-cloud/blob/main/docs/features/aws-hardening.md) has the details. For a project that is already deployed:
+
+- **The roles of a generated stack narrow on its next deploy.** A server's role allowed S3, SES, Route 53 and Parameter Store actions on every resource in the account, and a container's task role allowed S3 reads and writes on every bucket. They now reach the stack's own buckets, its mail domain, and the parameters under `/<slug>/<environment>`. Route 53, `ses:SendBulkEmail`, the SES verification actions and every resource outside the stack are no longer allowed. Add what an app still needs through `permissions`, on `infrastructure.compute`, on an `infrastructure.servers` entry or on an `infrastructure.containers` entry.
+- **The stack owns each bucket's policy.** Every bucket that is not served from the S3 website endpoint gets a statement denying requests made without TLS. A bucket whose policy was written by hand stops the deploy with `The bucket policy already exists on bucket ...`: move its statements into `storage.<name>.policy`, delete the hand-written policy, and deploy again.
+- **Instance roles carry `AmazonSSMManagedEC2InstanceDefaultPolicy` in place of `AmazonSSMManagedInstanceCore`**, which also allows `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the account. The role of a lightweight box that is already running is not touched by a deploy: it moves when the box is replaced, or by hand.
+- **Instances require IMDSv2.** Code on an instance that calls the metadata service without a session token stops getting an answer.
+
+## ✨ Features
+
+- **drivers**: a box's role moves to the agent policy that reads no parameters ([611619c](https://github.com/stacksjs/ts-cloud/commit/611619c)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: no instance's role reads every parameter, and a jump box mounts one file system ([855b1e3](https://github.com/stacksjs/ts-cloud/commit/855b1e3)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: the app's roles in a generated stack reach the app's own, by name ([1fefe07](https://github.com/stacksjs/ts-cloud/commit/1fefe07)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **permissions**: one backup grant for a box and for a stack's server ([150e27e](https://github.com/stacksjs/ts-cloud/commit/150e27e)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: a server's role names what it may reach, and nothing on `*` ([150310b](https://github.com/stacksjs/ts-cloud/commit/150310b)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **permissions**: the statements of a server's own buckets, mail and parameters ([695fcbf](https://github.com/stacksjs/ts-cloud/commit/695fcbf)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: storage.<name>.encryption 'kms', kmsKeyArn and retain ([ca3c876](https://github.com/stacksjs/ts-cloud/commit/ca3c876)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a bucket can be encrypted under a KMS key, and kept when its stack goes ([993c7b9](https://github.com/stacksjs/ts-cloud/commit/993c7b9)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **deploy**: a static site's bucket refuses plain HTTP ([ebb528f](https://github.com/stacksjs/ts-cloud/commit/ebb528f)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **serverless**: a serverless app's buckets refuse plain HTTP ([f8c1eae](https://github.com/stacksjs/ts-cloud/commit/f8c1eae)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **drivers**: the staging bucket and failover replicas refuse plain HTTP ([a6451f5](https://github.com/stacksjs/ts-cloud/commit/a6451f5)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **aws**: the mail bucket and a new SMS inbox bucket refuse plain HTTP ([3fd9aeb](https://github.com/stacksjs/ts-cloud/commit/3fd9aeb)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **aws**: ensureBucketRequiresTls, for a bucket a deployer creates itself ([a71418a](https://github.com/stacksjs/ts-cloud/commit/a71418a)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a bucket's policy is one resource for the life of the stack ([dfc34a2](https://github.com/stacksjs/ts-cloud/commit/dfc34a2)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **generator**: every bucket in a generated stack refuses plain HTTP ([2505950](https://github.com/stacksjs/ts-cloud/commit/2505950)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **storage**: a TLS-only statement for bucket policies ([3bafd23](https://github.com/stacksjs/ts-cloud/commit/3bafd23)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **drivers**: a box launched by AwsBoxProvisioner requires IMDSv2 ([f455eda](https://github.com/stacksjs/ts-cloud/commit/f455eda)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+- **compute**: every instance the Compute module builds requires IMDSv2 ([477e1e0](https://github.com/stacksjs/ts-cloud/commit/477e1e0)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 🐛 Bug Fixes
+
+- **generator**: refer to a path-mounted bucket by the logical id it has ([bb37865](https://github.com/stacksjs/ts-cloud/commit/bb37865)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 📝 Documentation
+
+- what ts-cloud hardens on AWS, and how to widen a role ([2b0bf17](https://github.com/stacksjs/ts-cloud/commit/2b0bf17)) _(by glennmichael123)_ ([stacksjs/stacks#3624](https://github.com/stacksjs/stacks/issues/3624))
+
+## 🔧 Chores
+
+- release v0.16.164 _(by glennmichael123)_
+
+## Contributors
+
+- _glennmichael123_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.162...v0.16.163)
+
+## ✨ Features
+
+- **guardian**: add managed guardian (zavd) service with MemoryMax, socket group, timer, and rollback ([e5828c3](https://github.com/stacksjs/ts-cloud/commit/e5828c3)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#225](https://github.com/stacksjs/ts-cloud/issues/225))
+
+## 🐛 Bug Fixes
+
+- **guardian**: count zavd in commitment report and update clamav assumptions ([1591f6e](https://github.com/stacksjs/ts-cloud/commit/1591f6e)) _(by Chris Breuer <chris@stacksjs.com>)_ ([#226](https://github.com/stacksjs/ts-cloud/issues/226))
+
+## 🔧 Chores
+
+- release v0.16.163 ([6087fce](https://github.com/stacksjs/ts-cloud/commit/6087fce)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.161...v0.16.162)
+
+## 🐛 Bug Fixes
+
+- **dns**: do not copy registrar parking records when delegating a zone ([6f66f0c](https://github.com/stacksjs/ts-cloud/commit/6f66f0c)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **rpx**: keep wildcard DNS keys in a root-only file, not the site's .env ([f6fcdca](https://github.com/stacksjs/ts-cloud/commit/f6fcdca)) _(by Chris Breuer <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.16.162 ([eba0c93](https://github.com/stacksjs/ts-cloud/commit/eba0c93)) _(by Chris Breuer <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris Breuer <chris@stacksjs.com>_
+
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.160...v0.16.161)
+
+## ✨ Features
+
+- **hetzner**: replace deploys through Floating IPs ([e55865f](https://github.com/stacksjs/ts-cloud/commit/e55865f)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **aws**: project.tags on everything ts-cloud creates ([794cb84](https://github.com/stacksjs/ts-cloud/commit/794cb84)) _(by Chris Breuer)_
+
+## 🐛 Bug Fixes
+
+- **dns**: clear registrar parking records from zones a deploy serves ([fd5732d](https://github.com/stacksjs/ts-cloud/commit/fd5732d)) _(by Chris Breuer)_
+- **aws,ssl,deploy**: fix ACME ES256 signing, SigV4 headers/paths/queries, S3 XML escaping and replace-deploy safety ([bcd1341](https://github.com/stacksjs/ts-cloud/commit/bcd1341)) _(by Chris Breuer)_
+- **hetzner**: unassign Floating IPs before deleting them on destroy ([2070e33](https://github.com/stacksjs/ts-cloud/commit/2070e33)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **replace**: restart only the services a volume move stopped ([0bcac75](https://github.com/stacksjs/ts-cloud/commit/0bcac75)) _(by Chris Breuer)_
+- **aws**: report a failed first boot, and retry the Bun install ([c6cf647](https://github.com/stacksjs/ts-cloud/commit/c6cf647)) _(by Chris Breuer)_
+- **replace**: roll back from a new process, and leave a failed rollback serving ([35141ee](https://github.com/stacksjs/ts-cloud/commit/35141ee)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **livecheck**: probe the app's own port, and read job user data before the job ends ([cd817af](https://github.com/stacksjs/ts-cloud/commit/cd817af)) _(by Chris Breuer)_
+- **aws**: read converted XML booleans, and warm up a replace on the site's own port ([4387ab2](https://github.com/stacksjs/ts-cloud/commit/4387ab2)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **jobs,livecheck**: accept dashed instance types; teardown removes run-tagged leftovers ([9cf64a3](https://github.com/stacksjs/ts-cloud/commit/9cf64a3)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **aws**: send Content-MD5 on S3 writes and never strand a new staging bucket ([17ad00b](https://github.com/stacksjs/ts-cloud/commit/17ad00b)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+- **livecheck**: run the security scan on live-check deploys ([98f4d19](https://github.com/stacksjs/ts-cloud/commit/98f4d19)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+
+## 📝 Documentation
+
+- **replace**: do not state an unmeasured reroute time ([d3d6c8a](https://github.com/stacksjs/ts-cloud/commit/d3d6c8a)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **replace**: note the Floating IP reroute on Hetzner ([616cb47](https://github.com/stacksjs/ts-cloud/commit/616cb47)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+
+## 🔧 Chores
+
+- **livecheck**: run the replace-deploy checks on Hetzner ([2fec6f1](https://github.com/stacksjs/ts-cloud/commit/2fec6f1)) _(by Chris Breuer)_ ([#261](https://github.com/stacksjs/ts-cloud/issues/261))
+- **livecheck**: retry a wait whose probe throws, instead of ending the phase ([c27dc8b](https://github.com/stacksjs/ts-cloud/commit/c27dc8b)) _(by Chris Breuer)_
+- **livecheck**: run a comma-separated list of phases ([2c71755](https://github.com/stacksjs/ts-cloud/commit/2c71755)) _(by Chris Breuer)_
+- **livecheck**: sweep, teardown and runner for the AWS live checks ([8a7cf9d](https://github.com/stacksjs/ts-cloud/commit/8a7cf9d)) _(by Chris Breuer)_ ([#260](https://github.com/stacksjs/ts-cloud/issues/260), [#261](https://github.com/stacksjs/ts-cloud/issues/261), [#262](https://github.com/stacksjs/ts-cloud/issues/262))
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.16.159...v0.16.160)
 
 ## ✨ Features

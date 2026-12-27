@@ -140,25 +140,21 @@ export class SESClient {
     }>
     NextToken?: string
   }> {
-    let path = '/v2/email/identities'
-    const queryParams: string[] = []
+    const queryParams: Record<string, string> = {}
 
     if (params?.PageSize) {
-      queryParams.push(`PageSize=${params.PageSize}`)
+      queryParams.PageSize = String(params.PageSize)
     }
     if (params?.NextToken) {
-      queryParams.push(`NextToken=${encodeURIComponent(params.NextToken)}`)
-    }
-
-    if (queryParams.length > 0) {
-      path += `?${queryParams.join('&')}`
+      queryParams.NextToken = params.NextToken
     }
 
     const result = await this.client.request({
       service: 'email',
       region: this.region,
       method: 'GET',
-      path,
+      path: '/v2/email/identities',
+      queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
       headers: {
         'Content-Type': 'application/json',
       },
@@ -365,25 +361,21 @@ export class SESClient {
     }>
     NextToken?: string
   }> {
-    let path = '/v2/email/templates'
-    const queryParams: string[] = []
+    const queryParams: Record<string, string> = {}
 
     if (params?.PageSize) {
-      queryParams.push(`PageSize=${params.PageSize}`)
+      queryParams.PageSize = String(params.PageSize)
     }
     if (params?.NextToken) {
-      queryParams.push(`NextToken=${encodeURIComponent(params.NextToken)}`)
-    }
-
-    if (queryParams.length > 0) {
-      path += `?${queryParams.join('&')}`
+      queryParams.NextToken = params.NextToken
     }
 
     const result = await this.client.request({
       service: 'email',
       region: this.region,
       method: 'GET',
-      path,
+      path: '/v2/email/templates',
+      queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
       headers: {
         'Content-Type': 'application/json',
       },

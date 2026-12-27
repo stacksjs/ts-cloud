@@ -34,6 +34,7 @@ import {
   registerFullStackCommands,
   registerComputeLifecycleCommands,
   registerBoxCommands,
+  registerGatewayCommands,
   registerStackCommands,
   registerUtilsCommands,
   registerAnalyticsCommands,
@@ -64,6 +65,7 @@ import {
   registerTelemetryCommands,
   registerAlertingCommands,
   registerJobCommands,
+  registerAccountCommands,
   registerJobMachineCommands,
   registerTunnelCommands,
 } from './commands'
@@ -98,6 +100,7 @@ registerDeployCommands(app)
 registerFullStackCommands(app)
 registerComputeLifecycleCommands(app)
 registerBoxCommands(app)
+registerGatewayCommands(app)
 registerStackCommands(app)
 
 // Infrastructure Management
@@ -148,6 +151,7 @@ registerRuntimeCommands(app)
 registerTelemetryCommands(app)
 registerAlertingCommands(app)
 registerJobCommands(app)
+registerAccountCommands(app)
 registerJobMachineCommands(app)
 
 // Cost & Resources

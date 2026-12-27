@@ -19,9 +19,11 @@
  * It replaces the old Caddyfile generation — pantry/stacks use rpx (their own
  * tooling), so the gateway is rpx, not Caddy.
  */
-import type { CloudConfig, ComputeProxyConfig, ResolvedMailService, RpxLoadBalancerConfig, SiteConfig, SiteRedirectConfig } from '@ts-cloud/core'
+import type { CdnTrustedProxiesConfig, CloudConfig, ComputeProxyConfig, ResolvedMailService, RpxLoadBalancerConfig, SiteConfig, SiteRedirectConfig } from '@ts-cloud/core'
+import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { isManagementDashboardSiteName, mailWebmailSites } from '@ts-cloud/core'
+import { resolveCdnTrustedProxies } from '../../cdn/trusted-proxies'
 import { resolveProxyUpstreams, resolveSiteKind } from '../../deploy/site-target'
 import { renderCertCoverageCheck, RPX_CERT_COVERAGE_WARN_DAYS } from './cert-coverage'
 import { memorySwapMaxDirective } from './memory-swap'
@@ -202,6 +204,13 @@ export interface RpxRoute {
    * is an array — rpx ignores it for a single-upstream route.
    */
   loadBalancer?: RpxLoadBalancerConfig
+  /**
+   * CDN ranges allowed to name the visitor in a header (from
+   * `proxy.cdn.trustedProxies`). It sits on the route because that is the only
+   * place every assembler passes on: routes are copied whole, while a top-level
+   * fragment key is dropped. An rpx without the setting ignores it.
+   */
+  trustedProxies?: CdnTrustedProxiesConfig
   /** Stable id used when rpx registers the route. Derived from `to`+`path`. */
   id: string
 }
@@ -444,18 +453,163 @@ export interface RpxGatewayConfig {
   holdPublicTls?: true
 }
 
-/** A wildcard certificate the renewal unit keeps, and where its DNS credentials live. */
+/** A wildcard certificate the renewal unit keeps, and where older deploys left its DNS credentials. */
 export interface WildcardCert {
   /** `*.example.com`. */
   domain: string
-  /** The env file on the box holding `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`. */
+  /**
+   * Who serves the zone, from `infrastructure.dns.provider`. Left out when the
+   * project declares none this unit can write to: the renewal then uses
+   * whichever provider's keys the box holds.
+   */
+  dnsProvider?: WildcardDnsProvider
+  /**
+   * The site's own env file on the box. The renewal unit reads
+   * `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY` from it only when the project's
+   * root-only file ({@link wildcardDnsCredentialsPath}) does not hold them:
+   * the fallback that keeps a box deployed by an older client renewing.
+   */
   dnsEnvFile: string
+}
+
+/**
+ * Where a box keeps the DNS provider keys its wildcard renewals use: one
+ * root-only file per project, outside every site's directory.
+ *
+ * They used to be read from the site's shared `.env`, which meant the running
+ * app held credentials that can rewrite its whole DNS zone, for the sake of a
+ * job that runs as root once a day. On a shared box that is one tenant's
+ * process holding the keys to a zone other tenants are served from.
+ */
+export const WILDCARD_DNS_CREDENTIALS_DIR = '/etc/ts-cloud/dns-credentials'
+
+/** The DNS providers tlsx can answer a dns-01 challenge at. */
+export type WildcardDnsProvider = 'porkbun' | 'cloudflare'
+
+/** The DNS provider keys a deploy hands to the box's wildcard renewal unit. */
+export type WildcardDnsCredentials =
+  | { porkbunApiKey: string, porkbunSecretKey: string }
+  | {
+    /** Needs `Zone / DNS / Edit` on the zone. */
+    cloudflareApiToken: string
+    /** For a token that may not look its zone up by name. */
+    cloudflareZoneId?: string
+  }
+
+/** `infrastructure.dns.provider`, when it is one the renewal unit can use. */
+export function wildcardDnsProvider(declared: string | undefined): WildcardDnsProvider | undefined {
+  return declared === 'porkbun' || declared === 'cloudflare' ? declared : undefined
+}
+
+/** The credentials file's lines, or none when a value could not survive as one. */
+function wildcardDnsCredentialLines(credentials: WildcardDnsCredentials): string[] {
+  const entries = 'cloudflareApiToken' in credentials
+    ? [['CLOUDFLARE_API_TOKEN', credentials.cloudflareApiToken], ['CLOUDFLARE_ZONE_ID', credentials.cloudflareZoneId]]
+    : [['PORKBUN_API_KEY', credentials.porkbunApiKey], ['PORKBUN_SECRET_KEY', credentials.porkbunSecretKey]]
+  const held = entries.filter((entry): entry is [string, string] => entry[1] !== undefined)
+  return held.every(([, value]) => isEnvLineValue(value)) ? held.map(([key, value]) => `${key}=${value}`) : []
+}
+
+function renewalSlug(slug: string | undefined): string {
+  return (slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
+}
+
+/** `/etc/ts-cloud/dns-credentials/<slug>.env`: per project, like the renewal unit that reads it. */
+export function wildcardDnsCredentialsPath(slug?: string): string {
+  return `${WILDCARD_DNS_CREDENTIALS_DIR}/${renewalSlug(slug)}.env`
+}
+
+/**
+ * The DNS keys the deploying process holds, for {@link wildcardDnsCredentialsCommands}.
+ *
+ * The same variables the deploy already reconciles DNS records with. A value
+ * is written as one `KEY=value` line, so one that could not survive that
+ * (a line break, a quote) is no credential at all rather than a broken file.
+ *
+ * With a declared `provider`, only that one's keys count. A registrar's keys
+ * stay in the environment after its zone has moved elsewhere, and a challenge
+ * written there is written where Let's Encrypt never looks. With none
+ * declared, Porkbun's are used if held, else Cloudflare's.
+ */
+export function resolveWildcardDnsCredentials(
+  env: Record<string, string | undefined> = process.env,
+  provider?: WildcardDnsProvider,
+): WildcardDnsCredentials | undefined {
+  if (provider !== 'cloudflare') {
+    const porkbun = resolvePorkbunCredentials(env)
+    if (porkbun || provider === 'porkbun') return porkbun
+  }
+
+  const cloudflareApiToken = env.CLOUDFLARE_API_TOKEN?.trim()
+  const cloudflareZoneId = env.CLOUDFLARE_ZONE_ID?.trim() || undefined
+  if (!cloudflareApiToken || !isEnvLineValue(cloudflareApiToken)) return undefined
+  if (cloudflareZoneId && !isEnvLineValue(cloudflareZoneId)) return undefined
+  return { cloudflareApiToken, ...(cloudflareZoneId ? { cloudflareZoneId } : {}) }
+}
+
+function resolvePorkbunCredentials(env: Record<string, string | undefined>): WildcardDnsCredentials | undefined {
+  const porkbunApiKey = env.PORKBUN_API_KEY?.trim()
+  const porkbunSecretKey = (env.PORKBUN_SECRET_KEY ?? env.PORKBUN_SECRET_API_KEY)?.trim()
+  if (!porkbunApiKey || !porkbunSecretKey) return undefined
+  if (!isEnvLineValue(porkbunApiKey) || !isEnvLineValue(porkbunSecretKey)) return undefined
+  return { porkbunApiKey, porkbunSecretKey }
+}
+
+function isEnvLineValue(value: string): boolean {
+  return /^[^\s'"\\]+$/.test(value)
+}
+
+/**
+ * Commands that put a project's wildcard DNS keys where its renewal unit
+ * reads them, and take them away again when it has no wildcard left.
+ *
+ * - Wildcards and keys: `<dir>/<slug>.env`, mode 0600 in a 0700 directory,
+ *   written through a same-directory temp file so it is never world-readable
+ *   and never half-written.
+ * - Wildcards, no keys: nothing. A deploy from a machine without the keys
+ *   must not strand a renewal a previous deploy set up.
+ * - No wildcards: the file is removed. Nothing reads it any more.
+ *
+ * Deploy-time only. Never pass credentials to a script that becomes cloud-init
+ * user data: any process on the box can read that back from the metadata
+ * service. The first deploy after boot writes the file.
+ */
+export function wildcardDnsCredentialsCommands(
+  slug: string | undefined,
+  certs: WildcardCert[],
+  credentials?: WildcardDnsCredentials,
+): string[] {
+  const path = wildcardDnsCredentialsPath(slug)
+  if (certs.length === 0) return [`rm -f ${path}`]
+  const lines = credentials ? wildcardDnsCredentialLines(credentials) : []
+  if (lines.length === 0) return []
+  return [
+    'install -d -m 0755 /etc/ts-cloud',
+    `install -d -m 0700 ${WILDCARD_DNS_CREDENTIALS_DIR}`,
+    ...writeFileHeredoc(
+      path,
+      lines.join('\n'),
+      'TS_CLOUD_DNS_CREDENTIALS_EOF',
+      '0600',
+    ),
+  ]
 }
 
 /** True for `*.example.com`: one leading wildcard label over a real domain. */
 export function isWildcardHost(host: string): boolean {
   const labels = host.split('.')
   return labels.length >= 3 && labels[0] === '*' && labels.slice(1).every(label => /^[a-z0-9-]+$/i.test(label))
+}
+
+/**
+ * Can a request for one of these hosts be a request for the other? True for
+ * the same name, and for a wildcard and a name under it, whichever side the
+ * wildcard is on.
+ */
+function hostsOverlap(a: string, b: string): boolean {
+  const [x, y] = [a, b].map(host => host.trim().toLowerCase().replace(/\.$/, ''))
+  const covers = (wildcard: string, host: string): boolean => wildcard.startsWith('*.') && host.endsWith(wildcard.slice(1))
+  return x === y || covers(x, y) || covers(y, x)
 }
 
 /**
@@ -474,6 +628,8 @@ export interface BuildRpxConfigOptions {
   mail?: ResolvedMailService
   /** Proxy config from `infrastructure.compute.proxy`. */
   proxy: ComputeProxyConfig
+  /** `infrastructure.dns.provider`: where wildcard certificates answer their dns-01 challenge. */
+  dnsProvider?: string
   /** Directory static sites are shipped to. @default '/var/www' */
   wwwRoot?: string
   /**
@@ -548,6 +704,7 @@ function buildRpxConfigInternal(
   // Wildcard aliases: routed, given a certificate name, but never part of the
   // http-01 set or the on-demand allowlist (see SiteConfig.aliases).
   const wildcards = new Map<string, WildcardCert>()
+  const dnsProvider = wildcardDnsProvider(options.dnsProvider)
 
   for (const [name, site] of Object.entries(sites)) {
     if (!site || !site.domain) continue
@@ -565,7 +722,7 @@ function buildRpxConfigInternal(
           proxies.push({ ...route, to: alias, id: deriveRouteId(alias, route.path) })
         if (isWildcardHost(alias)) {
           if (!wildcards.has(alias))
-            wildcards.set(alias, { domain: alias, dnsEnvFile: `${wwwRoot}/${installSlug}-${name}/shared/.env` })
+            wildcards.set(alias, { domain: alias, ...(dnsProvider ? { dnsProvider } : {}), dnsEnvFile: `${wwwRoot}/${installSlug}-${name}/shared/.env` })
         }
         else {
           domains.add(alias)
@@ -668,6 +825,17 @@ function buildRpxConfigInternal(
       if (domains.has(wwwDomain)) continue
       proxies.push({ to: wwwDomain, redirect: { to: `https://${domain}` }, id: deriveRouteId(wwwDomain) })
       domains.add(wwwDomain)
+    }
+  }
+
+  // CDN in front: let its addresses name the visitor on every proxied route of a
+  // fronted host. Done once all routes exist, so aliases are covered too.
+  const trustedProxies = resolveCdnTrustedProxies(options.proxy.cdn)
+  if (trustedProxies) {
+    const fronted = options.proxy.cdn?.frontedHosts
+    for (const route of proxies) {
+      if (route.from !== undefined && (!fronted?.length || fronted.some(host => hostsOverlap(host, route.to))))
+        route.trustedProxies = trustedProxies
     }
   }
 
@@ -854,6 +1022,12 @@ export function usesRpxProxy(compute?: { webServer?: string; proxy?: { engine?: 
 /** Default install location for the gateway launcher + config on the box. */
 export const RPX_DIR = '/etc/rpx'
 export const RPX_INSTALL_DIR = '/opt/rpx-gateway'
+/**
+ * What rpx imports only for a route that scans uploads, and installs only as an
+ * optional peer. Left to the bundler, a published rpx that names it outright
+ * (0.11.67 and 0.11.68) does not compile, so no new host could get a gateway.
+ */
+export const RPX_OPTIONAL_EXTERNALS = '--external @zig-utils/anti-virus'
 export const RPX_LAUNCHER_PATH = '/etc/rpx/gateway.ts'
 export const RPX_BINARY_PATH = '/etc/rpx/gateway'
 const RPX_PUBLIC_TLS_HOLD_PROOF = '/etc/rpx/public-tls-hold.sha256'
@@ -868,6 +1042,23 @@ export const RPX_SERVICE_NAME = 'rpx-gateway.service'
  * Forge-style — one app's deploy never clobbers another's routes.
  */
 export const RPX_SITES_DIR = '/etc/rpx/sites.d'
+
+/**
+ * Written by the running gateway after it starts and after every reload:
+ *
+ *   <pid> <generation> <ready|applied|restart|failed>
+ *   <reason>
+ *   <sha256>  <fragment path>            one line per fragment it read
+ *   rejected <sha256>  <fragment path>   one line per fragment it could not parse
+ *
+ * A gateway that predates live reloads never writes it, which is how a deploy
+ * knows not to send SIGHUP to a process that would die from it.
+ */
+export const RPX_RELOAD_STATUS_PATH = '/run/rpx-gateway.status'
+/** Serializes route changes, so a reload's outcome belongs to one deploy. */
+const RPX_RELOAD_LOCK = '/etc/rpx/reload.lock'
+/** Fingerprint of the runtime the serving gateway was started from. */
+const RPX_RUNTIME_PROOF = '/etc/rpx/runtime.sha256'
 
 // Keep the same policy in the in-process merge and the compiled gateway.
 function heldPublicTlsNames(config: Pick<RpxGatewayConfig, 'holdPublicTls' | 'productionCerts'>): string[] {
@@ -1005,129 +1196,212 @@ export function mergeRpxFragments(fragments: RpxGatewayConfig[]): RpxGatewayConf
  * Render the stable assembler launcher. Its content is identical for every app
  * and every deploy — it reads all `<slug>.json` fragments from {@link RPX_SITES_DIR}
  * at startup, merges them (same algorithm as {@link mergeRpxFragments}), and
- * starts the gateway. A malformed fragment is skipped, not fatal.
+ * starts the gateway. A malformed fragment is skipped, not fatal. On SIGHUP it
+ * reads them again and swaps the routes in place, then reports the outcome in
+ * {@link RPX_RELOAD_STATUS_PATH}.
  */
 export function renderRpxAssembler(
   sitesDir: string = RPX_SITES_DIR,
   defaultCertsDir: string = DEFAULT_RPX_CERTS_DIR,
+  statusPath: string = RPX_RELOAD_STATUS_PATH,
 ): string {
   return `// Generated by ts-cloud — rpx gateway assembler.
 // Merges every app's fragment in ${sitesDir} so independent deploys compose
 // without clobbering each other. Each deploy writes only its own <slug>.json.
 ${RPX_PUBLIC_TLS_HOLD_MARKER}
 import { startProxies } from '@stacksjs/rpx'
-import { readdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 const dir = ${JSON.stringify(sitesDir)}
-const proxies = []
-const seen = new Set()
-const owners = new Map()
-const suffixes = new Set()
-const heldNames = []
+const statusPath = ${JSON.stringify(statusPath)}
 const heldPublicTlsNames = ${heldPublicTlsNames.toString()}
 const publicTlsPolicy = ${publicTlsPolicy.toString()}
-const guardHosts = new Set()
-let email
-let certsDir = ${JSON.stringify(defaultCertsDir)}
-let acmeChallengeWebroot
-let guard
-let anyProduction = false
-// LAN certificate authority, unioned across fragments. It is gateway-wide, but
-// it is carried per fragment because THIS file is rewritten wholesale by every
-// deploy on the box: a co-tenant's deploy would erase a CA baked in here, while
-// a fragment belongs to the project that configured it.
-let localCa
-const localCaHosts = new Set()
-const localCaIps = new Set()
-// TLS stays on unless every fragment asks for plain HTTP.
-let fragmentCount = 0
-let anyTls = false
-let files = []
-try { files = readdirSync(dir).filter(n => n.endsWith('.json')).sort() } catch {}
-for (const f of files) {
-  let frag
-  // Fragments are written atomically (temp + rename by ts-cloud), so a parse
-  // failure here means a genuinely corrupt fragment, not a mid-write read. Log
-  // it LOUD — a silent skip drops that app's whole host from the routing table,
-  // which then answers 404 until someone notices. We still continue so one bad
-  // fragment can't take every other app down, but the drop is now visible.
-  try { frag = JSON.parse(readFileSync(dir + '/' + f, 'utf8')) }
-  catch (err) { console.error('[rpx-assembler] SKIPPING malformed fragment ' + f + ' — its host(s) will 404 until fixed: ' + err); continue }
-  fragmentCount++
-  if (frag.https !== false) anyTls = true
-  if (frag.localCa) {
-    if (!localCa) localCa = { dir: frag.localCa.dir }
-    else if (frag.localCa.dir !== localCa.dir) console.warn('[rpx-assembler] ' + f + ' asks for a local CA in ' + frag.localCa.dir + '; the box already uses ' + localCa.dir + ', so its hosts join that CA instead')
-    for (const h of frag.localCa.hosts ?? []) localCaHosts.add(h)
-    for (const ip of frag.localCa.ips ?? []) localCaIps.add(ip)
-    if (frag.localCa.installTrust) localCa.installTrust = true
-    if (localCa.validityDays === undefined) localCa.validityDays = frag.localCa.validityDays
-    if (localCa.renewBeforeDays === undefined) localCa.renewBeforeDays = frag.localCa.renewBeforeDays
-  }
-  for (const p of frag.proxies ?? []) {
-    const key = p.id || (p.to + (p.path ?? ''))
-    if (seen.has(key)) {
-      console.warn('[rpx-assembler] duplicate route ' + key + ' in ' + f + ' ignored; first declared by ' + owners.get(key))
+// The last version of each fragment that parsed. A reload that meets a corrupt
+// one keeps that site on its previous routes instead of dropping it.
+const lastGood = new Map()
+
+function readFragments() {
+  const fragments = []
+  const report = []
+  let files = []
+  try { files = readdirSync(dir).filter(n => n.endsWith('.json')).sort() } catch {}
+  for (const f of files) {
+    const path = dir + '/' + f
+    let digest = ''
+    try {
+      const text = readFileSync(path, 'utf8')
+      digest = createHash('sha256').update(text).digest('hex')
+      const frag = JSON.parse(text)
+      lastGood.set(f, frag)
+      fragments.push([f, frag])
+      report.push(digest + '  ' + path)
+    }
+    // Fragments are written atomically (temp + rename by ts-cloud), so a parse
+    // failure here means a genuinely corrupt fragment, not a mid-write read. Log
+    // it LOUD: at startup its host(s) answer 404 until someone notices. We still
+    // continue so one bad fragment can't take every other app down.
+    catch (err) {
+      report.push('rejected ' + digest + '  ' + path)
+      const previous = lastGood.get(f)
+      if (previous) {
+        console.error('[rpx-assembler] malformed fragment ' + f + ' ignored; its host(s) keep their previous routes: ' + err)
+        fragments.push([f, previous])
+        continue
+      }
+      console.error('[rpx-assembler] SKIPPING malformed fragment ' + f + ' — its host(s) will 404 until fixed: ' + err)
       continue
     }
-    seen.add(key)
-    owners.set(key, f)
-    proxies.push(p)
   }
-  for (const s of frag.onDemandTls?.allowedSuffixes ?? []) suffixes.add(s)
-  heldNames.push(...heldPublicTlsNames(frag))
-  email ??= frag.onDemandTls?.email
-  // One gateway, one ACME directory: production wins any disagreement between
-  // co-tenants, and a fragment predating the flag counts as production. A
-  // staging cert chains to an untrusted root, so defaulting the other way
-  // breaks every client of every tenant that wanted a real cert.
-  if (frag.onDemandTls && frag.onDemandTls.staging !== true) anyProduction = true
-  if (frag.productionCerts?.certsDir) certsDir = frag.productionCerts.certsDir
-  acmeChallengeWebroot ??= frag.acmeChallengeWebroot
-  if (frag.originGuard) {
-    // One gateway means one origin-guard secret (rpx takes a single
-    // header/value). A tenant whose secret disagrees with the adopted one must
-    // NOT have its hosts guarded: its CDN would send a different value, the
-    // gateway would reject every request, and a working host would go dark.
-    // Unguarded is weaker but serving, and the mismatch is logged.
-    guard ??= { header: frag.originGuard.header, value: frag.originGuard.value }
-    if (frag.originGuard.header === guard.header && frag.originGuard.value === guard.value) {
-      for (const h of frag.originGuard.hosts ?? []) guardHosts.add(h)
-    }
-    else {
-      console.warn('[rpx-assembler] origin-guard secret in ' + f + ' differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic')
-    }
-  }
-}
-if (localCa) {
-  localCa.hosts = [...localCaHosts]
-  if (localCaIps.size > 0) localCa.ips = [...localCaIps]
-}
-const config = {
-  proxies,
-  productionCerts: {
-    certsDir,
-    // A shared host's cert directory also contains mail and retired-site PEMs.
-    // Keep those files on disk for their owners, but do not turn them into live
-    // OpenSSL SNI contexts when no current route can select them.
-    certsDirServerNames: [...new Set(proxies.map(p => p.to).filter(Boolean))],
-  },
-  https: fragmentCount === 0 ? true : anyTls,
-  hostsManagement: false,
-  cleanup: { hosts: false, certs: false },
-  // Verbose is the hard default for ts-cloud-installed gateways: without it,
-  // rpx's TLS/routing diagnostics (tlsx on-demand 'refused issuance',
-  // 'issuance failed', 'adopted existing on-disk cert') never reach the systemd
-  // journal and a production TLS failure looks like "nothing happens". Silence
-  // it by setting RPX_VERBOSE=false on the systemd unit.
-  verbose: process.env.RPX_VERBOSE !== 'false',
-  ...(suffixes.size > 0 ? { onDemandTls: { enabled: true, ...publicTlsPolicy([...suffixes], heldNames, [...localCaHosts]), email, certsDir, staging: !anyProduction } } : {}),
-  ...(acmeChallengeWebroot ? { acmeChallengeWebroot } : {}),
-  ...(guard ? { originGuard: { header: guard.header, value: guard.value, hosts: [...guardHosts] } } : {}),
-  ...(localCa && localCa.hosts.length > 0 ? { localCa } : {}),
+  return { fragments, report }
 }
 
-await startProxies(config)
+function assemble(fragments) {
+  const proxies = []
+  const seen = new Set()
+  const owners = new Map()
+  const suffixes = new Set()
+  const heldNames = []
+  const guardHosts = new Set()
+  let email
+  let certsDir = ${JSON.stringify(defaultCertsDir)}
+  let acmeChallengeWebroot
+  let guard
+  let anyProduction = false
+  // LAN certificate authority, unioned across fragments. It is gateway-wide, but
+  // it is carried per fragment because THIS file is rewritten wholesale by every
+  // deploy on the box: a co-tenant's deploy would erase a CA baked in here, while
+  // a fragment belongs to the project that configured it.
+  let localCa
+  const localCaHosts = new Set()
+  const localCaIps = new Set()
+  // TLS stays on unless every fragment asks for plain HTTP.
+  let fragmentCount = 0
+  let anyTls = false
+  for (const [f, frag] of fragments) {
+    fragmentCount++
+    if (frag.https !== false) anyTls = true
+    if (frag.localCa) {
+      if (!localCa) localCa = { dir: frag.localCa.dir }
+      else if (frag.localCa.dir !== localCa.dir) console.warn('[rpx-assembler] ' + f + ' asks for a local CA in ' + frag.localCa.dir + '; the box already uses ' + localCa.dir + ', so its hosts join that CA instead')
+      for (const h of frag.localCa.hosts ?? []) localCaHosts.add(h)
+      for (const ip of frag.localCa.ips ?? []) localCaIps.add(ip)
+      if (frag.localCa.installTrust) localCa.installTrust = true
+      if (localCa.validityDays === undefined) localCa.validityDays = frag.localCa.validityDays
+      if (localCa.renewBeforeDays === undefined) localCa.renewBeforeDays = frag.localCa.renewBeforeDays
+    }
+    for (const p of frag.proxies ?? []) {
+      const key = p.id || (p.to + (p.path ?? ''))
+      if (seen.has(key)) {
+        console.warn('[rpx-assembler] duplicate route ' + key + ' in ' + f + ' ignored; first declared by ' + owners.get(key))
+        continue
+      }
+      seen.add(key)
+      owners.set(key, f)
+      proxies.push(p)
+    }
+    for (const s of frag.onDemandTls?.allowedSuffixes ?? []) suffixes.add(s)
+    heldNames.push(...heldPublicTlsNames(frag))
+    email ??= frag.onDemandTls?.email
+    // One gateway, one ACME directory: production wins any disagreement between
+    // co-tenants, and a fragment predating the flag counts as production. A
+    // staging cert chains to an untrusted root, so defaulting the other way
+    // breaks every client of every tenant that wanted a real cert.
+    if (frag.onDemandTls && frag.onDemandTls.staging !== true) anyProduction = true
+    if (frag.productionCerts?.certsDir) certsDir = frag.productionCerts.certsDir
+    acmeChallengeWebroot ??= frag.acmeChallengeWebroot
+    if (frag.originGuard) {
+      // One gateway means one origin-guard secret (rpx takes a single
+      // header/value). A tenant whose secret disagrees with the adopted one must
+      // NOT have its hosts guarded: its CDN would send a different value, the
+      // gateway would reject every request, and a working host would go dark.
+      // Unguarded is weaker but serving, and the mismatch is logged.
+      guard ??= { header: frag.originGuard.header, value: frag.originGuard.value }
+      if (frag.originGuard.header === guard.header && frag.originGuard.value === guard.value) {
+        for (const h of frag.originGuard.hosts ?? []) guardHosts.add(h)
+      }
+      else {
+        console.warn('[rpx-assembler] origin-guard secret in ' + f + ' differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic')
+      }
+    }
+  }
+  if (localCa) {
+    localCa.hosts = [...localCaHosts]
+    if (localCaIps.size > 0) localCa.ips = [...localCaIps]
+  }
+  return {
+    proxies,
+    productionCerts: {
+      certsDir,
+      // A shared host's cert directory also contains mail and retired-site PEMs.
+      // Keep those files on disk for their owners, but do not turn them into live
+      // OpenSSL SNI contexts when no current route can select them.
+      certsDirServerNames: [...new Set(proxies.map(p => p.to).filter(Boolean))],
+    },
+    https: fragmentCount === 0 ? true : anyTls,
+    hostsManagement: false,
+    cleanup: { hosts: false, certs: false },
+    // Verbose is the hard default for ts-cloud-installed gateways: without it,
+    // rpx's TLS/routing diagnostics (tlsx on-demand 'refused issuance',
+    // 'issuance failed', 'adopted existing on-disk cert') never reach the systemd
+    // journal and a production TLS failure looks like "nothing happens". Silence
+    // it by setting RPX_VERBOSE=false on the systemd unit.
+    verbose: process.env.RPX_VERBOSE !== 'false',
+    ...(suffixes.size > 0 ? { onDemandTls: { enabled: true, ...publicTlsPolicy([...suffixes], heldNames, [...localCaHosts]), email, certsDir, staging: !anyProduction } } : {}),
+    ...(acmeChallengeWebroot ? { acmeChallengeWebroot } : {}),
+    ...(guard ? { originGuard: { header: guard.header, value: guard.value, hosts: [...guardHosts] } } : {}),
+    ...(localCa && localCa.hosts.length > 0 ? { localCa } : {}),
+  }
+
+}
+
+let gateway
+let starting = true
+let reloading = false
+let requested = false
+let generation = 0
+
+function writeStatus(state, reason, report) {
+  const text = [process.pid + ' ' + generation + ' ' + state, String(reason ?? '').replace(/\\s+/g, ' '), ...report].join('\\n') + '\\n'
+  try {
+    writeFileSync(statusPath + '.next', text, { mode: 0o600 })
+    renameSync(statusPath + '.next', statusPath)
+  }
+  catch (err) { console.error('[rpx-assembler] could not write ' + statusPath + ', so deploys will restart this gateway: ' + err) }
+}
+
+// Take the current fragments without closing the listener. Signals that arrive
+// meanwhile collapse into one more pass, which then sees every fragment.
+async function reload() {
+  requested = true
+  if (starting || reloading) return
+  reloading = true
+  while (requested) {
+    requested = false
+    generation++
+    const { fragments, report } = readFragments()
+    try {
+      const result = typeof gateway?.reload === 'function'
+        ? await gateway.reload(assemble(fragments))
+        : { status: 'restart', reason: 'this gateway cannot change routes while running' }
+      console.log('[rpx-assembler] reload ' + generation + ': ' + result.status + (result.reason ? ' (' + result.reason + ')' : ''))
+      writeStatus(result.status, result.reason, report)
+    }
+    catch (err) {
+      console.error('[rpx-assembler] reload ' + generation + ' failed; still serving the previous routes: ' + err)
+      writeStatus('failed', err, report)
+    }
+  }
+  reloading = false
+}
+process.on('SIGHUP', () => { void reload() })
+
+const initial = readFragments()
+const config = assemble(initial.fragments)
+gateway = await startProxies(config)
+starting = false
+writeStatus('ready', '', initial.report)
+if (requested) void reload()
 `
 }
 
@@ -1273,24 +1547,106 @@ for (const file of readdirSync(dir)) {
   ]
 }
 
-function refreshRpxRoutes(slug: string, fragment: string, options: Parameters<typeof writeRpxFragment>[3]): string[] {
-  const path = `${RPX_SITES_DIR}/${slug}.json`
-  const digest = `$(sha256sum ${path} 2>/dev/null | cut -d' ' -f1 || true)`
+/**
+ * Define `__tsc_rpx_reload <fragment> <sha256>`: make the running gateway serve
+ * a fragment's current content (an empty digest means the file was removed).
+ *
+ * Returns 0 once the gateway reports it is serving it, 1 when the gateway
+ * refused the configuration and kept the old one, and 2 when only a restart can
+ * help: an older gateway, a new certificate, or no answer. Never restart after
+ * a 1: a gateway that refuses a configuration while running would not start
+ * with it either, and every site on the host would go down.
+ */
+export function rpxReloadFunction(): string[] {
   return [
-    `__tsc_rpx_before="${digest}"`,
-    ...writeRpxFragment(path, fragment, 'TS_CLOUD_RPX_FRAGMENT_EOF', options),
-    `__tsc_rpx_after="${digest}"`,
-    // Restarting the assembler briefly interrupts every tenant on this host.
-    // Compare the written fragment so retained dashboard routes count too.
-    `if [ "$__tsc_rpx_before" != "$__tsc_rpx_after" ] || ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then`,
-    `  systemctl restart ${RPX_SERVICE_NAME}`,
-    'else',
-    `  echo "[ts-cloud] rpx routes for ${slug} unchanged - leaving the shared gateway alone"`,
+    '__tsc_rpx_reload() {',
+    `  __rpx_pid=$(systemctl show --property=MainPID --value ${RPX_SERVICE_NAME} 2>/dev/null) || return 2`,
+    '  __rpx_status_pid=',
+    `  { read -r __rpx_status_pid __rpx_seen __rpx_state < ${RPX_RELOAD_STATUS_PATH}; } 2>/dev/null || true`,
+    // Only a route loader from before live reloads never reports in.
+    '  if [ -z "$__rpx_pid" ] || [ "$__rpx_status_pid" != "$__rpx_pid" ]; then',
+    '    echo "[ts-cloud] this gateway cannot change routes while running, so every site on the box is cut off for a moment. To end that: cloud gateway:upgrade"',
+    '    return 2',
+    '  fi',
+    '  kill -HUP "$__rpx_pid" 2>/dev/null || return 2',
+    '  __rpx_tries=0',
+    '  while [ "$__rpx_tries" -lt 100 ]; do',
+    '    __rpx_tries=$((__rpx_tries + 1))',
+    '    sleep 0.1',
+    `    __rpx_report=$(cat ${RPX_RELOAD_STATUS_PATH} 2>/dev/null) || return 2`,
+    '    read -r __rpx_status_pid __rpx_generation __rpx_state <<__TSC_RPX_STATUS_EOF',
+    '$__rpx_report',
+    '__TSC_RPX_STATUS_EOF',
+    '    [ "$__rpx_status_pid" = "$__rpx_pid" ] || return 2',
+    '    [ "$__rpx_generation" != "$__rpx_seen" ] || continue',
+    // A pass that began before this change can finish after the signal. Only a
+    // report that saw this fragment answers for it.
+    '    if [ -n "$2" ]; then',
+    '      if printf \'%s\\n\' "$__rpx_report" | grep -Fxq "rejected $2  $1"; then __rpx_state=failed',
+    '      elif ! printf \'%s\\n\' "$__rpx_report" | grep -Fxq "$2  $1"; then continue; fi',
+    '    elif printf \'%s\\n\' "$__rpx_report" | grep -Fq "  $1"; then continue; fi',
+    '    case "$__rpx_state" in',
+    '      applied) echo "[ts-cloud] the shared gateway took the new routes without a restart"; return 0 ;;',
+    '      failed) printf \'%s\\n\' "$__rpx_report" | sed -n \'2s/^/ts-cloud: the shared gateway refused the new routes: /p\' >&2; return 1 ;;',
+    '      *) printf \'%s\\n\' "$__rpx_report" | sed -n \'2s/^/[ts-cloud] restarting the shared gateway: /p\'; return 2 ;;',
+    '    esac',
+    '  done',
+    '  return 2',
+    '}',
+  ]
+}
+
+/** The first rpx that reads `trustedProxies`; an older one ignores it without a word. */
+export const RPX_TRUSTED_PROXIES_VERSION = '0.11.68'
+
+/** Say so when the gateway is too old to tell these routes' upstreams who the visitor is. */
+function noticeOldGateway(config: RpxGatewayConfig): string[] {
+  if (!config.proxies.some(route => route.trustedProxies)) return []
+  return [
+    `__tsc_rpx_version=$(sed -n 's/^ *"version": *"\\([^"]*\\)".*/\\1/p' ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx/package.json 2>/dev/null | head -n 1 || true)`,
+    `if [ -n "$__tsc_rpx_version" ] && [ "$(printf '%s\\n' ${RPX_TRUSTED_PROXIES_VERSION} "$__tsc_rpx_version" | sort -V | head -n 1)" != ${RPX_TRUSTED_PROXIES_VERSION} ]; then`,
+    `  echo "[ts-cloud] the gateway runs rpx $__tsc_rpx_version, which gives apps the CDN's address instead of the visitor's. Upgrade it to ${RPX_TRUSTED_PROXIES_VERSION} or later: cloud gateway:upgrade"`,
     'fi',
   ]
 }
 
-/** Upgrade the published gateway runtime without regenerating any host configuration. */
+/** Write this project's routes and make the gateway serve them, restarting it only if it must. */
+function refreshRpxRoutes(slug: string, fragment: string, options: Parameters<typeof writeRpxFragment>[3]): string[] {
+  const path = `${RPX_SITES_DIR}/${slug}.json`
+  const digest = `$(sha256sum ${path} 2>/dev/null | cut -d' ' -f1 || true)`
+  return [
+    ...rpxReloadFunction(),
+    `exec 8>${RPX_RELOAD_LOCK}`,
+    'flock -w 120 8 || { echo "ts-cloud: another deploy has been changing the shared gateway for two minutes; try again once it finishes." >&2; exit 1; }',
+    `__tsc_rpx_before="${digest}"`,
+    // Never ends in .json, so the gateway does not read it as a fragment.
+    `__tsc_rpx_previous="$(mktemp "${path}.previous.XXXXXX")"`,
+    `if [ -n "$__tsc_rpx_before" ]; then cp -p ${path} "$__tsc_rpx_previous"; fi`,
+    ...writeRpxFragment(path, fragment, 'TS_CLOUD_RPX_FRAGMENT_EOF', options),
+    `__tsc_rpx_after="${digest}"`,
+    // Compare the written fragment so retained dashboard routes count too.
+    `if ! systemctl is-active --quiet ${RPX_SERVICE_NAME}; then`,
+    `  systemctl restart ${RPX_SERVICE_NAME}`,
+    'elif [ "$__tsc_rpx_before" = "$__tsc_rpx_after" ]; then',
+    `  echo "[ts-cloud] rpx routes for ${slug} unchanged - leaving the shared gateway alone"`,
+    'else',
+    '  __tsc_rpx_outcome=0',
+    `  __tsc_rpx_reload ${path} "$__tsc_rpx_after" || __tsc_rpx_outcome=$?`,
+    '  if [ "$__tsc_rpx_outcome" = 1 ]; then',
+    // Left in place, a refused fragment would stop the gateway from starting at
+    // the next reboot and take every site on the host with it.
+    `    if [ -n "$__tsc_rpx_before" ]; then mv -f "$__tsc_rpx_previous" ${path}; else rm -f ${path} "$__tsc_rpx_previous"; fi`,
+    '    exit 1',
+    '  fi',
+    // Restarting briefly interrupts every tenant on this host.
+    `  if [ "$__tsc_rpx_outcome" != 0 ]; then systemctl restart ${RPX_SERVICE_NAME}; fi`,
+    'fi',
+    'rm -f "$__tsc_rpx_previous"',
+    'exec 8>&-',
+  ]
+}
+
+/** Upgrade the published gateway runtime without changing any project's or operator's settings. */
 export interface BuildRpxUpgradeOptions {
   /** Exact published package version. Floating tags cannot produce a reproducible upgrade. */
   version: string
@@ -1299,10 +1655,70 @@ export interface BuildRpxUpgradeOptions {
 }
 
 /**
+ * Ask the gateway on this box for every route it hosts and print how each one
+ * answers. Given an earlier answer, wait until none is worse, or fail and name
+ * those that are. A CDN's shared secret is sent along, or a guarded host would
+ * answer 403 without its app ever being asked; it goes over stdin, because
+ * arguments are visible to every user of the box.
+ */
+function gatewayProbe(): string {
+  return `
+const { readdirSync, readFileSync } = require('node:fs')
+const dir = ${JSON.stringify(RPX_SITES_DIR)}
+const before = process.env.TS_CLOUD_RPX_BEFORE ? JSON.parse(readFileSync(process.env.TS_CLOUD_RPX_BEFORE, 'utf8')) : undefined
+const routes = new Map()
+for (const file of readdirSync(dir).filter(name => name.endsWith('.json'))) {
+  let fragment
+  try { fragment = JSON.parse(readFileSync(dir + '/' + file, 'utf8')) } catch { continue }
+  const guard = fragment.originGuard
+  for (const { to, path } of fragment.proxies ?? []) {
+    if (typeof to !== 'string' || !/^[a-z0-9.-]+$/i.test(to)) continue
+    routes.set(to + (path ?? '/'), { host: to, guard: guard?.hosts?.includes(to) ? guard.header + ': ' + guard.value : undefined })
+  }
+}
+const quote = value => '"' + String(value).replace(/[\\\\"]/g, '\\\\$&') + '"'
+async function ask([url, { host, guard }]) {
+  const lines = ['silent', 'insecure', 'globoff', 'output = /dev/null', 'write-out = "%{http_code}"', 'max-time = 10', 'noproxy = "*"',
+    'resolve = ' + quote(host + ':443:127.0.0.1'), 'url = ' + quote('https://' + url)]
+  if (guard) lines.push('header = ' + quote(guard))
+  const child = Bun.spawn(['curl', '--config', '-'], { stdin: new Blob([lines.join('\\n') + '\\n']), stdout: 'pipe', stderr: 'ignore' })
+  const code = Number(await new Response(child.stdout).text())
+  await child.exited
+  return [url, code || 0]
+}
+async function askAll() {
+  const queue = [...routes]
+  const answers = []
+  await Promise.all(Array.from({ length: 8 }, async () => { while (queue.length) answers.push(await ask(queue.shift())) }))
+  return Object.fromEntries(answers.sort())
+}
+// Served, refused, or broken. A page that moved is still served.
+const rank = code => code >= 200 && code < 400 ? 0 : code >= 400 && code < 500 ? 1 : 2
+let answers = await askAll()
+if (!before) console.log(JSON.stringify(answers))
+else {
+  const worse = () => Object.keys(before).filter(url => url in answers && rank(answers[url]) > rank(before[url]))
+  for (let tries = 0; worse().length && tries < 10; tries++) { await Bun.sleep(2000); answers = await askAll() }
+  if (worse().length) {
+    for (const url of worse()) console.error('ts-cloud: ' + url + ' answered ' + before[url] + ' before the upgrade and ' + (answers[url] || 'nothing') + ' after it')
+    process.exit(1)
+  }
+  console.log('[ts-cloud] all ' + Object.keys(answers).length + ' routes answer as they did before')
+}
+`.trim()
+}
+
+/**
  * Stage and compile an exact published gateway version before touching the live
- * install. Keep the existing assembler, route fragments, certificates and service
- * unit byte-for-byte, including operator environment settings. Restore the old
- * install and executable if the upgraded service cannot start.
+ * install. Keep the route fragments, certificates and service unit byte-for-byte,
+ * including operator environment settings.
+ *
+ * The assembler ts-cloud generated is replaced by today's, which takes new
+ * routes without a restart; it holds no settings but the default certificate
+ * directory, and that is carried over. One somebody else wrote is kept.
+ *
+ * Restore the old install, assembler and executable if the upgraded service
+ * cannot start, or if any route on the box answers worse than it did before.
  */
 export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[] {
   if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(options.version))
@@ -1314,7 +1730,7 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     `test -x ${RPX_BINARY_PATH}`,
     `test -d ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx`,
     `exec 9>${RPX_DIR}/upgrade.lock`,
-    'flock -n 9',
+    'flock -n 9 || { echo "ts-cloud: another upgrade of this gateway is running." >&2; exit 1; }',
     `__rpx_stage=$(mktemp -d ${RPX_INSTALL_DIR}.upgrade.XXXXXX)`,
     `__rpx_binary_next=$(mktemp ${RPX_BINARY_PATH}.upgrade.XXXXXX)`,
     '__rpx_restore=false',
@@ -1326,6 +1742,7 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     `    mv "$__rpx_stage/previous-install" ${RPX_INSTALL_DIR}`,
     '    cp -p "$__rpx_stage/previous-gateway" "$__rpx_binary_next"',
     `    mv -f "$__rpx_binary_next" ${RPX_BINARY_PATH}`,
+    `    cp -p "$__rpx_stage/previous-launcher" ${RPX_LAUNCHER_PATH}.next && mv -f ${RPX_LAUNCHER_PATH}.next ${RPX_LAUNCHER_PATH}`,
     `    systemctl restart ${RPX_SERVICE_NAME} || true`,
     '    echo "ts-cloud: gateway upgrade failed; restored the previous runtime" >&2',
     '  fi',
@@ -1336,23 +1753,53 @@ export function buildRpxUpgradeScript(options: BuildRpxUpgradeOptions): string[]
     'trap __rpx_finish EXIT',
     `trap 'exit 130' INT TERM`,
     'mkdir "$__rpx_stage/replacement"',
+    '__rpx_generated=false',
+    `if head -n 1 ${RPX_LAUNCHER_PATH} | grep -q '^// Generated by ts-cloud'; then`,
+    '  __rpx_generated=true',
+    ...writeFileHeredoc('$__rpx_stage/assembler.ts', renderRpxAssembler(), 'TS_CLOUD_RPX_EOF'),
+    `  __rpx_certs=$(sed -n 's/^ *let certsDir = "\\([A-Za-z0-9._/-]*\\)"$/\\1/p' ${RPX_LAUNCHER_PATH})`,
+    '  sed "s|^  let certsDir = \\"[^\\"]*\\"$|  let certsDir = \\"${__rpx_certs:-' + DEFAULT_RPX_CERTS_DIR + '}\\"|" "$__rpx_stage/assembler.ts" > "$__rpx_stage/replacement/gateway.ts"',
+    'else',
+    `  cp ${RPX_LAUNCHER_PATH} "$__rpx_stage/replacement/gateway.ts"`,
+    '  echo "[ts-cloud] keeping this gateway\'s own route loader, which ts-cloud did not write"',
+    'fi',
+    `if grep -q '"version": "${options.version}"' ${RPX_INSTALL_DIR}/node_modules/@stacksjs/rpx/package.json 2>/dev/null && cmp -s "$__rpx_stage/replacement/gateway.ts" ${RPX_LAUNCHER_PATH}; then echo "[ts-cloud] the gateway already runs rpx ${options.version}"; exit 0; fi`,
     `(cd "$__rpx_stage/replacement" && ${bun} add @stacksjs/rpx@${options.version})`,
-    `cp ${RPX_LAUNCHER_PATH} "$__rpx_stage/replacement/gateway.ts"`,
-    `${bun} build --production --compile --outfile "$__rpx_stage/gateway" "$__rpx_stage/replacement/gateway.ts"`,
+    `${bun} build --production --compile ${RPX_OPTIONAL_EXTERNALS} --outfile "$__rpx_stage/gateway" "$__rpx_stage/replacement/gateway.ts"`,
     'chmod 0755 "$__rpx_stage/gateway"',
+    // A deploy changing its routes would restart the gateway halfway through this.
+    `exec 8>${RPX_RELOAD_LOCK}`,
+    'flock -w 120 8 || { echo "ts-cloud: a deploy has been changing this gateway for two minutes; try again once it finishes." >&2; exit 1; }',
+    `${bun} -e ${shellSingleQuote(gatewayProbe())} > "$__rpx_stage/before.json"`,
     `cp -p ${RPX_BINARY_PATH} "$__rpx_stage/previous-gateway"`,
+    `cp -p ${RPX_LAUNCHER_PATH} "$__rpx_stage/previous-launcher"`,
     `mv ${RPX_INSTALL_DIR} "$__rpx_stage/previous-install"`,
     '__rpx_restore=true',
+    // The next provision has to compare against what it finds, not this upgrade.
+    `rm -f ${RPX_RUNTIME_PROOF}`,
     `mv "$__rpx_stage/replacement" ${RPX_INSTALL_DIR}`,
     'cp -p "$__rpx_stage/gateway" "$__rpx_binary_next"',
     `mv -f "$__rpx_binary_next" ${RPX_BINARY_PATH}`,
+    `cp ${RPX_INSTALL_DIR}/gateway.ts ${RPX_LAUNCHER_PATH}.next`,
+    `mv -f ${RPX_LAUNCHER_PATH}.next ${RPX_LAUNCHER_PATH}`,
     `systemctl restart ${RPX_SERVICE_NAME}`,
     'sleep 2',
     `systemctl is-active --quiet ${RPX_SERVICE_NAME}`,
+    `TS_CLOUD_RPX_BEFORE="$__rpx_stage/before.json" ${bun} -e ${shellSingleQuote(gatewayProbe())}`,
     `if grep -Fxq ${shellSingleQuote(RPX_PUBLIC_TLS_HOLD_MARKER)} ${RPX_LAUNCHER_PATH}; then`,
     ...writePublicTlsHoldProof(),
     'fi',
+    'if [ "$__rpx_generated" = true ]; then',
+    '  for __rpx_try in 1 2 3 4 5 6 7 8 9 10; do',
+    `    { read -r __rpx_status_pid __rpx_rest < ${RPX_RELOAD_STATUS_PATH}; } 2>/dev/null || __rpx_status_pid=`,
+    `    [ -n "$__rpx_status_pid" ] && [ "$__rpx_status_pid" = "$(systemctl show --property=MainPID --value ${RPX_SERVICE_NAME})" ] && break`,
+    '    [ "$__rpx_try" != 10 ] || { echo "ts-cloud: the new gateway serves, but does not say it can take new routes" >&2; exit 1; }',
+    '    sleep 1',
+    '  done',
+    'fi',
     '__rpx_restore=false',
+    `echo "[ts-cloud] the gateway now runs rpx ${options.version}"`,
+    `if [ "$__rpx_generated" = true ]; then echo "[ts-cloud] its route loader is up to date"; fi`,
   ]
 }
 
@@ -1394,6 +1841,14 @@ export interface BuildRpxProvisionOptions {
    * config, which reads like a local setting.
    */
   tenant?: boolean
+  /**
+   * DNS provider keys for the project's wildcard certificates, written to its
+   * root-only file on the box ({@link wildcardDnsCredentialsCommands}).
+   *
+   * Set this only for a script that runs over the deploy channel. A script
+   * that becomes cloud-init user data must leave it out.
+   */
+  dnsCredentials?: WildcardDnsCredentials
 }
 
 /**
@@ -1436,18 +1891,24 @@ export function certDomainsForConfig(config: RpxGatewayConfig): string[] {
  * within 30 days of expiry, like the http-01 ones above it.
  *
  * http-01 cannot prove control of a wildcard, so these need the DNS
- * provider's API. Its two keys are read from the site's own env file for the
- * tlsx command alone - nothing else in that file is loaded, and nothing is
- * written anywhere new. A site without them is skipped with a message, never
- * a failed unit. The certificate lands as `_wildcard.<apex>.crt`, the name
- * rpx serves as `*.<apex>`.
+ * provider's API: the one the project declares, else Cloudflare when the box
+ * holds a token for it, else Porkbun. The keys come from `credentialsFile`, the
+ * project's root-only file the deploy writes ({@link wildcardDnsCredentialsPath}),
+ * and are set for the tlsx command alone. For Porkbun, a box an older client deployed has no
+ * such file and keeps the keys in the site's own env file, so that is read
+ * when the first does not hold both - as a pair, never one key from each -
+ * and nothing else in either file is loaded. A wildcard with keys in neither
+ * is skipped with a message, never a failed unit. The certificate lands as
+ * `_wildcard.<apex>.crt`, the name rpx serves as `*.<apex>`.
  *
  * Every name is quoted: a bare `*.example.com` in sh is a glob.
  */
-export function wildcardCertLines(certs: WildcardCert[]): string[] {
+export function wildcardCertLines(certs: WildcardCert[], credentialsFile: string = wildcardDnsCredentialsPath()): string[] {
   if (certs.length === 0) return []
   const lines = [
-    '# Wildcards: dns-01 (Porkbun), keys read from the site\'s env file for tlsx alone.',
+    '# Wildcards: dns-01 (Porkbun or Cloudflare). Keys come from the project\'s root-only file, else',
+    '# (boxes deployed by older clients) the site\'s env file, for tlsx alone.',
+    `DNS_CREDENTIALS='${credentialsFile.replace(/'/g, '')}'`,
     'dns_env() {',
     '  [ -r "$1" ] || return 0',
     '  sed -n "s/^$2=//p" "$1" | tail -n 1 | sed -e \'s/^"\\(.*\\)"$/\\1/\' -e "s/^\'\\(.*\\)\'$/\\1/"',
@@ -1455,11 +1916,31 @@ export function wildcardCertLines(certs: WildcardCert[]): string[] {
     'wildcard() {',
     '  apex="$1"',
     '  envfile="$2"',
+    '  provider="$3"',
     '  name="*.$apex"',
-    '  key=$(dns_env "$envfile" PORKBUN_API_KEY)',
-    '  secret=$(dns_env "$envfile" PORKBUN_SECRET_KEY)',
+    '  token=$(dns_env "$DNS_CREDENTIALS" CLOUDFLARE_API_TOKEN)',
+    '  if [ -z "$provider" ] && [ -n "$token" ]; then provider=cloudflare; fi',
+    '  if [ "$provider" = cloudflare ]; then',
+    '    if [ -z "$token" ]; then',
+    '      echo "wildcard $name skipped: no CLOUDFLARE_API_TOKEN in $DNS_CREDENTIALS (non-fatal)"',
+    '      return 0',
+    '    fi',
+    '    zone=$(dns_env "$DNS_CREDENTIALS" CLOUDFLARE_ZONE_ID)',
+    '    if [ ! -s "$CERTS/_wildcard.$apex.crt" ]; then',
+    '      CLOUDFLARE_API_TOKEN="$token" CLOUDFLARE_ZONE_ID="$zone" $TLSX acme:issue -d "$name" --method dns-01 --dns-provider cloudflare --dir "$CERTS" --prod --email "$EMAIL" || echo "issue $name failed (non-fatal)"',
+    '    else',
+    '      CLOUDFLARE_API_TOKEN="$token" CLOUDFLARE_ZONE_ID="$zone" $TLSX acme:renew --domains "$name" --method dns-01 --dns-provider cloudflare --dir "$CERTS" --days 30 --prod --email "$EMAIL" || echo "renew $name failed (non-fatal)"',
+    '    fi',
+    '    return 0',
+    '  fi',
+    '  key=$(dns_env "$DNS_CREDENTIALS" PORKBUN_API_KEY)',
+    '  secret=$(dns_env "$DNS_CREDENTIALS" PORKBUN_SECRET_KEY)',
     '  if [ -z "$key" ] || [ -z "$secret" ]; then',
-    '    echo "wildcard $name skipped: no PORKBUN_API_KEY / PORKBUN_SECRET_KEY in $envfile (non-fatal)"',
+    '    key=$(dns_env "$envfile" PORKBUN_API_KEY)',
+    '    secret=$(dns_env "$envfile" PORKBUN_SECRET_KEY)',
+    '  fi',
+    '  if [ -z "$key" ] || [ -z "$secret" ]; then',
+    '    echo "wildcard $name skipped: no PORKBUN_API_KEY / PORKBUN_SECRET_KEY in $DNS_CREDENTIALS or $envfile (non-fatal)"',
     '    return 0',
     '  fi',
     '  if [ ! -s "$CERTS/_wildcard.$apex.crt" ]; then',
@@ -1471,7 +1952,7 @@ export function wildcardCertLines(certs: WildcardCert[]): string[] {
   ]
   for (const cert of certs) {
     const apex = cert.domain.replace(/^\*\./, '')
-    lines.push(`wildcard '${apex}' '${cert.dnsEnvFile.replace(/'/g, '')}'`)
+    lines.push(`wildcard '${apex}' '${cert.dnsEnvFile.replace(/'/g, '')}' '${cert.dnsProvider ?? ''}'`)
   }
   return lines
 }
@@ -1507,7 +1988,7 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
   const spaced = domains.join(' ')
   // Per-app renewal units so each app's deploy manages only its own certs — one
   // app's deploy never touches another app's renewal (Forge-style independence).
-  const slug = (options.slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
+  const slug = renewalSlug(options.slug)
   const renewScriptPath = `${RPX_DIR}/renew-certs-${slug}.sh`
   // Per slug, like the script that runs it: two projects on different ts-cloud
   // releases must not overwrite each other's copy.
@@ -1523,7 +2004,7 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
   const renewScript = [
     '#!/bin/sh',
     `# Generated by ts-cloud — issue/renew rpx gateway TLS certs via ${methods}.`,
-    '# The running gateway serves the challenge from $WEBROOT on :80, so this needs',
+    '# The running gateway serves the challenge from $WEBROOT on :80, so http-01 needs',
     '# no downtime and no DNS credentials. Reloads the gateway only if a cert changed.',
     'set -u',
     `CERTS='${certsDir}'`,
@@ -1570,7 +2051,6 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     '    attempt=$((attempt + 1))',
     '  done',
     '}',
-    'before=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     `for d in ${spaced}; do`,
     '  if [ ! -s "$CERTS/$d.crt" ]; then',
     '    if wait_for_dns "$d"; then',
@@ -1584,8 +2064,13 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     `    [ -s "$CERTS/$d.crt" ] && systemctl restart ${RPX_SERVICE_NAME}`,
     '  fi',
     'done',
+    // Read only now: the restarts above already loaded what was issued, and
+    // counting that as a change below would cut every site on the box off a
+    // second time. The chain copies go first, since they are never served.
+    'rm -f "$CERTS"/*.chain.crt',
+    'before=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     '$TLSX acme:renew --domains "$DOMAINS" --method http-01 --webroot "$WEBROOT" --dir "$CERTS" --days 30 --prod --email "$EMAIL" || echo "renew: some domains failed (non-fatal)"',
-    ...wildcardCertLines(wildcardCerts),
+    ...wildcardCertLines(wildcardCerts, wildcardDnsCredentialsPath(slug)),
     'rm -f "$CERTS"/*.chain.crt',
     'after=$(cat "$CERTS"/*.crt 2>/dev/null | sha256sum)',
     `[ "$before" = "$after" ] || systemctl restart ${RPX_SERVICE_NAME}`,
@@ -1624,6 +2109,8 @@ export function buildCertManagementCommands(options: BuildRpxProvisionOptions): 
     // The shared install is the owner's; a tenant renews its own certs with
     // the client already on the box.
     ...(options.tenant ? [] : [`(cd ${RPX_INSTALL_DIR} && ${bunBin} add @stacksjs/tlsx@${tlsxVersion}) || true`]),
+    // Before the first run below, which is what reads it.
+    ...wildcardDnsCredentialsCommands(slug, wildcardCerts, options.dnsCredentials),
     ...writeFileHeredoc(coverageCheckPath, renderCertCoverageCheck(), 'TS_CLOUD_CERT_COVERAGE_EOF'),
     ...writeFileHeredoc(renewScriptPath, renewScript, 'TS_CLOUD_RENEW_EOF'),
     `chmod +x ${renewScriptPath}`,
@@ -1656,6 +2143,10 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
   const slug = (options.slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
   const fragment = rpxFragmentJson(config, slug)
   const assembler = renderRpxAssembler(RPX_SITES_DIR, certsDir)
+  const routeOptions = {
+    bunBin,
+    preserveManagementDashboardRoutes: options.preserveManagementDashboardRoutes,
+  }
 
   // A tenant publishes routes and certs; the gateway itself stays the owner's.
   if (options.tenant) {
@@ -1670,10 +2161,8 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
       'fi',
       `mkdir -p ${RPX_SITES_DIR} ${certsDir}`,
       ...guardLegacyPublicTlsHold(config, slug, bunBin),
-      ...refreshRpxRoutes(slug, fragment, {
-        bunBin,
-        preserveManagementDashboardRoutes: options.preserveManagementDashboardRoutes,
-      }),
+      ...refreshRpxRoutes(slug, fragment, routeOptions),
+      ...noticeOldGateway(config),
       ...buildCertManagementCommands(options),
     ]
   }
@@ -1699,6 +2188,74 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
   const memoryHigh = proxy.memoryHigh ?? memoryDefaults.high
   const memoryMax = proxy.memoryMax ?? memoryDefaults.max
 
+  const unit = [
+    '[Unit]',
+    'Description=rpx reverse-proxy gateway (managed by ts-cloud)',
+    'After=network.target network-online.target',
+    'Wants=network-online.target',
+    // Without a start limit, a gateway that cannot bind restarts forever.
+    // A production box was found mid-crash-loop at restart 65: an orphaned
+    // predecessor held :443, every new instance died on EADDRINUSE, and
+    // systemd reported the unit as `activating` the whole time while the
+    // orphan served a stale route table. Bounded, it lands in `failed`,
+    // which is visible to both an operator and a monitor.
+    //
+    // These belong to [Unit]. In [Service] systemd ignores the interval,
+    // and its 10s default can never see five starts that are 5s apart.
+    'StartLimitIntervalSec=120',
+    'StartLimitBurst=5',
+    '',
+    '[Service]',
+    'Type=simple',
+    `ExecStart=${RPX_BINARY_PATH}`,
+    // Swap the routes in place. The launcher handles SIGHUP.
+    'ExecReload=/bin/kill -HUP $MAINPID',
+    `WorkingDirectory=${RPX_INSTALL_DIR}`,
+    `Environment=BUN_INSTALL=/root/.bun`,
+    `Environment=APP_ENV=production`,
+    `Environment=NODE_ENV=production`,
+    // The owner controls the shared listener. Emit false as well so an
+    // ordinary redeploy can undo a previous opt-in without a unit override.
+    `Environment=RPX_HTTP2=${proxy.http2 === true ? '1' : '0'}`,
+    ...poolEnv,
+    'MemoryAccounting=true',
+    `MemoryHigh=${memoryHigh}`,
+    `MemoryMax=${memoryMax}`,
+    memorySwapMaxDirective(proxy.memorySwapMax),
+    // Every tenant on the box is served THROUGH this process, so under
+    // contention it has to outrank the work it is serving. The default
+    // weight is 100: a batch scanner or a build saturating the cores would
+    // otherwise compete with the gateway on equal terms, and the symptom
+    // is every site on the host getting slower at once — which reads as a
+    // network problem rather than a scheduling one.
+    //
+    // This box had exactly this hierarchy applied by hand, gateway at 500
+    // down to dashboards at 10, recorded in no repo and surviving only
+    // because nobody rebuilt the machine. Declared here it survives a
+    // rebuild, which is the whole difference between a policy and a
+    // memory of one.
+    'CPUWeight=500',
+    'IOWeight=500',
+    'OOMPolicy=stop',
+    'Restart=always',
+    'RestartSec=5',
+    // `systemctl disable --now` on a predecessor does not kill a process
+    // whose unit is already inactive, and that is precisely the case that
+    // wedged the box. Clear the ports from whatever actually holds them
+    // before binding, and wait only when something did hold them: every
+    // site on the box is unreachable until this returns. The `if` also
+    // keeps a clean boot from counting as a startup failure.
+    'ExecStartPre=/bin/sh -c \'k=; for p in 80 443; do if fuser -k -n tcp "$p" 2>/dev/null; then k=1; fi; done; if [ -n "$k" ]; then sleep 1; fi\'',
+    'LimitNOFILE=1048576',
+    'AmbientCapabilities=CAP_NET_BIND_SERVICE',
+    '',
+    '[Install]',
+    'WantedBy=multi-user.target',
+  ].join('\n')
+  const unitPath = `/etc/systemd/system/${RPX_SERVICE_NAME}`
+  // Both files as written to disk: writeFileHeredoc ends each with a newline.
+  const runtimeDigest = createHash('sha256').update(`${assembler}\n${unit}\n`).digest('hex')
+
   return [
     'set -euo pipefail',
     `mkdir -p ${RPX_DIR} ${RPX_SITES_DIR} ${certsDir} ${RPX_INSTALL_DIR}`,
@@ -1713,6 +2270,18 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     `rm -rf ${RPX_INSTALL_DIR}.next ${RPX_INSTALL_DIR}.prev`,
     `mkdir -p ${RPX_INSTALL_DIR}.next`,
     `(cd ${RPX_INSTALL_DIR}.next && ${bunBin} add @stacksjs/rpx@${version})`,
+    // An owner's deploy usually ships a site, not a gateway. When the staged
+    // runtime is the one already serving, publish the routes and stop there:
+    // replacing it would cut off every site on the host to change nothing.
+    // Builds are not byte-identical, so compare what goes in, not the binary.
+    `__tsc_rpx_runtime=$({ cat ${RPX_INSTALL_DIR}.next/bun.lock*; ${bunBin} --version; echo '${runtimeDigest}'; } | sha256sum | cut -d' ' -f1)`,
+    `if [ -x ${RPX_BINARY_PATH} ] && systemctl is-active --quiet ${RPX_SERVICE_NAME} && [ "$(cat ${RPX_RUNTIME_PROOF} 2>/dev/null)" = "$__tsc_rpx_runtime" ] && [ "$(cat ${RPX_LAUNCHER_PATH} ${unitPath} 2>/dev/null | sha256sum | cut -d' ' -f1)" = '${runtimeDigest}' ]; then`,
+    `rm -rf ${RPX_INSTALL_DIR}.next`,
+    'echo "[ts-cloud] the rpx gateway runtime is unchanged"',
+    buildRpxHttp2PolicyCheck(proxy.http2 === true, bunBin),
+    ...refreshRpxRoutes(slug, fragment, routeOptions),
+    'else',
+    `rm -f ${RPX_RUNTIME_PROOF}`,
     `mv ${RPX_INSTALL_DIR} ${RPX_INSTALL_DIR}.prev`,
     `mv ${RPX_INSTALL_DIR}.next ${RPX_INSTALL_DIR}`,
     `rm -rf ${RPX_INSTALL_DIR}.prev`,
@@ -1720,10 +2289,7 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     // Write THIS app's registry fragment (its routes only) — root-only: it
     // carries basic-auth passwords and the origin-guard shared secret, and the
     // assembler runs as root so nothing else needs read access.
-    ...writeRpxFragment(`${RPX_SITES_DIR}/${slug}.json`, fragment, 'TS_CLOUD_RPX_FRAGMENT_EOF', {
-      bunBin,
-      preserveManagementDashboardRoutes: options.preserveManagementDashboardRoutes,
-    }),
+    ...writeRpxFragment(`${RPX_SITES_DIR}/${slug}.json`, fragment, 'TS_CLOUD_RPX_FRAGMENT_EOF', routeOptions),
     // ... and the stable assembler launcher that merges every app's fragment.
     ...writeFileHeredoc(RPX_LAUNCHER_PATH, assembler, 'TS_CLOUD_RPX_EOF'),
     // Compile the generated, route-specific launcher in Bun production mode.
@@ -1731,70 +2297,14 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     // gateway process. The command runs before the unit is rewritten or
     // restarted, so a failed compile leaves the currently-running gateway
     // untouched.
-    `${bunBin} build --production --compile --outfile ${RPX_BINARY_PATH}.next ${RPX_LAUNCHER_PATH}`,
+    `${bunBin} build --production --compile ${RPX_OPTIONAL_EXTERNALS} --outfile ${RPX_BINARY_PATH}.next ${RPX_LAUNCHER_PATH}`,
     `chmod 0755 ${RPX_BINARY_PATH}.next`,
     `mv -f ${RPX_BINARY_PATH}.next ${RPX_BINARY_PATH}`,
     ...writePublicTlsHoldProof(),
     // systemd unit: runs the launcher as root so it can bind :80/:443.
     ...writeFileHeredoc(
-      `/etc/systemd/system/${RPX_SERVICE_NAME}`,
-      [
-        '[Unit]',
-        'Description=rpx reverse-proxy gateway (managed by ts-cloud)',
-        'After=network.target network-online.target',
-        'Wants=network-online.target',
-        '',
-        '[Service]',
-        'Type=simple',
-        `ExecStart=${RPX_BINARY_PATH}`,
-        `WorkingDirectory=${RPX_INSTALL_DIR}`,
-        `Environment=BUN_INSTALL=/root/.bun`,
-        `Environment=APP_ENV=production`,
-        `Environment=NODE_ENV=production`,
-        // The owner controls the shared listener. Emit false as well so an
-        // ordinary redeploy can undo a previous opt-in without a unit override.
-        `Environment=RPX_HTTP2=${proxy.http2 === true ? '1' : '0'}`,
-        ...poolEnv,
-        'MemoryAccounting=true',
-        `MemoryHigh=${memoryHigh}`,
-        `MemoryMax=${memoryMax}`,
-        memorySwapMaxDirective(proxy.memorySwapMax),
-        // Every tenant on the box is served THROUGH this process, so under
-        // contention it has to outrank the work it is serving. The default
-        // weight is 100: a batch scanner or a build saturating the cores would
-        // otherwise compete with the gateway on equal terms, and the symptom
-        // is every site on the host getting slower at once — which reads as a
-        // network problem rather than a scheduling one.
-        //
-        // This box had exactly this hierarchy applied by hand, gateway at 500
-        // down to dashboards at 10, recorded in no repo and surviving only
-        // because nobody rebuilt the machine. Declared here it survives a
-        // rebuild, which is the whole difference between a policy and a
-        // memory of one.
-        'CPUWeight=500',
-        'IOWeight=500',
-        'OOMPolicy=stop',
-        'Restart=always',
-        'RestartSec=5',
-        // Without a start limit, a gateway that cannot bind restarts forever.
-        // A production box was found mid-crash-loop at restart 65: an orphaned
-        // predecessor held :443, every new instance died on EADDRINUSE, and
-        // systemd reported the unit as `activating` the whole time while the
-        // orphan served a stale route table. Bounded, it lands in `failed`,
-        // which is visible to both an operator and a monitor.
-        'StartLimitIntervalSec=120',
-        'StartLimitBurst=5',
-        // `systemctl disable --now` on a predecessor does not kill a process
-        // whose unit is already inactive, and that is precisely the case that
-        // wedged the box. Clear the ports from whatever actually holds them
-        // before binding. `|| true` so a clean boot is not a startup failure.
-        'ExecStartPre=/bin/sh -c \'for p in 80 443; do fuser -k -n tcp "$p" 2>/dev/null || true; done; sleep 1\'',
-        'LimitNOFILE=1048576',
-        'AmbientCapabilities=CAP_NET_BIND_SERVICE',
-        '',
-        '[Install]',
-        'WantedBy=multi-user.target',
-      ].join('\n'),
+      unitPath,
+      unit,
       'TS_CLOUD_RPX_UNIT_EOF',
     ),
     'systemctl daemon-reload',
@@ -1808,12 +2318,15 @@ export function buildRpxProvisionScript(options: BuildRpxProvisionOptions): stri
     'systemctl disable --now bun-gateway-renew.timer bun-gateway-renew.service 2>/dev/null || true',
     'rm -f /etc/systemd/system/bun-gateway-renew.timer /etc/systemd/system/bun-gateway-renew.service',
     'systemctl disable --now ts-cloud-nginx.service 2>/dev/null || true',
+    `systemctl enable ${RPX_SERVICE_NAME}`,
+    `systemctl restart ${RPX_SERVICE_NAME}`,
+    `printf '%s\\n' "$__tsc_rpx_runtime" > ${RPX_RUNTIME_PROOF}`,
+    'fi',
+    ...noticeOldGateway(config),
     // Retired tenants must not leave daily renewal processes behind. A live
     // tenant always owns a same-slug atomic route fragment, so absence is a
     // safe and deterministic ownership test on a shared box.
     `for timer in /etc/systemd/system/rpx-cert-renew-*.timer; do [ -e "$timer" ] || continue; unit="$(basename "$timer")"; tenant="\${unit#rpx-cert-renew-}"; tenant="\${tenant%.timer}"; [ -f "${RPX_SITES_DIR}/$tenant.json" ] && continue; systemctl disable --now "$unit" 2>/dev/null || true; rm -f "$timer" "/etc/systemd/system/rpx-cert-renew-$tenant.service" "${RPX_DIR}/renew-certs-$tenant.sh"; done`,
-    `systemctl enable ${RPX_SERVICE_NAME}`,
-    `systemctl restart ${RPX_SERVICE_NAME}`,
     // Managed TLS (issue on deploy + daily renewal). No-op unless onDemandTls is
     // set. Runs after the gateway is up so the http-01 challenge is answerable.
     ...buildCertManagementCommands(options),
@@ -1835,8 +2348,9 @@ export interface BuildRpxFragmentRefreshOptions {
 
 /**
  * Build the shell commands that rewrite ONLY this app's rpx route fragment
- * (`<sites.d>/<slug>.json`). Restart the gateway if the fragment changed or
- * the service is down, so the assembler re-merges every fragment.
+ * (`<sites.d>/<slug>.json`). If the fragment changed, the running gateway reads
+ * every fragment again and swaps its routes in place. It is restarted only when
+ * it is down or cannot serve the change live ({@link rpxReloadFunction}).
  *
  * Unlike {@link buildRpxProvisionScript} this does NOT reinstall rpx/tlsx,
  * rewrite the assembler launcher, or touch the systemd unit — it is the cheap
@@ -1845,8 +2359,7 @@ export interface BuildRpxFragmentRefreshOptions {
  * writes the fragment at first boot) but long outlives any single deploy, so
  * its routes must be refreshed from the CURRENT sites model + CURRENT app-box
  * upstreams on every provision/deploy — otherwise sites added later 404 and
- * app-fleet scale changes never reach the gateway. The `systemctl restart`
- * re-runs the stable assembler, which re-reads all of {@link RPX_SITES_DIR}.
+ * app-fleet scale changes never reach the gateway.
  */
 export function buildRpxFragmentRefreshScript(options: BuildRpxFragmentRefreshOptions): string[] {
   const slug = (options.slug || 'app').replace(/[^a-z0-9._-]+/gi, '-')
@@ -1863,5 +2376,6 @@ export function buildRpxFragmentRefreshScript(options: BuildRpxFragmentRefreshOp
       bunBin: '/usr/local/bin/bun',
       preserveManagementDashboardRoutes: options.preserveManagementDashboardRoutes,
     }),
+    ...noticeOldGateway(options.config),
   ]
 }

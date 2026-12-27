@@ -86,6 +86,26 @@ describe('composeServerlessAppTemplate', () => {
     expect((template.Resources.AssetsDistribution as any).Type).toBe('AWS::CloudFront::Distribution')
   })
 
+  it('makes the assets bucket refuse plain HTTP, beside CloudFront\'s read grant (stacksjs/stacks#3624)', () => {
+    const { template } = compose({ kind: 'node', entry: 'a.ts', assets: 'public' })
+    const policies = Object.entries(template.Resources).filter(([, resource]) => (resource as any).Type === 'AWS::S3::BucketPolicy')
+    // One policy for the one bucket: S3 keeps a single policy per bucket.
+    expect(policies.map(([id]) => id)).toEqual(['AssetsBucketPolicy'])
+    const statements = (template.Resources.AssetsBucketPolicy as any).Properties.PolicyDocument.Statement
+    expect(statements).toHaveLength(2)
+    expect(statements[0].Principal).toEqual({ Service: 'cloudfront.amazonaws.com' })
+    expect(statements[1]).toEqual({
+      Sid: 'DenyInsecureTransport',
+      Effect: 'Deny',
+      Principal: '*',
+      Action: 's3:*',
+      Resource: [{ 'Fn::GetAtt': ['AssetsBucket', 'Arn'] }, { 'Fn::Join': ['', [{ 'Fn::GetAtt': ['AssetsBucket', 'Arn'] }, '/*']] }],
+      Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+    })
+    // CloudFront reaches S3 in the viewer's protocol, so the viewer must be on HTTPS.
+    expect((template.Resources.AssetsDistribution as any).Properties.DistributionConfig.DefaultCacheBehavior.ViewerProtocolPolicy).toBe('redirect-to-https')
+  })
+
   it('attaches runtime layers and VPC config for PHP', () => {
     const { template } = compose({
       kind: 'php',

@@ -22,7 +22,8 @@
  */
 
 import type { StorageFailoverReplica } from '@ts-cloud/core'
-import { buildFailoverReplicaPolicyStatement, FAILOVER_REPLICA_POLICY_SID } from '@ts-cloud/core'
+import { buildFailoverReplicaPolicyStatement, FAILOVER_REPLICA_POLICY_SID, withTlsOnly } from '@ts-cloud/core'
+import { ensureBucketRequiresTls } from '../aws/bucket-transport'
 import { S3Client } from '../aws/s3'
 
 export type FailoverLogger = (message: string) => void
@@ -77,6 +78,7 @@ export async function ensureFailoverReplicaBuckets(
       RestrictPublicBuckets: true,
     })
     await s3.putBucketEncryption(replica.replicaBucket, 'AES256')
+    await ensureBucketRequiresTls(s3, replica.replicaBucket)
     if (replica.replicate) {
       const versioning = await s3.getBucketVersioning(replica.replicaBucket)
       if (versioning.Status !== 'Enabled') {
@@ -111,13 +113,14 @@ export async function grantFailoverReplicaAccess(
     const s3 = new S3Client(replica.replicaRegion)
     const existing = (await s3.getBucketPolicy(replica.replicaBucket)) as { Statement?: any[] } | null
     const kept = (existing?.Statement ?? []).filter((statement) => statement?.Sid !== FAILOVER_REPLICA_POLICY_SID)
-    const policy = {
+    // The deny on plain HTTP is carried along, so writing the grant never drops it.
+    const policy = withTlsOnly({
       Version: '2012-10-17',
       Statement: [
         ...kept,
         buildFailoverReplicaPolicyStatement({ replicaBucket: replica.replicaBucket, distributionArn }),
       ],
-    }
+    }, replica.replicaBucket)
     log(`Granting ${distributionArn} read access to ${replica.replicaBucket}`)
     await s3.putBucketPolicy(replica.replicaBucket, policy)
   }

@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
-import { buildIsReleaseLive, buildPromoteStagedRelease, buildResetReleaseDir, buildStrandedReleaseTrap, releasePaths } from '../../src/drivers/shared/releases'
+import { buildStaticSiteDeployScript } from '../../src/drivers/shared/deploy-script'
+import { buildIsReleaseLive, buildPruneReleases, buildRecordPreviousRelease, buildRemoveTwinRelease, buildResetReleaseDir, buildRollbackPlanScript, buildSelectRelease, buildStrandedReleaseTrap, previousReleasePath, releasePaths, SELECTED_RELEASE_ID } from '../../src/drivers/shared/releases'
 
 /**
  * These run the emitted shell instead of asserting on its text.
@@ -28,82 +29,200 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
 })
 
-/** Run a deploy's stage-extract-promote sequence against a real directory. */
-async function stageRelease(base: string, releaseId: string, contents: string): Promise<{ live: string, staged: string }> {
-  const paths = releasePaths(base, releaseId)
-
-  const script = [
-    'set -euo pipefail',
-    ...buildResetReleaseDir(paths),
-    'echo "$TS_CLOUD_STAGED" > /dev/null',
-    `printf '%s' ${JSON.stringify(contents)} > "$TS_CLOUD_STAGED/marker.txt"`,
-    // What the live tree looks like while the new one is being written.
-    `cat ${paths.current}/marker.txt > ${base}/during.txt 2>/dev/null || printf '<missing>' > ${base}/during.txt`,
-    ...buildPromoteStagedRelease(paths),
-    'printf %s "$TS_CLOUD_STAGED" > ' + `${base}/staged.txt`,
-  ].join('\n')
-
-  const proc = Bun.spawnSync(['bash', '-c', script], { stderr: 'pipe', stdout: 'pipe' })
-  if (proc.exitCode !== 0)
-    throw new Error(`script failed: ${proc.stderr.toString()}`)
-
-  return {
-    live: readFileSync(join(base, 'during.txt'), 'utf8'),
-    staged: readFileSync(join(base, 'staged.txt'), 'utf8'),
-  }
+/** Put releases on disk, oldest first, and make one of them live. */
+function deployed(base: string, ids: string[], live: string): void {
+  ids.forEach((id, index) => {
+    const dir = join(base, 'releases', id)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'marker.txt'), id)
+    utimesSync(dir, 1000 + index, 1000 + index)
+  })
+  symlinkSync(join(base, 'releases', live), join(base, 'current'))
 }
 
-describe('release staging, executed', () => {
-  it('keeps serving the old tree while re-deploying the release that is live', async () => {
+function bash(lines: string[]): { code: number, stdout: string, stderr: string } {
+  const proc = Bun.spawnSync(['bash', '-c', ['set -euo pipefail', ...lines].join('\n')], { stderr: 'pipe', stdout: 'pipe' })
+  return { code: proc.exitCode ?? -1, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() }
+}
+
+/** What a deploy of `commit` does to the release folders, up to going live. */
+const stage = (base: string, commit: string): string[] => [
+  ...buildSelectRelease(base, commit),
+  ...buildResetReleaseDir(releasePaths(base, SELECTED_RELEASE_ID)),
+  `printf NEW > ${releasePaths(base, SELECTED_RELEASE_ID).release}/marker.txt`,
+]
+
+const read = (base: string, id: string): string => readFileSync(join(base, 'releases', id, 'marker.txt'), 'utf8')
+
+describe('choosing a release folder, executed', () => {
+  it('unpacks the live commit beside itself, and leaves the live folder alone', () => {
     const base = sandbox()
-    const release = join(base, 'releases', 'abc123')
-    mkdirSync(release, { recursive: true })
-    writeFileSync(join(release, 'marker.txt'), 'OLD')
-    symlinkSync(release, join(base, 'current'))
+    deployed(base, ['old999', 'abc123'], 'abc123')
 
-    const result = await stageRelease(base, 'abc123', 'NEW')
+    expect(bash(stage(base, 'abc123')).code).toBe(0)
 
-    // The live tree was intact for the whole extraction...
-    expect(result.live).toBe('OLD')
-    expect(result.staged).toBe(`${release}.incoming`)
-    // ...and the swap put the new content in place.
-    expect(readFileSync(join(base, 'current', 'marker.txt'), 'utf8')).toBe('NEW')
+    expect(read(base, 'abc123')).toBe('abc123')
+    expect(read(base, 'abc123-redeploy')).toBe('NEW')
   })
 
-  it('holds the guard when an ancestor directory is a symlink', async () => {
-    // The exact shape that defeated the first version of this fix.
+  it('goes back to the plain name when the second copy is the live one', () => {
+    const base = sandbox()
+    deployed(base, ['abc123-redeploy'], 'abc123-redeploy')
+
+    expect(bash(stage(base, 'abc123')).code).toBe(0)
+
+    expect(read(base, 'abc123-redeploy')).toBe('abc123-redeploy')
+    expect(read(base, 'abc123')).toBe('NEW')
+  })
+
+  it('names a commit that is not live after itself, whatever was there before', () => {
+    const base = sandbox()
+    deployed(base, ['abc123', 'old999'], 'old999')
+
+    expect(bash(stage(base, 'abc123')).code).toBe(0)
+
+    expect(read(base, 'abc123')).toBe('NEW')
+    expect(existsSync(join(base, 'releases', 'abc123-redeploy'))).toBe(false)
+    expect(read(base, 'old999')).toBe('old999')
+  })
+
+  it('works on a first deploy, with nothing live', () => {
+    const base = sandbox()
+    mkdirSync(join(base, 'releases'), { recursive: true })
+    expect(bash(stage(base, 'abc123')).code).toBe(0)
+    expect(read(base, 'abc123')).toBe('NEW')
+  })
+
+  it('knows the live release when an ancestor directory is a symlink', () => {
     const real = sandbox()
     const link = `${real}-link`
     symlinkSync(real, link)
     dirs.push(link)
-
-    const release = join(real, 'releases', 'abc123')
-    mkdirSync(release, { recursive: true })
-    writeFileSync(join(release, 'marker.txt'), 'OLD')
-    symlinkSync(release, join(real, 'current'))
+    deployed(real, ['abc123'], 'abc123')
 
     // Deploy addressing the site through the symlinked path.
-    const result = await stageRelease(link, 'abc123', 'NEW')
+    expect(bash(stage(link, 'abc123')).code).toBe(0)
 
-    expect(result.live).toBe('OLD')
-    expect(result.staged).toBe(join(link, 'releases', 'abc123.incoming'))
+    expect(read(real, 'abc123')).toBe('abc123')
+    expect(read(real, 'abc123-redeploy')).toBe('NEW')
   })
 
-  it('extracts in place when the release is not the live one', async () => {
+  it('refuses to empty the live folder even when it is asked to', () => {
     const base = sandbox()
-    const live = join(base, 'releases', 'old999')
-    mkdirSync(live, { recursive: true })
-    writeFileSync(join(live, 'marker.txt'), 'LIVE')
-    symlinkSync(live, join(base, 'current'))
+    deployed(base, ['abc123'], 'abc123')
 
-    const result = await stageRelease(base, 'abc123', 'NEW')
+    const result = bash(buildResetReleaseDir(releasePaths(base, 'abc123')))
 
-    // No staging dance needed, and the live release was left alone.
-    expect(result.staged).toBe(join(base, 'releases', 'abc123'))
-    expect(result.live).toBe('LIVE')
-    expect(readFileSync(join(live, 'marker.txt'), 'utf8')).toBe('LIVE')
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('refusing to unpack over the live release')
+    expect(read(base, 'abc123')).toBe('abc123')
   })
 
+  it('keeps the live copy when a redeploy of it fails before going live', () => {
+    const base = sandbox()
+    deployed(base, ['abc123'], 'abc123')
+
+    const result = bash([...stage(base, 'abc123'), buildStrandedReleaseTrap(releasePaths(base, SELECTED_RELEASE_ID)), 'false'])
+
+    expect(result.code).toBe(1)
+    expect(readdirSync(join(base, 'releases'))).toEqual(['abc123'])
+    expect(readFileSync(join(base, 'current', 'marker.txt'), 'utf8')).toBe('abc123')
+  })
+})
+
+describe('what a redeploy leaves behind, executed', () => {
+  /** A finished redeploy of the live commit, keeping `keep` releases. */
+  function redeploy(base: string, commit: string, keep: number): void {
+    const paths = releasePaths(base, SELECTED_RELEASE_ID)
+    const result = bash([
+      `TS_CLOUD_PREV_CURRENT="$(readlink ${paths.current})"`,
+      ...stage(base, commit),
+      `ln -sfn ${paths.release} ${paths.current}`,
+      ...buildRecordPreviousRelease(paths),
+      ...buildPruneReleases(paths, keep),
+      ...buildRemoveTwinRelease(paths),
+    ])
+    expect(result.stderr).toBe('')
+    expect(result.code).toBe(0)
+  }
+
+  it('removes the copy it replaced without taking a rollback slot', () => {
+    const base = sandbox()
+    deployed(base, ['one111', 'two222', 'abc123'], 'abc123')
+
+    redeploy(base, 'abc123', 3)
+
+    expect(readdirSync(join(base, 'releases')).sort()).toEqual(['abc123-redeploy', 'one111', 'two222'])
+    expect(readFileSync(join(base, 'current', 'marker.txt'), 'utf8')).toBe('NEW')
+  })
+
+  it('still rolls back to different code, not to the copy it replaced', () => {
+    const base = sandbox()
+    deployed(base, ['one111', 'two222', 'abc123'], 'abc123')
+    mkdirSync(join(base, '.ts-cloud'), { recursive: true })
+    // Not the newest folder, so only the record can lead there.
+    writeFileSync(previousReleasePath(base), 'one111\n')
+
+    redeploy(base, 'abc123', 3)
+
+    expect(readFileSync(previousReleasePath(base), 'utf8').trim()).toBe('one111')
+    expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'))).stdout).toContain('would roll back from abc123-redeploy to one111')
+  })
+
+  it('finds a commit under its second name when asked to roll back to it', () => {
+    const base = sandbox()
+    deployed(base, ['abc123-redeploy', 'new777'], 'new777')
+
+    expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'), { to: 'abc123' })).stdout).toContain('would roll back from new777 to abc123-redeploy')
+  })
+
+  it('says a commit is live already when its second copy is', () => {
+    const base = sandbox()
+    deployed(base, ['one111', 'abc123-redeploy'], 'abc123-redeploy')
+
+    const result = bash(buildRollbackPlanScript(releasePaths(base, 'unused'), { to: 'abc123' }))
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('is already the live release')
+  })
+})
+
+describe('a static site redeployed, executed', () => {
+  // GNU `mv -T` and `flock` do not exist on a developer's Mac; the boxes have both.
+  const SHIMS = [
+    'flock() { :; }',
+    'mv() { case "$1" in -Tf) rm -f "$3"; command mv "$2" "$3" ;; *) command mv "$@" ;; esac; }',
+  ]
+
+  it('serves the old files until the new ones are built, then the new ones', () => {
+    const base = sandbox()
+    const art = join(base, 'art')
+    mkdirSync(art)
+    const deploy = (body: string) => {
+      writeFileSync(join(art, 'index.html'), body)
+      const tarball = `/tmp/${base.split('/').pop()}-docs-abc123-release.tar.gz`
+      const script = buildStaticSiteDeployScript({
+        slug: base.split('/').pop(),
+        siteName: 'docs',
+        appDir: base,
+        releaseId: 'abc123',
+        artifactFetch: [`tar czf ${tarball} -C ${art} .`],
+        // While the site is being built on the box, visitors see the last one.
+        preStartCommands: [`cat ${base}/current/index.html > ${base}/during.txt 2>/dev/null || true`],
+      })
+      const result = bash([...SHIMS, ...script])
+      expect(result.stderr).toBe('')
+      expect(result.code).toBe(0)
+      return { during: readFileSync(join(base, 'during.txt'), 'utf8'), after: readFileSync(join(base, 'current', 'index.html'), 'utf8'), live: readlinkSync(join(base, 'current')).split('/').pop() }
+    }
+
+    deploy('first')
+    expect(deploy('second')).toEqual({ during: 'first', after: 'second', live: 'abc123-redeploy' })
+    expect(deploy('third')).toEqual({ during: 'second', after: 'third', live: 'abc123' })
+    expect(readdirSync(join(base, 'releases'))).toEqual(['abc123'])
+  })
+})
+
+describe('is this release live, executed', () => {
   it('reports not-live when there is no current symlink at all', () => {
     const base = sandbox()
     const paths = releasePaths(base, 'abc123')

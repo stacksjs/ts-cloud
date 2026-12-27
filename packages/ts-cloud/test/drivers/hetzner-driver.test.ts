@@ -6,6 +6,7 @@ import { createCloudDriver } from '../../src/drivers/factory'
 import { driverStatePath } from '../../src/drivers/hetzner/state'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { readUserData } from './user-data'
 
 const baseConfig: CloudConfig = {
   project: { name: 'My App', slug: 'my-app', region: 'fsn1' },
@@ -460,7 +461,7 @@ describe('HetznerDriver', () => {
     }
     await driver.provisionComputeInfrastructure!({ config, environment: 'production' })
 
-    const userData = (createServer.mock.calls[0] as unknown as [{ userData: string }])[0].userData
+    const userData = readUserData((createServer.mock.calls[0] as unknown as [{ userData: string }])[0].userData)
     expect(userData).toContain('bun add @stacksjs/rpx@latest')
     expect(userData).toContain('rpx-gateway.service')
     expect(userData).toContain('/etc/rpx/gateway.ts')

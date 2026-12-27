@@ -12,6 +12,7 @@
  * Note: Phone number provisioning requires AWS End User Messaging console.
  * SNS uses a shared pool for sending unless you configure an origination number.
  */
+import { ensureBucketRequiresTls } from './bucket-transport'
 import { AWSClient } from './client'
 import { S3Client } from './s3'
 import { SNSClient } from './sns'
@@ -299,11 +300,15 @@ async function setSnsSpendingLimit(awsClient: AWSClient, region: string, limit: 
   })
 }
 
+/** The S3 calls the inbox setup needs, so tests can supply a fake. */
+export type SmsInboxApi = Pick<S3Client,
+  'listBuckets' | 'createBucket' | 'getBucketPolicy' | 'putBucketPolicy' | 'putObject' | 'putBucketLifecycleConfiguration'>
+
 /**
  * Set up S3 bucket for SMS inbox
  */
-async function setupS3Inbox(
-  s3: S3Client,
+export async function setupS3Inbox(
+  s3: SmsInboxApi,
   config: {
     bucket: string
     prefix: string
@@ -318,6 +323,11 @@ async function setupS3Inbox(
     if (!bucketExists) {
       // Create bucket
       await s3.createBucket(config.bucket)
+      // A bucket made here is this setup's to harden. One that already
+      // existed keeps its policy as its owner wrote it: if a stack owns it,
+      // the stack writes the deny, and a policy put on it from here would
+      // stop CloudFormation from creating its own.
+      await ensureBucketRequiresTls(s3, config.bucket)
     }
 
     // Create placeholder files to ensure prefixes exist

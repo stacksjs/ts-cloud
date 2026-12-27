@@ -21,19 +21,20 @@
  *   storage agent mounts it there.
  */
 import type { CloudConfig, ComputeTarget } from '@ts-cloud/core'
-import { resolveMailProxy } from '@ts-cloud/core'
 import type { EC2Client, Instance, Volume } from '../../aws/ec2'
 import type { MountedComputeVolume } from '../shared/compute-storage'
 import type { ReplaceDeployState, ReplaceDeployTransport, ReplaceInstance, ResolvedReplaceStrategy } from '../shared/replace-deploy'
 import { buildComputeStorageInstallScript, resolveComputeVolumes } from '../shared/compute-storage'
 import { ensureElasticIp } from './elastic-ip'
-import { usesRpxProxy } from '../shared/rpx-gateway'
+import { buildReleaseVolumeScript, buildRestartVolumeUnitsScript, replaceHealthCheckCommand, replaceHealthCheckTarget } from '../shared/replace-box'
 import { awsEbsSettings, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { AWS_SNAPSHOT_OF_TAG } from './volume-snapshots'
 import { AWS_VOLUME_KEY_TAG, awsVolumeDevicePath, freeDeviceName, waitForVolume } from './volumes'
 
 export const REPLACEMENT_ROLE = 'app-replacement'
 export const STANDBY_ROLE = 'app-standby'
+// Kept importable from here; they are shared with the Hetzner transport.
+export { buildReleaseVolumeScript, buildRestartVolumeUnitsScript, replaceHealthCheckTarget }
 export const AWS_REPLACE_OF_TAG = 'ts-cloud:replace-of'
 
 export type AwsReplaceEc2Api = Pick<EC2Client,
@@ -57,59 +58,8 @@ export interface AwsReplaceDeps {
   sleep: (ms: number) => Promise<void>
 }
 
-/**
- * Where the warm-up health check knocks on the new box. Behind rpx every
- * site answers on the gateway (:80) by Host header. Without it a server app
- * listens on its own port (the one the security group opens) and nothing
- * listens on :80, so the check goes to that site's port. An explicit
- * `port` or `host` always wins.
- */
-export function replaceHealthCheckTarget(config: CloudConfig, check: { port?: number, host?: string }, environment?: string): { port: number, host?: string } {
-  const sites = Object.values(config.sites ?? {}).filter(site => !!site)
-  const host = check.host ?? sites.find(site => site.domain)?.domain
-  if (check.port !== undefined) return { port: check.port, ...(host ? { host } : {}) }
-  const compute = config.infrastructure?.compute
-  const gateway = usesRpxProxy({ ...compute, proxy: resolveMailProxy(config, { environment }) })
-  const site = sites.find(item => item.domain === host) ?? sites[0]
-  const port = !gateway && typeof site?.port === 'number' ? site.port : 80
-  return { port, ...(host ? { host } : {}) }
-}
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'"'"'`)}'`
-}
 
-/** Where a box records the units stopping a volume's mount took down. */
-function stoppedUnitsFile(key: string): string {
-  return `/var/lib/ts-cloud/replace-stopped-${key}`
-}
-
-/**
- * Stop a volume's mount unit, and with it every unit that requires it, after
- * recording those units. Run on the box giving the volume up.
- */
-export function buildReleaseVolumeScript(key: string, mountPath: string): string[] {
-  const file = stoppedUnitsFile(key)
-  return [
-    'set -euo pipefail',
-    `TS_CLOUD_MOUNT_UNIT="$(systemd-escape -p --suffix=mount ${shellQuote(mountPath)})"`,
-    'mkdir -p /var/lib/ts-cloud',
-    `systemctl list-dependencies --reverse --plain --no-legend "$TS_CLOUD_MOUNT_UNIT" 2>/dev/null | sed 's/^[^a-zA-Z0-9@_.-]*//' | grep -E '\\.service$' > ${file} || true`,
-    'systemctl stop "$TS_CLOUD_MOUNT_UNIT"',
-    `if mountpoint -q ${shellQuote(mountPath)}; then umount ${shellQuote(mountPath)}; fi`,
-    'sync',
-  ]
-}
-
-/** Start the units a previous release stopped, once the volume is mounted again. */
-export function buildRestartVolumeUnitsScript(key: string): string[] {
-  const file = stoppedUnitsFile(key)
-  return [
-    'set -euo pipefail',
-    `if [ -s ${file} ]; then xargs -r systemctl start < ${file}; fi`,
-    `rm -f ${file}`,
-  ]
-}
 
 function tagOf(tags: Array<{ Key?: string, Value?: string }> | undefined, key: string): string | undefined {
   return tags?.find(tag => tag.Key === key)?.Value
@@ -127,7 +77,12 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
     if (!found) throw new Error(`compute.volumes.${key} is not declared`)
     return found
   }
-  /** Volumes mounted on each box by this transport, for the storage agent's whole-policy run. */
+  /**
+   * Volumes on each box, for the storage agent's whole-policy run. Seeded from
+   * what is attached the first time a box is touched: a rollback or finalize
+   * runs in a new process, and a policy naming only the volume being mounted
+   * reads to the agent as removing the others, which it refuses.
+   */
   const mountedOn = new Map<string, MountedComputeVolume[]>()
 
   const describe = async (instanceId: string): Promise<Instance> => {
@@ -149,8 +104,23 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
     Filters: [{ Name: 'tag:Project', Values: [slug] }, { Name: 'tag:Environment', Values: [environment] }, { Name: 'tag:Name', Values: [name] }],
   })).Volumes ?? []).filter(volume => volume.State !== 'deleting' && volume.State !== 'deleted')
 
+  /** The declared volumes attached to a box, by their key tag or their (possibly suffixed) name. */
+  const attachedVolumes = async (instanceId: string): Promise<MountedComputeVolume[]> => {
+    const attached = (await ec2.describeVolumes({
+      Filters: [{ Name: 'tag:Project', Values: [slug] }, { Name: 'tag:Environment', Values: [environment] }, { Name: 'attachment.instance-id', Values: [instanceId] }],
+    })).Volumes ?? []
+    return attached.flatMap((item) => {
+      if (!item.VolumeId || !item.Attachments?.some(a => a.InstanceId === instanceId && a.State !== 'detached')) return []
+      const key = tagOf(item.Tags, AWS_VOLUME_KEY_TAG)
+      const name = tagOf(item.Tags, 'Name')
+      const volume = declared.find(d => d.key === key) ?? declared.find(d => [d.name, `${d.name}-retired`, `${d.name}-replacement`].includes(name ?? ''))
+      return volume ? [{ ...volume, id: item.VolumeId, device: awsVolumeDevicePath(item.VolumeId), allowFormat: false }] : []
+    })
+  }
+
   const mount = async (instanceId: string, volume: MountedComputeVolume): Promise<void> => {
-    const list = [...(mountedOn.get(instanceId) ?? []).filter(item => item.key !== volume.key), volume]
+    const known = mountedOn.get(instanceId) ?? await attachedVolumes(instanceId)
+    const list = [...known.filter(item => item.key !== volume.key), volume]
     mountedOn.set(instanceId, list)
     const complete = declared.every(item => list.some(mounted => mounted.key === item.key))
     await deps.run(instanceId, [
@@ -176,8 +146,7 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
   const healthCheck = async (target: ReplaceInstance, deadline: number): Promise<void> => {
     const check = deps.strategy.warmUp.healthCheck
     if (!check) return
-    const { port, host } = replaceHealthCheckTarget(config, check, environment)
-    const curl = `curl -fsS -o /dev/null --max-time 10 ${host ? `-H ${shellQuote(`Host: ${host}`)} ` : ''}${shellQuote(`http://127.0.0.1:${port}${check.path}`)}`
+    const curl = replaceHealthCheckCommand(config, check, environment)
     let last = ''
     for (;;) {
       try {
@@ -250,10 +219,22 @@ export function awsReplaceTransport(deps: AwsReplaceDeps): ReplaceDeployTranspor
 
     moveVolume: async (key, from, to) => {
       const volume = declaration(key)
-      const live = (await volumesNamed(volume.name)).find(item => item.Attachments?.some(a => a.InstanceId === from.id && a.State !== 'detached'))
-      if (!live?.VolumeId) throw new Error(`Volume ${volume.name} is not attached to ${from.id}`)
+      const named = await volumesNamed(volume.name)
+      const on = (id: string) => named.find(item => item.Attachments?.some(a => a.InstanceId === id && a.State !== 'detached'))
+      const live = on(from.id)
+      if (!live?.VolumeId) {
+        // Already on the target (an earlier attempt attached it, then failed to
+        // mount it or start its users): finish that move instead of refusing it.
+        const arrived = on(to.id)
+        if (!arrived?.VolumeId) throw new Error(`Volume ${volume.name} is not attached to ${from.id}`)
+        await mount(to.id, { ...volume, id: arrived.VolumeId, device: awsVolumeDevicePath(arrived.VolumeId), allowFormat: false })
+        await deps.run(to.id, buildRestartVolumeUnitsScript(key), `ts-cloud replace: restart ${key} users`, 600)
+        return
+      }
       await deps.run(from.id, buildReleaseVolumeScript(key, volume.mountPath), `ts-cloud replace: release ${key}`, 600)
       await ec2.detachVolume({ VolumeId: live.VolumeId, InstanceId: from.id })
+      const left = mountedOn.get(from.id)
+      if (left) mountedOn.set(from.id, left.filter(item => item.key !== key))
       await waitForVolume(ec2 as any, live.VolumeId, item => item.State === 'available', 'detached', deps.sleep)
       await attach(live.VolumeId, to.id)
       await mount(to.id, { ...volume, id: live.VolumeId, device: awsVolumeDevicePath(live.VolumeId), allowFormat: false })

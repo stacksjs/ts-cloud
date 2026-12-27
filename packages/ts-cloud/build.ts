@@ -5,7 +5,7 @@ const __dirname = import.meta.dirname
 async function build() {
   // Build the library root AND every subpath entry point declared in the
   // package.json exports map ("./aws", "./deploy", "./dns", "./drivers",
-  // "./operations", "./push", "./spend", "./protection"). Bundling only
+  // "./operations", "./push", "./spend", "./protection", "./mail", "./kv", "./analytics-engine"). Bundling only
   // src/index.ts leaves those subpaths as .d.ts-only
   // in dist, so `import '@stacksjs/ts-cloud/drivers'` fails at runtime for
   // consumers. Splitting keeps shared code in chunks instead of duplicating
@@ -14,6 +14,10 @@ async function build() {
     entrypoints: [
       join(__dirname, 'src/index.ts'),
       join(__dirname, 'src/aws/index.ts'),
+      join(__dirname, 'src/gcp/index.ts'),
+      join(__dirname, 'src/monitoring/index.ts'),
+      join(__dirname, 'src/object-storage/index.ts'),
+      join(__dirname, 'src/cdn/index.ts'),
       join(__dirname, 'src/deploy/index.ts'),
       join(__dirname, 'src/dns/index.ts'),
       join(__dirname, 'src/drivers/index.ts'),
@@ -22,6 +26,8 @@ async function build() {
       join(__dirname, 'src/spend/index.ts'),
       join(__dirname, 'src/protection/index.ts'),
       join(__dirname, 'src/mail/index.ts'),
+      join(__dirname, 'src/kv/index.ts'),
+      join(__dirname, 'src/analytics-engine/index.ts'),
     ],
     outdir: join(__dirname, 'dist'),
     root: join(__dirname, 'src'),

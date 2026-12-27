@@ -6,18 +6,28 @@
  * the SSM agent's core permissions and read access to that bucket. Without
  * one the first deploy fails until somebody builds IAM resources by hand.
  *
- * The profile ts-cloud creates is least-privilege: the AWS-managed
- * `AmazonSSMManagedInstanceCore` policy plus one inline policy limited to this
- * project's own bucket prefixes (release staging, and the backup prefix when
- * scheduled backups go to AWS S3). It is tagged so teardown removes only what
- * ts-cloud created. A configured `compute.server.iamInstanceProfile` is used
- * unchanged and nothing is created.
+ * The profile ts-cloud creates is least-privilege: the AWS-managed policy for
+ * the Systems Manager agent plus one inline policy limited to this project's
+ * own bucket prefixes (release staging, and the backup prefix when scheduled
+ * backups go to AWS S3). It is tagged so teardown removes only what ts-cloud
+ * created. A configured `compute.server.iamInstanceProfile` is used unchanged
+ * and nothing is created.
+ *
+ * The agent's policy is `AmazonSSMManagedEC2InstanceDefaultPolicy`. The role
+ * used to carry `AmazonSSMManagedInstanceCore`, which is the same policy with
+ * `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the
+ * account added, so a box could read every other project's parameters
+ * (stacksjs/stacks#3624). A role made before the change has that policy taken
+ * off when a box is next launched under it: a first box, or a replacement.
+ * The role of a box that is already running is not touched by a deploy.
  */
-import type { CloudConfig } from '@ts-cloud/core'
+import type { CloudConfig, IAMPolicyStatement } from '@ts-cloud/core'
 import type { IAMClient } from '../../aws/iam'
+import { backupStatements, SSM_AGENT_POLICY_ARN } from '@ts-cloud/core'
 import { awsErrorIs, awsResourceTags, matchesAwsProjectTags, projectResourceTags } from './provision'
 import { awsStagingBucketName } from './staging-bucket'
 
+/** The agent policy a box role carried before, kept by name so it can be taken off. */
 export const SSM_CORE_POLICY_ARN = 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
 export const BOX_INLINE_POLICY_NAME = 'ts-cloud-box'
 
@@ -32,52 +42,28 @@ export function awsBoxRoleName(slug: string, environment: string): string {
   return `${slug}-${environment}-box`.slice(0, 64)
 }
 
-interface PolicyStatement {
-  Sid: string
-  Effect: 'Allow'
-  Action: string | string[]
-  Resource: string | string[]
-  Condition?: Record<string, Record<string, string[]>>
-}
-
 /**
  * The inline policy for the box: nothing outside this project's own bucket
  * prefixes. Release staging is read-only (the box only ever downloads), and a
  * backup destination on AWS S3 gets read/write/list on its prefix alone.
  */
-export function buildBoxInlinePolicy(config: CloudConfig, environment: string): { Version: '2012-10-17', Statement: PolicyStatement[] } {
+export function buildBoxInlinePolicy(config: CloudConfig, environment: string): { Version: '2012-10-17', Statement: IAMPolicyStatement[] } {
   const staging = awsStagingBucketName(config.project.slug, environment)
-  const statements: PolicyStatement[] = [
-    {
-      Sid: 'ReleaseStagingRead',
-      Effect: 'Allow',
-      Action: 's3:GetObject',
-      // Releases, and a first-boot script too large for user data.
-      Resource: [`arn:aws:s3:::${staging}/releases/*`, `arn:aws:s3:::${staging}/bootstrap/*`],
-    },
-  ]
-  const backups = config.infrastructure?.compute?.backups
-  // A backup destination with its own endpoint (Hetzner, R2) or its own keys
-  // does not use the instance's credentials.
-  if (backups?.enabled && backups.bucket && !backups.endpoint && !backups.credentials) {
-    const prefix = (backups.prefix || 'db-backups').replace(/^\/+|\/+$/g, '')
-    statements.push(
+  return {
+    Version: '2012-10-17',
+    Statement: [
       {
-        Sid: 'BackupList',
+        Sid: 'ReleaseStagingRead',
         Effect: 'Allow',
-        Action: 's3:ListBucket',
-        Resource: `arn:aws:s3:::${backups.bucket}`,
-        Condition: { StringLike: { 's3:prefix': [prefix, `${prefix}/*`] } },
+        Action: 's3:GetObject',
+        // Releases, and a first-boot script too large for user data.
+        Resource: [`arn:aws:s3:::${staging}/releases/*`, `arn:aws:s3:::${staging}/bootstrap/*`],
       },
-      {
-        Sid: 'BackupObjects',
-        Effect: 'Allow',
-        Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-        Resource: `arn:aws:s3:::${backups.bucket}/${prefix}/*`,
-      },
-    )
+      // A backup destination with its own endpoint (Hetzner, R2) or its own
+      // keys does not use the instance's credentials, and adds nothing here.
+      ...backupStatements(config.infrastructure?.compute?.backups),
+    ],
   }
-  return { Version: '2012-10-17', Statement: statements }
 }
 
 export interface EnsureBoxProfileResult {
@@ -121,7 +107,10 @@ export async function ensureBoxInstanceProfile(iam: BoxIamApi, config: CloudConf
       Tags: tags,
     })
   }
-  await iam.attachRolePolicy({ RoleName: name, PolicyArn: SSM_CORE_POLICY_ARN })
+  // The new policy goes on before the old one comes off, so the agent is
+  // never without its permissions and a deploy in flight keeps its channel.
+  await iam.attachRolePolicy({ RoleName: name, PolicyArn: SSM_AGENT_POLICY_ARN })
+  if (roleExists) await detachFormerAgentPolicy(iam, name)
   await iam.putRolePolicy({ RoleName: name, PolicyName: BOX_INLINE_POLICY_NAME, PolicyDocument: JSON.stringify(buildBoxInlinePolicy(config, environment)) })
 
   let created = false
@@ -139,6 +128,22 @@ export async function ensureBoxInstanceProfile(iam: BoxIamApi, config: CloudConf
     created = true
   }
   return { name, created }
+}
+
+/**
+ * Take the former agent policy off a role that still carries it. A role
+ * without it is as it should be. Any other failure stops the deploy: going on
+ * would leave the box able to read every parameter in the account, and say
+ * nothing about it.
+ */
+async function detachFormerAgentPolicy(iam: Pick<BoxIamApi, 'detachRolePolicy'>, role: string): Promise<void> {
+  try {
+    await iam.detachRolePolicy({ RoleName: role, PolicyArn: SSM_CORE_POLICY_ARN })
+  }
+  catch (error) {
+    if (awsErrorIs(error, 'NoSuchEntity')) return
+    throw new Error(`Could not take AmazonSSMManagedInstanceCore off the role ${role}: ${error instanceof Error ? error.message : String(error)}. The deploying credentials need iam:DetachRolePolicy on it.`)
+  }
 }
 
 /**
@@ -164,6 +169,9 @@ export async function removeBoxInstanceProfile(iam: BoxIamApi, slug: string, env
   }
   await iam.removeRoleFromInstanceProfile({ InstanceProfileName: name, RoleName: name }).catch(ignoreMissing)
   await iam.deleteInstanceProfile({ InstanceProfileName: name }).catch(ignoreMissing)
+  // Both agent policies: a role that was never converged again still has the
+  // former one, and a role with any managed policy attached cannot be deleted.
+  await iam.detachRolePolicy({ RoleName: name, PolicyArn: SSM_AGENT_POLICY_ARN }).catch(ignoreMissing)
   await iam.detachRolePolicy({ RoleName: name, PolicyArn: SSM_CORE_POLICY_ARN }).catch(ignoreMissing)
   await iam.deleteRolePolicy({ RoleName: name, PolicyName: BOX_INLINE_POLICY_NAME }).catch(ignoreMissing)
   await iam.deleteRole({ RoleName: name }).catch(ignoreMissing)

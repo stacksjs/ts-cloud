@@ -10,6 +10,7 @@
  * returns `already-delegated` without reading or writing a record.
  */
 
+import type { CloudflareAllowedServer } from './cloudflare'
 import type { DnsProvider } from './types'
 import type { DelegationReport } from './delegation'
 import { CloudflareProvider } from './cloudflare'
@@ -38,6 +39,7 @@ export interface ZoneSettingsConfig {
   minTlsVersion?: '1.0' | '1.1' | '1.2' | '1.3'
   visitorLocationHeaders?: boolean
   tieredCache?: 'smart' | 'generic' | 'off'
+  allowedServers?: CloudflareAllowedServer[]
 }
 
 /**
@@ -323,7 +325,7 @@ export async function applyDeclaredZoneSettings(
   const desired = toCloudflareSettings(config.zone)
   const desiredHeaders = toManagedRequestHeaders(config.zone)
 
-  if (Object.keys(desired).length === 0 && Object.keys(desiredHeaders).length === 0 && !config.zone.tieredCache)
+  if (Object.keys(desired).length === 0 && Object.keys(desiredHeaders).length === 0 && !config.zone.tieredCache && !config.zone.allowedServers)
     return { status: 'skipped', reason: 'dns.zone declares no settings' }
 
   const credentials = options.credentials ?? credentialsFromEnv(options.env ?? process.env)
@@ -349,8 +351,12 @@ export async function applyDeclaredZoneSettings(
     ? await provider.applyTieredCache(config.domain, config.zone.tieredCache)
     : { changed: [], failed: [] }
 
-  const changed = [...settings.changed, ...headers.changed, ...tiered.changed]
-  const failed = [...settings.failed, ...headers.failed, ...tiered.failed]
+  const allowed = config.zone.allowedServers
+    ? await provider.applyAllowedServers(config.domain, config.zone.allowedServers)
+    : { changed: [], failed: [] }
+
+  const changed = [...settings.changed, ...headers.changed, ...tiered.changed, ...allowed.changed]
+  const failed = [...settings.failed, ...headers.failed, ...tiered.failed, ...allowed.failed]
 
   return {
     status: changed.length > 0 ? 'applied' : 'unchanged',

@@ -150,7 +150,15 @@ install -d -m 755 /opt/ts-cloud /opt/ts-cloud/bun /opt/ts-cloud/bun/bin
 # Phase 9 e2e deploy) — cloud-init reported success with none of that
 # actually done.
 export HOME="\${HOME:-/root}"
-curl -fsSL https://bun.sh/install | bash${runtimeVersion === 'latest' ? '' : ` -s "bun-v${runtimeVersion}"`}
+# Every later step (the storage agent, deploys, rpx) needs Bun, so one failed
+# download must not leave the box without it: retry, and fail the boot loudly
+# if it never arrives. A failed curl pipes nothing into bash, which exits 0,
+# so success is the binary existing.
+for attempt in 1 2 3 4 5; do
+  if curl -fsSL https://bun.sh/install | bash${runtimeVersion === 'latest' ? '' : ` -s "bun-v${runtimeVersion}"`} && [ -x /opt/ts-cloud/bun/bin/bun ]; then break; fi
+  if [ "$attempt" = 5 ]; then echo "Installing Bun failed after 5 attempts" >&2; exit 1; fi
+  sleep $((attempt * 10))
+done
 chmod 755 /opt/ts-cloud/bun/bin/bun
 ln -sf /opt/ts-cloud/bun/bin/bun /usr/local/bin/bun
 echo 'export BUN_INSTALL="/opt/ts-cloud/bun"' > /etc/profile.d/bun.sh

@@ -3,7 +3,7 @@ import type { RpxLanOptions, RpxLbAppBox } from './rpx-gateway'
 import { copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildMailEnv, hasManagementDashboardSite, resolveAppDatabase, resolveMailProxy, resolveMailService, resolveProjectStackName } from '@ts-cloud/core'
+import { buildMailEnv, environmentRegion, hasManagementDashboardSite, linkServicesEnv, resolveAppDatabase, resolveEnvironmentLink, resolveMailProxy, resolveMailService, resolveProjectStackName, sitesForEnvironment } from '@ts-cloud/core'
 import { describeCredentialReach, formatCredentialReach, unrelatedReachCount } from '../../deploy/attach-credentials'
 import { buildManagementDashboardArtifact, ensureManagementDashboard, managementDashboardSiteNames } from '../../deploy/management-dashboard'
 import { isPhpSite, resolveSiteKind, siteInstallBase } from '../../deploy/site-target'
@@ -14,16 +14,19 @@ import { buildDatabaseSetupScript, buildManagedDbEnv } from './db-provision'
 import { buildAwsArtifactFetch, buildLocalArtifactFetch, buildSiteDeployScript, buildStaticSiteDeployScript, releaseTarballTmpPath, resolveExecStart } from './deploy-script'
 import { readDriverState } from './driver-state'
 import { buildFleetServicesEnv } from './fleet'
-import { buildHostCleanupDeployScript } from './host-cleanup'
+import { buildLinkCheckScript, buildLinkInterfaceScript, buildLinkKeyScript, buildLinkServicesScript, parseLinkPublicKey } from './private-link'
+import { buildAttachedHostCleanupDeployScript, buildHostCleanupDeployScript } from './host-cleanup'
+import { buildStaggeredRestartDeployScript } from './maintenance'
 import { buildHealthCheckScript, buildLaravelDeployScript } from './laravel-deploy'
 import { buildManagedServicesProbeScript, declaredManagedServices, formatMissingManagedServicesError, parseMissingManagedServices } from './managed-services-probe'
 import { buildNginxVhostScript, resolveNginxSnippet } from './nginx-vhost'
 import { resolveNotifications, sendNotifications } from './notifications'
 import { buildPhpFpmPoolScript, phpFpmPoolListen } from './php-fpm-pool'
-import { buildDeployHistoryHeader, buildSiteOwnerGuard } from './releases'
-import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, rpxCertRenewServiceName, usesRpxProxy } from './rpx-gateway'
+import { buildDeployHistoryHeader, buildRemoveTwinRelease, buildSiteOwnerGuard, releasePaths } from './releases'
+import type { WildcardCert, WildcardDnsCredentials } from './rpx-gateway'
+import { buildCertManagementCommands, buildRpxConfig, buildRpxFragmentRefreshScript, buildRpxLbConfig, buildRpxProvisionScript, certDomainsForConfig, resolveGatewayLan, resolveGatewayProfile, resolveWildcardDnsCredentials, rpxCertRenewServiceName, usesRpxProxy, wildcardDnsCredentialsCommands, RPX_SERVICE_NAME, RPX_SITES_DIR, rpxReloadFunction } from './rpx-gateway'
 import { inferSqliteSharedPath } from './sqlite-shared-path'
-import { buildTypesenseEnv } from './typesense-provision'
+import { buildTypesenseEnv, buildTypesenseProvisionScript, typesenseReconcileTimeoutSeconds } from './typesense-provision'
 
 export interface ComputeDeployLogger {
   info(message: string): void
@@ -157,9 +160,13 @@ export async function deploySiteRelease(
   const mailEnv = buildMailEnv(resolveMailService(config, { environment }))
   const compute = config.infrastructure?.compute
   const typesenseEnv = buildTypesenseEnv(compute?.managedServices?.typesense, outputs.servicesPrivateIp)
-  // Cleanup changes shared host state, including the owner's script and timer.
-  // Only resolve and run it for the project that owns the box.
-  const hostCleanup = config.cloud?.attachTo ? [] : buildHostCleanupDeployScript(compute?.hostCleanup)
+  // Cleanup changes shared host state, so only the project that owns the box
+  // configures it. An attached one installs the default where there is none,
+  // unless it sets `false` and will have nothing to do with it.
+  const hostCleanup = !config.cloud?.attachTo
+    ? buildHostCleanupDeployScript(compute?.hostCleanup)
+    : compute?.hostCleanup === false ? [] : buildAttachedHostCleanupDeployScript()
+  const staggeredRestart = buildStaggeredRestartDeployScript({ attached: !!config.cloud?.attachTo })
   // rpx reaches every server-app over loopback. Default the process bind to
   // loopback too, so an application cannot accidentally bypass TLS, route
   // authentication, or proxy policy by listening on the public interface.
@@ -168,8 +175,12 @@ export async function deploySiteRelease(
   const productionEnv: Record<string, string> = environment === 'production'
     ? { APP_ENV: 'production', NODE_ENV: 'production' }
     : {}
+  // A linked environment uses the other box's PostgreSQL and Redis through the
+  // tunnel (environments.<env>.link), not services of its own.
+  const link = resolveEnvironmentLink(config, environment)
   const envWithServices: Record<string, string> = {
     ...dbEnv,
+    ...(link ? linkServicesEnv(link) : {}),
     ...mailEnv,
     ...typesenseEnv,
     ...proxyEnv,
@@ -265,6 +276,10 @@ export async function deploySiteRelease(
         ...sslScript,
         ...servicesScript,
         ...healthCheckScript,
+        // Last: until php-fpm and the workers restarted, they were still
+        // loading classes from a redeployed commit's previous folder.
+        ...buildRemoveTwinRelease(releasePaths(appBase, sha)),
+        ...staggeredRestart,
         ...hostCleanup,
       ],
       comment: `ts-cloud deploy ${slug}/${siteName}@${sha}`,
@@ -323,7 +338,7 @@ export async function deploySiteRelease(
   // Background services must stop/drain on their existing release before its
   // files can be pruned, including the selected private runtime and job assets.
   // An empty desired set must still stop and remove units from earlier releases.
-  const servicesScript = buildRecordBackgroundRecipe({ slug, siteName, site, appBase, releaseId: sha })
+  const servicesScript = buildRecordBackgroundRecipe({ slug, siteName, site, appBase })
   const baseScript =
     kind === 'server-static'
       ? buildStaticSiteDeployScript({
@@ -416,6 +431,7 @@ export async function deploySiteRelease(
     ...baseScript,
     ...staticVhost,
     ...staticSsl,
+    ...staggeredRestart,
     // Refreshes the cleanup timer, then cleans once now (#195).
     ...hostCleanup,
   ]
@@ -498,6 +514,24 @@ export interface DeployAllSitesOptions {
    * drop the other sites' routes. Defaults to `config` when omitted.
    */
   rpxConfig?: CloudConfig
+  /**
+   * DNS provider keys for the box's wildcard certificate renewals. Written to
+   * a root-only file per project, outside every site's `.env`, and only when
+   * a site declares a wildcard alias. Defaults to the deploying process's own
+   * `CLOUDFLARE_API_TOKEN` or `PORKBUN_API_KEY` / `PORKBUN_SECRET_KEY`,
+   * following `infrastructure.dns.provider`, so a site's `env` never has to
+   * carry them.
+   */
+  dnsCredentials?: WildcardDnsCredentials
+}
+
+/** The keys to hand the box, or none: a project without a wildcard is never sent any. */
+function wildcardDnsCredentialsFor(
+  rpxConfig: { wildcardCerts?: WildcardCert[] },
+  explicit: WildcardDnsCredentials | undefined,
+): WildcardDnsCredentials | undefined {
+  if (!rpxConfig.wildcardCerts?.length) return undefined
+  return explicit ?? resolveWildcardDnsCredentials(process.env, rpxConfig.wildcardCerts[0]?.dnsProvider)
 }
 
 function shellSingleQuote(value: string): string {
@@ -547,7 +581,8 @@ export function buildManagementDashboardServiceReconciliationScript(
           process.stdout.write('1')
         `)})`,
         'if [ "$TS_CLOUD_DASHBOARD_ROUTES_CHANGED" = 1 ]; then',
-        '  systemctl restart rpx-gateway.service',
+        ...rpxReloadFunction(),
+        `__tsc_rpx_reload ${RPX_SITES_DIR}/${slug}.json "$(sha256sum ${RPX_SITES_DIR}/${slug}.json | cut -d' ' -f1)" || { [ "$?" = 1 ] || systemctl restart ${RPX_SERVICE_NAME}; }`,
         'fi',
       ]
     : []
@@ -678,6 +713,47 @@ async function reportAttachCredentialReach(
     if (surprising) logger.warn(line)
     else logger.info(line)
   }
+}
+
+/**
+ * Attach mode: install and reconcile the on-box services this project owns on
+ * the shared host (`tenantOwned`). Everything else on the host is its owner's;
+ * a service only this project uses is this project's to keep current, or no
+ * deploy ever would. Runs before the preflight, which then finds it running.
+ *
+ * Returns `false` when the reconcile failed or the host refused it.
+ */
+async function reconcileTenantOwnedServices(
+  driver: CloudDriver,
+  options: DeployAllSitesOptions,
+  logger: ComputeDeployLogger,
+): Promise<boolean> {
+  const { config, environment } = options
+  const ownerSlug = config.cloud?.attachTo
+  const typesense = config.infrastructure?.compute?.managedServices?.typesense
+  if (!ownerSlug || !typesense || !typesense.tenantOwned) return true
+
+  const slug = config.project.slug
+  const stackName = resolveProjectStackName(config, environment)
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', stackName, region: config.project.region })
+  // No targets: the site deploy itself reports that error authoritatively.
+  if (targets.length === 0) return true
+
+  logger.step(`Reconciling Typesense, which ${slug} owns on '${ownerSlug}'...`)
+  const result = await driver.runRemoteDeploy({
+    region: config.project.region,
+    targets,
+    commands: ['set -e', ...buildTypesenseProvisionScript(typesense, { tenant: slug })],
+    comment: `ts-cloud reconcile tenant Typesense ${slug}`,
+    timeoutSeconds: typesenseReconcileTimeoutSeconds(typesense),
+    tags: { Project: slug, Environment: environment, Role: 'app' },
+  })
+  if (!result.success) {
+    logger.error(`Reconciling Typesense on '${ownerSlug}' failed: ${result.error || 'unknown error'}`)
+    return false
+  }
+  logger.success(`Typesense is current on ${result.instanceCount} target(s)`)
+  return true
 }
 
 /**
@@ -812,6 +888,79 @@ async function ensureComputeDatabase(
 }
 
 /**
+ * Bring up the private link an environment declares (`environments.<env>.link`)
+ * and prove it: both boxes make their own key and only public keys cross, the
+ * box reached listens for this one and opens PostgreSQL and Redis on its end of
+ * the tunnel, and this box reaches each of them through it. Runs on every
+ * deploy of the linking environment; every step is idempotent. A link joins
+ * one box to one box.
+ */
+export async function ensurePrivateLink(
+  driver: CloudDriver,
+  options: Pick<DeployAllSitesOptions, 'config' | 'environment'>,
+  logger: ComputeDeployLogger,
+): Promise<boolean> {
+  const { config, environment } = options
+  const link = resolveEnvironmentLink(config, environment)
+  if (!link) return true
+  const slug = config.project.slug
+  const side = async (env: string) => {
+    const region = environmentRegion(config, env)
+    const targets = await driver.findComputeTargets({ slug, environment: env as EnvironmentType, role: 'app', stackName: resolveProjectStackName(config, env as EnvironmentType), region })
+    return { env, region, targets }
+  }
+  const [from, to] = await Promise.all([side(link.from), side(link.to)])
+  for (const box of [from, to]) {
+    if (box.targets.length !== 1) {
+      logger.error(`Private link ${link.from} -> ${link.to}: '${box.env}' has ${box.targets.length} app boxes; a link joins exactly one box to one box`)
+      return false
+    }
+  }
+  if (!to.targets[0]!.publicIp) {
+    logger.error(`Private link ${link.from} -> ${link.to}: '${link.to}' has no public IPv4 address to reach the tunnel at`)
+    return false
+  }
+  const run = (box: typeof from, commands: string[], comment: string) =>
+    driver.runRemoteDeploy({ region: box.region, targets: box.targets, commands, comment, tags: { Project: slug, Environment: box.env, Role: 'app' } })
+
+  logger.step(`Private link: ${link.from} -> ${link.to} (${link.services.join(', ')})`)
+  const keys: Record<string, string> = {}
+  for (const box of [from, to]) {
+    const result = await run(box, buildLinkKeyScript(), `ts-cloud private link key ${slug}/${box.env}`)
+    const key = result.success ? parseLinkPublicKey(result.perInstance[0]?.output) : null
+    if (!key) {
+      logger.error(`Private link: no WireGuard key from '${box.env}': ${result.error || result.perInstance[0]?.error || 'its output carried no public key'}`)
+      return false
+    }
+    keys[box.env] = key
+  }
+
+  const database = resolveAppDatabase(config)
+  const reached = await run(to, [
+    ...buildLinkInterfaceScript({ address: link.toAddress, listenPort: link.port, peer: { name: link.from, publicKey: keys[link.from]!, address: link.fromAddress } }),
+    ...buildLinkServicesScript({ link, database }),
+  ], `ts-cloud private link ${slug}/${link.to} for ${link.from}`)
+  for (const line of (reached.perInstance[0]?.output ?? '').split('\n').filter(l => l.startsWith('[ts-cloud]')))
+    logger.warn(line)
+  if (!reached.success) {
+    logger.error(`Private link: setting up '${link.to}' failed: ${reached.error || reached.perInstance[0]?.error || 'unknown error'}`)
+    return false
+  }
+
+  const reaching = await run(from, [
+    ...buildLinkInterfaceScript({ address: link.fromAddress, peer: { name: link.to, publicKey: keys[link.to]!, address: link.toAddress, endpoint: `${to.targets[0]!.publicIp}:${link.port}` } }),
+    ...buildLinkCheckScript({ link, databasePort: database?.port }),
+  ], `ts-cloud private link ${slug}/${link.from} to ${link.to}`)
+  if (!reaching.success) {
+    const said = (reaching.perInstance[0]?.output ?? '').split('\n').find(l => l.startsWith('[ts-cloud]'))
+    logger.error(`Private link: ${said ?? reaching.error ?? reaching.perInstance[0]?.error ?? 'unknown error'}`)
+    return false
+  }
+  logger.success(`Private link up: '${link.from}' reaches ${link.services.join(' and ')} on '${link.to}' at ${link.toAddress}`)
+  return true
+}
+
+/**
  * Deploy every site that targets the compute server — both dynamic apps
  * (`server` + `start`, run as systemd services) and static sites (`server`
  * without `start`, shipped to `/var/www/<site>`). Bucket sites are skipped.
@@ -883,7 +1032,9 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
     }
   }
 
-  const sites = config.sites || {}
+  // Each site as this environment runs it: a replica environment may drop the
+  // primary's migrations, scheduler or queue workers (environments.<env>.sites).
+  const sites = sitesForEnvironment(config, environment)
   const deployable = Object.entries(sites).filter(([name, site]) => {
     if (!site) return false
     const kind = resolveSiteKind(site)
@@ -915,6 +1066,10 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
 
   // Attach mode (`cloud.attachTo`): before anything is built ON the owner's
   // services, confirm the owner's box actually runs them.
+  // Attach mode (`cloud.attachTo`): services this project alone uses on the
+  // shared host are its own to install and keep current.
+  if (!(await reconcileTenantOwnedServices(driver, options, logger))) return false
+
   if (!(await preflightAttachedHostServices(driver, options, logger))) return false
 
   // Attach mode (`cloud.attachTo`): the shared box was provisioned by its OWNER,
@@ -922,6 +1077,10 @@ export async function deployAllComputeSites(options: DeployAllSitesOptions): Pro
   // tenant role + database would not exist unless someone created them by hand.
   // Ensure them before the first site ships (idempotent; no-op otherwise).
   if (!(await ensureComputeDatabase(driver, options, logger))) return false
+
+  // A linked environment (environments.<env>.link): the tunnel is up and the
+  // other box's services answer through it, or nothing ships.
+  if (!(await ensurePrivateLink(driver, options, logger))) return false
 
   // Use the internally-built dashboard tarball when we injected it; otherwise the
   // consumer supplies every tarball (the CLI builds the dashboard in its own loop).
@@ -1079,7 +1238,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
   // them here would silently strip the local CA from a working box on its
   // next deploy and leave it serving a certificate nothing trusts.
   const lan = await resolveDeployLan(config, stackName, options.cwd)
-  const rpxConfig = buildRpxConfig(sites, { proxy, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) })
+  const rpxConfig = buildRpxConfig(sites, { proxy, dnsProvider: config.infrastructure?.dns?.provider, slug, lan, holdPublicTls: options.holdPublicTls, mail: resolveMailService(config, { environment }) })
   if (rpxConfig.proxies.length === 0) {
     logger.warn('rpx gateway: no server sites with a domain to route — skipping gateway reload.')
     return true
@@ -1115,6 +1274,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
     config: rpxConfig,
     slug,
     tenant,
+    dnsCredentials: wildcardDnsCredentialsFor(rpxConfig, options.dnsCredentials),
     // Same reason as `lan` above: this rewrites the gateway's systemd unit, so
     // a profile-tuned memory ceiling has to be re-derived or the next deploy
     // resets a Pi to the cloud-box defaults.
@@ -1148,7 +1308,7 @@ export async function reloadRpxGateway(options: DeployAllSitesOptions): Promise<
  * DNS and targets the same gateway box selected by reloadRpxGateway.
  */
 export async function renewRpxCertificates(
-  options: Pick<DeployAllSitesOptions, 'config' | 'environment' | 'driver' | 'logger' | 'rpxConfig' | 'holdPublicTls'>,
+  options: Pick<DeployAllSitesOptions, 'config' | 'environment' | 'driver' | 'logger' | 'rpxConfig' | 'holdPublicTls' | 'dnsCredentials'>,
 ): Promise<boolean> {
   if (options.holdPublicTls) return true
   const { config, environment, driver, logger = noopLogger } = options
@@ -1156,7 +1316,7 @@ export async function renewRpxCertificates(
   const proxy = resolveMailProxy(routeSource, { environment }) ?? resolveMailProxy(config, { environment })
   if (proxy?.engine !== 'rpx' || !proxy.onDemandTls) return true
 
-  const rpxConfig = buildRpxConfig(routeSource.sites || {}, { proxy, slug: config.project.slug, mail: resolveMailService(config, { environment }) })
+  const rpxConfig = buildRpxConfig(routeSource.sites || {}, { proxy, dnsProvider: config.infrastructure?.dns?.provider, slug: config.project.slug, mail: resolveMailService(config, { environment }) })
   if (rpxConfig.proxies.length === 0) return true
   const certDomains = certDomainsForConfig(rpxConfig)
   if (certDomains.length === 0) return true
@@ -1186,6 +1346,9 @@ export async function renewRpxCertificates(
     targets,
     commands: [
       [
+        // Outside the branch: a unit that already exists is only started, and
+        // it reads the same root-only file a fresh install would.
+        ...wildcardDnsCredentialsCommands(slug, rpxConfig.wildcardCerts ?? [], wildcardDnsCredentialsFor(rpxConfig, options.dnsCredentials)),
         `if [ -f /etc/systemd/system/${service} ]; then`,
         `systemctl start ${service}`,
         'else',

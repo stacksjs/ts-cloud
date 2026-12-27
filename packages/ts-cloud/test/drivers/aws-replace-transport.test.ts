@@ -24,6 +24,7 @@ function world() {
   const address = { AllocationId: 'eipalloc-1', PublicIp: '198.51.100.20', InstanceId: 'i-old', Tags: [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'Role', Value: 'app' }, { Key: 'ManagedBy', Value: 'ts-cloud' }] }
   const commands: Array<{ instance: string, script: string }> = []
   let failHealth = false
+  let failWhen: ((command: { instance: string, script: string }) => boolean) | undefined
   let next = 0
   const project = (role: string): Tag[] => [{ Key: 'Project', Value: 'acme' }, { Key: 'Environment', Value: 'production' }, { Key: 'Role', Value: role }, { Key: 'ManagedBy', Value: 'ts-cloud' }]
   instances.set('i-old', { InstanceId: 'i-old', State: { Name: 'running' }, PrivateIpAddress: '10.0.0.4', Placement: { AvailabilityZone: 'us-east-1a' }, BlockDeviceMappings: [], Tags: project('app') })
@@ -89,12 +90,12 @@ function world() {
       },
       listCommandInvocations: ({ CommandId }: any) => {
         const command = commands[Number(CommandId.slice(4)) - 1]!
-        const failed = failHealth && command.script.includes('curl -fsS -o /dev/null')
+        const failed = (failHealth && command.script.includes('curl -fsS -o /dev/null')) || !!failWhen?.(command)
         return [{ InstanceId: command.instance, Status: failed ? 'Failed' : 'Success', StandardErrorContent: failed ? 'curl: (22) 503' : '' }]
       },
     },
   })
-  return { instances, volumes, address, commands, handlers, roleOf: (id: string) => instances.get(id)?.Tags.find((t: Tag) => t.Key === 'Role')?.Value, failHealth: () => { failHealth = true } }
+  return { instances, volumes, address, commands, handlers, roleOf: (id: string) => instances.get(id)?.Tags.find((t: Tag) => t.Key === 'Role')?.Value, failHealth: () => { failHealth = true }, failWhen: (test: typeof failWhen) => { failWhen = test } }
 }
 
 const config: CloudConfig = {
@@ -136,7 +137,9 @@ function setup() {
   })
   const strategy = resolveReplaceStrategy(config)!
   const transport = driver.replaceDeployTransport({ config, environment: 'production', strategy, deploy: async (target) => { deployed.push(target.id) } })
-  return { w, aws, driver, strategy, transport, deployed, advance: (ms: number) => { clock += ms } }
+  // A later `cloud deploy:rollback` or finalize runs in a new process, with a transport that has seen nothing.
+  const freshTransport = () => driver.replaceDeployTransport({ config, environment: 'production', strategy, deploy: async (target) => { deployed.push(target.id) } })
+  return { w, aws, driver, strategy, transport, freshTransport, deployed, advance: (ms: number) => { clock += ms } }
 }
 
 describe('a replace deploy on AWS', () => {
@@ -200,6 +203,41 @@ describe('a replace deploy on AWS', () => {
     expect(w.instances.get('i-new').State.Name).toBe('terminated')
     // Nothing was redeployed onto the old box: the services the move stopped are started again.
     expect(w.commands.slice(before).some(c => c.instance === 'i-old' && c.script.includes('xargs -r systemctl start'))).toBe(true)
+  })
+
+  it('rolls back from a new process: the old box is sent every volume it has, not only the one coming back', async () => {
+    const { w, strategy, transport, freshTransport } = setup()
+    const retaining = await runReplaceDeploy(transport, strategy)
+    const before = w.commands.length
+    const state = await rollbackReplaceDeploy(freshTransport(), retaining)
+    expect(state.phase).toBe('rolled-back')
+    // The storage agent refuses a policy that drops a volume it manages, so the
+    // policy mounting uploads on the old box must still name its index.
+    const mountOnOld = w.commands.slice(before).find(c => c.instance === 'i-old' && c.script.includes('"id":"vol-uploads"'))!
+    expect(mountOnOld.script).toContain('"id":"vol-index"')
+  })
+
+  it('a rollback whose mount fails on the old box gives the volume back to the replacement, which keeps serving', async () => {
+    const { w, driver, strategy, transport, freshTransport } = setup()
+    const retaining = await runReplaceDeploy(transport, strategy)
+    w.failWhen(c => c.instance === 'i-old' && c.script.includes('"id":"vol-uploads"'))
+    const before = w.commands.length
+    const error = await rollbackReplaceDeploy(freshTransport(), retaining).then(() => undefined, (e: Error) => e)
+    expect(error?.message).toContain('Rollback failed moving volume uploads to i-old')
+    expect(error?.message).toContain('i-new keeps serving with its volumes')
+    // Back where it was serving from, mounted with the replacement's other volume, its users started again.
+    expect(w.volumes.get('vol-uploads').Attachments[0].InstanceId).toBe('i-new')
+    const remount = w.commands.slice(before).filter(c => c.instance === 'i-new' && c.script.includes('"id":"vol-uploads"'))
+    expect(remount.at(-1)!.script).toMatch(/"id":"vol-restored\d+"/)
+    expect(w.commands.slice(before).some(c => c.instance === 'i-new' && c.script.includes('xargs -r systemctl start'))).toBe(true)
+    expect(w.address.InstanceId).toBe('i-new')
+    expect(w.roleOf('i-new')).toBe('app')
+    expect(w.instances.get('i-new').State.Name).toBe('running')
+    // Still retaining, with uploads still recorded as moved: a later rollback or finalize works from here.
+    expect(await driver.readReplaceState(config, 'production')).toMatchObject({ phase: 'retaining', moved: ['uploads'] })
+    w.failWhen(undefined)
+    expect((await rollbackReplaceDeploy(freshTransport(), retaining)).phase).toBe('rolled-back')
+    expect(w.volumes.get('vol-uploads').Attachments[0].InstanceId).toBe('i-old')
   })
 
   it('terminates the old box only after the retain window, keeping its protected retired volume', async () => {

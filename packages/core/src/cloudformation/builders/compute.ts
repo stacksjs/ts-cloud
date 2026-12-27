@@ -1,4 +1,5 @@
 import type { CloudFormationBuilder } from '../builder'
+import { SSM_AGENT_POLICY_ARN } from '../../modules/server-permissions'
 import { Fn } from '../types'
 
 export interface LoadBalancerConfig {
@@ -155,8 +156,10 @@ function addEC2Resources(builder: CloudFormationBuilder, config: ComputeConfig['
         },
       ],
     },
+    // The agent's policy without AmazonSSMManagedInstanceCore's read of every
+    // parameter in the account (see modules/server-permissions).
     ManagedPolicyArns: [
-      'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore',
+      SSM_AGENT_POLICY_ARN,
       'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy',
     ],
     Tags: [{ Key: 'Name', Value: Fn.sub('${AWS::StackName}-ec2-role') }],
