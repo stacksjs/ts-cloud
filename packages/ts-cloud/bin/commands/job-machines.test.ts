@@ -84,13 +84,13 @@ describe('job:status and job:logs', () => {
     expect(lines.slice(1)).toEqual(['one', 'two'])
   })
 
-  it('prints an ended run\'s whole log with --full, and the tail when there is none yet', async () => {
+  it('prints a run\'s whole log with --full, and the tail when there is none yet', async () => {
     const run = '20261130t120000z'
     const withLog = { ...objects, [`index/_runs/${run}/job.log`]: 'a\nb\nc\n' }
     expect(await jobLogsCommand(config(), 'index-build', { run, full: true, log: () => {}, api: async () => api(withLog) })).toEqual(['a', 'b', 'c'])
     const lines: string[] = []
     expect(await jobLogsCommand(config(), 'index-build', { full: true, log: line => lines.push(line), api: async () => api(objects) })).toEqual(['one', 'two'])
-    expect(lines[1]).toContain('uploaded when the run ends')
+    expect(lines[1]).toContain('goes up with the first heartbeat')
   })
 })
 
