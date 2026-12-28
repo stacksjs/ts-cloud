@@ -72,7 +72,7 @@ destinations (`artifact.endpoint`) are set up with their provider.
 | `cloud job:setup <name> [--dry-run] [--rotate] [--credentials-out <file>]` | Create the artifact bucket and a writer key limited to it |
 | `cloud job:run <name> [--dry-run]` | Launch a run, or print what the launch would do |
 | `cloud job:status <name> [--run <id>]` | The job's recent runs, newest first, or one run |
-| `cloud job:logs <name> [--run <id>] [--full]` | The log tail the newest (or named) run last reported; with `--full`, the whole log of a run that has ended (uploaded to `<prefix>/_runs/<run>/job.log`, failed runs included) |
+| `cloud job:logs <name> [--run <id>] [--full]` | The log tail the newest (or named) run last reported; with `--full`, the whole log, as of the last five minutes while the run lasts (`<prefix>/_runs/<run>/job.log`, failed runs included) |
 | `cloud job:reap [name]` | Terminate runs that are over, clean up leaks, notify outcomes |
 
 `job:run` returns as soon as the script has started; nothing waits on the
@@ -93,7 +93,7 @@ non-zero when it reports a failed run, so the schedule goes red.
    deleted before `job:run` returns.
 4. On the machine, a shutdown is scheduled at `maxAgeHours` as a backstop. A
    detached heartbeat writes `<prefix>/_runs/<run id>/status.json` (state,
-   step, the last 40 log lines) every five minutes. When the script ends, the
+   step, the last 40 log lines) and the log so far every five minutes. When the script ends, the
    final state is written and the machine shuts itself down.
 5. `job:reap` terminates machines that are DONE, FAILED, silent for longer
    than `silenceMinutes`, or older than `maxAgeHours`. It deletes leaked

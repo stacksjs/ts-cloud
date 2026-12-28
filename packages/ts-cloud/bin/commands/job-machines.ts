@@ -61,7 +61,7 @@ export async function jobStatusCommand(config: CloudConfig, name: string, option
   return runs[0] ?? null
 }
 
-/** Print a run's log tail (`run`, or the newest), or with `full` its whole log once it has ended. */
+/** Print a run's log tail (`run`, or the newest), or with `full` its whole log, up to the last heartbeat while it runs. */
 export async function jobLogsCommand(config: CloudConfig, name: string, options: JobCommandOptions & { run?: string, full?: boolean } = {}): Promise<string[]> {
   const log = options.log ?? output.info
   const job = resolveJobMachine(config, name)
@@ -79,7 +79,7 @@ export async function jobLogsCommand(config: CloudConfig, name: string, options:
       for (const line of lines) log(line)
       return lines
     }
-    log(status.state === 'RUNNING' ? 'the whole log is uploaded when the run ends; its tail so far:' : 'this run left no whole log (it ran before job.log uploads); its tail:')
+    log(status.state === 'RUNNING' ? 'the log goes up with the first heartbeat; its tail so far:' : 'this run left no whole log (it ran before job.log uploads); its tail:')
   }
   for (const line of status.tail ?? []) log(line)
   return status.tail ?? []
@@ -190,9 +190,9 @@ export function registerJobMachineCommands(app: CLI): void {
     }))
 
   app
-    .command('job:logs <name>', 'Print the log tail a job machine last reported (newest run, or --run); --full for an ended run\'s whole log')
+    .command('job:logs <name>', 'Print the log tail a job machine last reported (newest run, or --run); --full for the whole log')
     .option('--run <id>', 'One run id')
-    .option('--full', 'The whole log of a run that has ended')
+    .option('--full', 'The whole log, up to the last heartbeat while the run lasts')
     .action(async (name: string, options: { run?: string, full?: boolean }) => run(async () => {
       await jobLogsCommand(await loadValidatedConfig(), name, { run: options.run, full: options.full })
     }))

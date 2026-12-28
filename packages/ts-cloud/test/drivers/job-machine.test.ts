@@ -330,7 +330,7 @@ describe('the runner', () => {
  * upload (keeping the last status record), `shutdown` records its arguments,
  * and `setsid` swallows the heartbeat so the run is deterministic.
  */
-function runRunner(jobScript: string, options: { heartbeat?: boolean } = {}): { status: JobStatus, uploads: string[], shutdowns: string[], unreadable: string[] } {
+function runRunner(jobScript: string, options: { heartbeat?: boolean } = {}): { status: JobStatus, uploads: string[], shutdowns: string[], unreadable: string[], logs: string[] } {
   const root = mkdtempSync(join(tmpdir(), 'ts-cloud-job-runner-'))
   try {
     const home = join(root, 'home'), bin = join(root, 'bin')
@@ -345,7 +345,7 @@ function runRunner(jobScript: string, options: { heartbeat?: boolean } = {}): { 
       command('setsid', 'exec "$@"')
       command('sleep', 'exec /bin/sleep 0.01')
       command('flock', `exec perl -e 'use Fcntl ":flock"; open(my $f, ">&=", $ARGV[0]) or die; flock($f, LOCK_EX) or die' "$1"`)
-      command('curl', `case "$*" in *status.json*) python3 -m json.tool status.json >/dev/null 2>&1 || cat status.json >> '${root}/unreadable'; /bin/sleep 0.03; cp status.json '${root}/status.json';; esac; exit 0`)
+      command('curl', `case "$*" in *status.json*) python3 -m json.tool status.json >/dev/null 2>&1 || cat status.json >> '${root}/unreadable'; /bin/sleep 0.03; cp status.json '${root}/status.json';; *job.log.RUNNING*) echo running >> '${root}/logs';; *job.log.*) echo final >> '${root}/logs';; esac; exit 0`)
     }
     writeFileSync(join(home, 'runner.sh'), buildJobRunnerScript({ maxAgeHours: 1, instanceStore: false }).replaceAll('/root/ts-cloud-job', home))
     writeFileSync(join(home, 'job.sh'), jobScript)
@@ -355,7 +355,7 @@ function runRunner(jobScript: string, options: { heartbeat?: boolean } = {}): { 
     // A report that was waiting its turn behind the final one.
     if (options.heartbeat) Bun.sleepSync(400)
     const lines = (file: string) => existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8').trim().split('\n') : []
-    return { status: JSON.parse(readFileSync(join(root, 'status.json'), 'utf8')), uploads: lines('uploads'), shutdowns: lines('shutdowns'), unreadable: lines('unreadable') }
+    return { status: JSON.parse(readFileSync(join(root, 'status.json'), 'utf8')), uploads: lines('uploads'), shutdowns: lines('shutdowns'), unreadable: lines('unreadable'), logs: lines('logs') }
   }
   finally { rmSync(root, { recursive: true, force: true }) }
 }
@@ -380,6 +380,9 @@ describe('the runner, executed', () => {
       const run = runRunner('/bin/sleep 0.2\n', { heartbeat: true })
       expect(run.unreadable).toEqual([])
       expect(run.status).toMatchObject({ state: 'DONE', line: 'finished' })
+      // The log so far goes up with it, and never after the whole one.
+      expect(run.logs[0]).toBe('running')
+      expect(run.logs.indexOf('final')).toBe(run.logs.length - 1)
     }
   }, 30_000)
 

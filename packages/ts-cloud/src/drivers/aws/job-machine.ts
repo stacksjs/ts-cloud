@@ -15,7 +15,7 @@
  *   file. The key pair is deleted before launch returns.
  * - **On the machine** a runner stripes the instance-store drives, proves the
  *   upload path, runs the script, uploads `$JOB_ARTIFACT_DIR` (on failure too), and writes a
- *   status record (state, step, log tail) to the bucket: every five minutes
+ *   status record (state, step, log tail) and the log to the bucket: every five minutes
  *   from a detached heartbeat, and once more with the final state before it
  *   shuts itself down. A twelve-hour (by default) shutdown is scheduled first
  *   as a backstop.
@@ -113,7 +113,7 @@ export function jobRunKeys(job: Pick<ResolvedJobMachine, 'artifact'>, runId: str
   const base = job.artifact.prefix ? `${job.artifact.prefix}/` : ''
   return {
     status: `${base}_runs/${runId}/status.json`,
-    /** The whole log, uploaded when the run ends, failed or not. */
+    /** The whole log: every five minutes while the job runs, and when it ends, failed or not. */
     log: `${base}_runs/${runId}/job.log`,
     preflight: `${base}_runs/${runId}/preflight`,
     artifacts: `${base}${runId}/`,
@@ -188,11 +188,21 @@ upload_artifacts() {
     done )
 }
 
+# The whole log, so far or for good: the status keeps only its tail, and what
+# scrolled out of it between two heartbeats is wanted while the job still runs.
+# A copy goes up, since the log grows; and never an older one over the last.
+save_log() { ( # state
+  [ -n "\${JOB_LOG_KEY:-}" ] && [ -f job.log ] || exit 0
+  exec 8> log.lock
+  if command -v flock >/dev/null; then flock 8; fi
+  if [ "$1" = RUNNING ] && [ -f STATUS ]; then exit 0; fi
+  cp job.log "job.log.$1" && put "job.log.$1" "\${JOB_LOG_KEY}" 'text/plain; charset=utf-8'
+) }
+
 finish() { # state [line]
   echo "$1" > STATUS
-  # The whole log, before the final status: a failed machine terminates, and
-  # the status keeps only its tail.
-  if [ -n "\${JOB_LOG_KEY:-}" ]; then put job.log "\${JOB_LOG_KEY}" 'text/plain; charset=utf-8' || true; fi
+  # Before the final status: a failed machine terminates.
+  save_log "$1" || true
   for attempt in 1 2 3; do report "$1" "\${2:-}" && break; sleep 10; done
   # Reported; nothing left for this machine to do. A shutdown terminates it.
   shutdown -h +1 >/dev/null 2>&1 || true
@@ -204,6 +214,7 @@ if [ "\${1:-}" = heartbeat ]; then
   # state is reported FAILED from here.
   while [ ! -f STATUS ]; do
     if ! kill -0 "$(cat runner.pid 2>/dev/null)" 2>/dev/null; then finish FAILED "the runner stopped without a final status"; fi
+    save_log RUNNING || true
     report RUNNING || true
     sleep 300
   done
@@ -614,7 +625,7 @@ export async function readJobRun(store: JobStore, job: ResolvedJobMachine, runId
   return (await listJobRuns(store, job))[0] ?? null
 }
 
-/** A run's whole log, once the run has ended (null while it runs). */
+/** A run's whole log, as of its last heartbeat while it runs (null before the first). */
 export async function readJobLog(store: JobStore, job: ResolvedJobMachine, runId: string): Promise<string | null> {
   return store.read(jobRunKeys(job, runId).log)
 }
