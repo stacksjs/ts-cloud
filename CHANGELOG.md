@@ -1,3 +1,24 @@
+[Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.14...v0.17.15)
+
+## ✨ Features
+
+- **deploy**: keep two releases by default instead of four ([7f3968e](https://github.com/stacksjs/ts-cloud/commit/7f3968e)) _(by Chris)_
+- **jobs**: upload a job's log while it runs, not only when it ends ([67cfb63](https://github.com/stacksjs/ts-cloud/commit/67cfb63)) _(by Chris)_
+
+## 🐛 Bug Fixes
+
+- **deploy**: never prune the release a rollback goes to ([1be625b](https://github.com/stacksjs/ts-cloud/commit/1be625b)) _(by Chris)_
+- **deploy**: retire stale failed templated systemd instances on prune ([50cc3c2](https://github.com/stacksjs/ts-cloud/commit/50cc3c2)) _(by Chris)_ ([#278](https://github.com/stacksjs/ts-cloud/issues/278), [stacksjs/stacks#3702](https://github.com/stacksjs/stacks/issues/3702))
+- **cdn**: never hold an error answer at the edge ([4ed729c](https://github.com/stacksjs/ts-cloud/commit/4ed729c)) _(by Chris)_
+
+## ✅ Tests
+
+- **jobs**: expect the log with the first heartbeat ([c255431](https://github.com/stacksjs/ts-cloud/commit/c255431)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/ts-cloud/compare/v0.17.13...v0.17.14)
 
 ## ✨ Features
