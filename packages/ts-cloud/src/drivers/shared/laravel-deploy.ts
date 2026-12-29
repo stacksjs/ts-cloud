@@ -18,7 +18,7 @@ import type { SiteConfig, SiteCredentialsConfig } from '@ts-cloud/core'
 import { formatEnvFile } from './env-file'
 import { buildGitCheckoutScript } from './git-deploy'
 import { PANTRY_PROJECT_DIR, pantryEnvActivation } from './package-manager'
-import { buildActivateRelease, buildDeployHistoryHeader, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPruneReleases, buildSelectRelease, DEFAULT_KEEP_RELEASES, DEFAULT_SHARED_PATHS, releasePaths, SELECTED_RELEASE_ID } from './releases'
+import { buildActivateRelease, buildDeployHistoryHeader, buildEnsureReleaseLayout, buildLinkSharedPaths, buildPruneReleases, buildRecordPreviousRelease, buildSelectRelease, DEFAULT_KEEP_RELEASES, DEFAULT_SHARED_PATHS, releasePaths, SELECTED_RELEASE_ID } from './releases'
 import { sqliteSharedPaths } from './sqlite-shared-path'
 
 export const MACRO_CREATE_RELEASE = '$CREATE_RELEASE'
@@ -200,7 +200,9 @@ export function buildLaravelDeployScript(options: LaravelDeployOptions): string[
         `chmod -R ug+rwX ${paths.shared}/storage 2>/dev/null || true`,
       )
     } else if (line === MACRO_ACTIVATE_RELEASE) {
+      out.push(`TS_CLOUD_PREV_CURRENT="$(readlink ${paths.current} 2>/dev/null || true)"`)
       out.push(...buildActivateRelease(paths))
+      out.push(...buildRecordPreviousRelease(paths))
       out.push(...buildPruneReleases(paths, keepReleases))
       out.push(`(cd ${PANTRY_PROJECT_DIR} && pantry restart php-fpm) 2>/dev/null || true`)
     } else if (line === MACRO_RESTART_QUEUES) {
