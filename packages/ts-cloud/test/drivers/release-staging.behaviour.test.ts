@@ -169,6 +169,17 @@ describe('what a redeploy leaves behind, executed', () => {
     expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'))).stdout).toContain('would roll back from abc123-redeploy to one111')
   })
 
+  it('keeps the release that was serving after a rollback, though a newer one exists', () => {
+    const base = sandbox()
+    // `bad222` went out last and was rolled back, so `good111` is live and older.
+    deployed(base, ['old000', 'good111', 'bad222'], 'good111')
+
+    redeploy(base, 'fix333', 2)
+
+    expect(readdirSync(join(base, 'releases')).sort()).toEqual(['bad222', 'fix333', 'good111'])
+    expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'))).stdout).toContain('would roll back from fix333 to good111')
+  })
+
   it('finds a commit under its second name when asked to roll back to it', () => {
     const base = sandbox()
     deployed(base, ['abc123-redeploy', 'new777'], 'new777')

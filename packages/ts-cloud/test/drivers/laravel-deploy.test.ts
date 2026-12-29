@@ -84,6 +84,7 @@ describe('buildLaravelDeployScript', () => {
     expect(joined).toContain('mv -Tf /var/www/app/current.tmp /var/www/app/current')
     expect(joined).toContain('pantry restart php-fpm')
     expect(joined).toContain('tail -n +5') // keepReleases default 4
+    expect(joined).toContain('basename "$TS_CLOUD_PREV_CURRENT" > /var/www/app/.ts-cloud/previous-release')
   })
 
   it('orders code activation before the queue restart', () => {

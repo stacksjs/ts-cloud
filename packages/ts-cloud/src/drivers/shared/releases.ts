@@ -830,8 +830,10 @@ export function buildRetireSupersededFailedInstances(paths: ReleasePaths, unitBa
 }
 
 /**
- * Remove all but the newest `keep` releases (by mtime). `current` always points
- * at the newest, so it is never pruned. The live commit's other folder is not
+ * Remove all but the newest `keep` releases (by mtime). The live release and
+ * the one a rollback goes to ({@link previousReleasePath}) always stay, even
+ * when they are not among the newest: after a rollback, the release that was
+ * rolled back FROM is newer than both. The live commit's other folder is not
  * counted: {@link buildRemoveTwinRelease} removes it once it is out of use.
  *
  * When `options.unitBase` is given (templated zero-downtime sites), also
@@ -848,9 +850,11 @@ export function buildPruneReleases(
     // Never delete whatever `current` resolves to, even if an older release's
     // mtime got bumped - losing the live release would take the site down.
     `TS_CLOUD_CURRENT=$(readlink -f ${paths.current} 2>/dev/null || true)`,
-    // ls -1dt: dirs newest-first; keep the newest N; delete the rest except current.
+    // Nor the release a rollback would go to, which a small `keep` can age out.
+    `TS_CLOUD_PREVIOUS=$(cat ${previousReleasePath(paths.base)} 2>/dev/null || true)`,
+    // ls -1dt: dirs newest-first; keep the newest N; delete the rest except those two.
     `ls -1dt ${paths.releases}/*/ 2>/dev/null | sed 's#/$##' | { grep -Fxv -- "\${TS_CLOUD_TWIN:-}" || true; } | tail -n +${n + 1} | while read -r TS_CLOUD_OLD; do`,
-    '  [ "$(readlink -f "$TS_CLOUD_OLD")" = "$TS_CLOUD_CURRENT" ] || rm -rf "$TS_CLOUD_OLD"',
+    '  [ "$(readlink -f "$TS_CLOUD_OLD")" = "$TS_CLOUD_CURRENT" ] || [ "$(basename "$TS_CLOUD_OLD")" = "$TS_CLOUD_PREVIOUS" ] || rm -rf "$TS_CLOUD_OLD"',
     'done',
     ...(options.unitBase ? buildRetireSupersededFailedInstances(paths, options.unitBase) : []),
   ]

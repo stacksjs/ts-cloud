@@ -1129,8 +1129,10 @@ export function buildStaticSiteDeployScript(options: BuildStaticSiteDeployScript
     // Drop the staged tarball once extracted (see buildSiteDeployScript).
     `rm -f ${tarball}`,
     ...preStart,
+    `TS_CLOUD_PREV_CURRENT="$(readlink ${paths.current} 2>/dev/null || true)"`,
     // Promote atomically — the docroot (`current`) is never empty during the swap.
     ...buildActivateRelease(paths),
+    ...buildRecordPreviousRelease(paths),
     ...postActivateCommands,
     ...buildPruneReleases(paths, keepReleases),
     ...buildRemoveTwinRelease(paths),
