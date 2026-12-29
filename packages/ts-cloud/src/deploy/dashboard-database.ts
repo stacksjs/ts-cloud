@@ -340,7 +340,8 @@ export async function runDb(
     return { ok: false, error: `Could not initialize the cloud driver: ${error?.message ?? error}` }
   }
   const slug = config.project.slug
-  const targets = await driver.findComputeTargets({ slug, environment, role: 'app' })
+  const region = config.project.region
+  const targets = await driver.findComputeTargets({ slug, environment, role: 'app', region })
   if (!targets.length) return { ok: false, error: 'No app server target was found for this environment.' }
 
   const result = await driver.runRemoteDeploy({
@@ -348,6 +349,7 @@ export async function runDb(
     commands: ['set -uo pipefail', ...commands],
     comment,
     tags: { Project: slug, Environment: environment, Role: 'app' },
+    region,
   })
   return {
     ok: result.success,

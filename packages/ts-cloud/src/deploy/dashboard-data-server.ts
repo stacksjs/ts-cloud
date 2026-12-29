@@ -1046,7 +1046,7 @@ export async function resolveServerDashboardData(
   let targets: any[] = []
   if (driver)
     try {
-      targets = await driver.findComputeTargets({ slug: config.project.slug, environment, role: 'app' })
+      targets = await driver.findComputeTargets({ slug: config.project.slug, environment, role: 'app', region: config.project.region })
       instanceCount = targets.length
       if (targets.length) {
         const result = await driver.runRemoteDeploy({
@@ -1058,6 +1058,7 @@ export async function resolveServerDashboardData(
           }),
           comment: `ts-cloud dashboard:build ${config.project.slug}`,
           tags: { Project: config.project.slug, Environment: environment, Role: 'app' },
+          region: config.project.region,
         })
         const output = result.perInstance?.[0]?.output
         if (output) parsed = parseBlock(output)
@@ -1168,6 +1169,7 @@ export async function resolveServerDashboardData(
             commands: deployHistoryScript(siteNames, config.project.slug),
             comment: `ts-cloud dashboard:deploy-history ${config.project.slug}`,
             tags: { Project: config.project.slug, Environment: environment, Role: 'app' },
+            region: config.project.region,
           })
           const historyOutput = historyResult.perInstance?.[0]?.output ?? ''
           const records = parseDeployHistory(historyOutput, config.sites as any)
@@ -1187,6 +1189,7 @@ export async function resolveServerDashboardData(
             commands: serverLogsScript(config),
             comment: `ts-cloud dashboard:server-logs ${config.project.slug}`,
             tags: { Project: config.project.slug, Environment: environment, Role: 'app' },
+            region: config.project.region,
           })
           const logsOutput = logsResult.perInstance?.[0]?.output ?? ''
           const records = parseServerLogs(logsOutput)
@@ -1205,6 +1208,7 @@ export async function resolveServerDashboardData(
             commands: securityScript(config),
             comment: `ts-cloud dashboard:security ${config.project.slug}`,
             tags: { Project: config.project.slug, Environment: environment, Role: 'app' },
+            region: config.project.region,
           })
           const securityOutput = securityResult.perInstance?.[0]?.output ?? ''
           const liveSecurity = parseServerSecurity(securityOutput)

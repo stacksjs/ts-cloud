@@ -81,6 +81,7 @@ function targetAdapter(
         timeoutSeconds: 30,
         comment: `ts-cloud runtime discovery:${provider}`,
         tags: { Project: config.project.slug, Environment: environment, Role: 'app' },
+        region: config.project.region,
       }),
       id,
     )
