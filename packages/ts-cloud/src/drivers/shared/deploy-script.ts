@@ -680,7 +680,7 @@ export interface BuildSiteDeployScriptOptions {
   execStart: string
   envEntries: Record<string, string>
   port?: number
-  /** Past releases to keep for rollback. @default {@link DEFAULT_KEEP_RELEASES} */
+  /** Releases to keep, the live one included. @default {@link DEFAULT_KEEP_RELEASES} */
   keepReleases?: number
   /**
    * Commands run inside the new release dir after extraction + `.env` link,
@@ -1082,7 +1082,7 @@ export interface BuildStaticSiteDeployScriptOptions {
    * release dir unless that is already live. See `buildSelectRelease`.
    */
   releaseId: string
-  /** Past releases to keep for rollback. @default {@link DEFAULT_KEEP_RELEASES} */
+  /** Releases to keep, the live one included. @default {@link DEFAULT_KEEP_RELEASES} */
   keepReleases?: number
   /**
    * Commands run inside the new release dir after extraction — e.g. build the

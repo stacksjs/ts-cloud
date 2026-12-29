@@ -171,7 +171,6 @@ export function buildLaravelDeployScript(options: LaravelDeployOptions): string[
       releaseId,
       commit,
       branch: site.repository.branch,
-      keepLogs: keepReleases,
     }),
   )
 

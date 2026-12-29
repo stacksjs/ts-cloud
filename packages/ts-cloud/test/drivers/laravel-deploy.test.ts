@@ -83,8 +83,9 @@ describe('buildLaravelDeployScript', () => {
   it('expands $ACTIVATE_RELEASE into atomic flip + prune + fpm reload', () => {
     expect(joined).toContain('mv -Tf /var/www/app/current.tmp /var/www/app/current')
     expect(joined).toContain('pantry restart php-fpm')
-    expect(joined).toContain('tail -n +5') // keepReleases default 4
+    expect(joined).toContain('tail -n +3 | while read -r TS_CLOUD_OLD;') // keepReleases default 2
     expect(joined).toContain('basename "$TS_CLOUD_PREV_CURRENT" > /var/www/app/.ts-cloud/previous-release')
+    expect(joined).toContain('tail -n +21 | while read -r TS_CLOUD_OLDLOG') // logs are small and kept apart from releases
   })
 
   it('orders code activation before the queue restart', () => {

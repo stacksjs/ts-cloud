@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import { buildStaticSiteDeployScript } from '../../src/drivers/shared/deploy-script'
-import { buildIsReleaseLive, buildPruneReleases, buildRecordPreviousRelease, buildRemoveTwinRelease, buildResetReleaseDir, buildRollbackPlanScript, buildSelectRelease, buildStrandedReleaseTrap, previousReleasePath, releasePaths, SELECTED_RELEASE_ID } from '../../src/drivers/shared/releases'
+import { DEFAULT_KEEP_RELEASES, buildIsReleaseLive, buildPruneReleases, buildRecordPreviousRelease, buildRemoveTwinRelease, buildResetReleaseDir, buildRollbackPlanScript, buildSelectRelease, buildStrandedReleaseTrap, previousReleasePath, releasePaths, SELECTED_RELEASE_ID } from '../../src/drivers/shared/releases'
 
 /**
  * These run the emitted shell instead of asserting on its text.
@@ -169,12 +169,22 @@ describe('what a redeploy leaves behind, executed', () => {
     expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'))).stdout).toContain('would roll back from abc123-redeploy to one111')
   })
 
+  it('keeps the live release and the one before it by default', () => {
+    const base = sandbox()
+    deployed(base, ['one111', 'two222', 'three333'], 'three333')
+
+    redeploy(base, 'four444', DEFAULT_KEEP_RELEASES)
+
+    expect(readdirSync(join(base, 'releases')).sort()).toEqual(['four444', 'three333'])
+    expect(readFileSync(previousReleasePath(base), 'utf8').trim()).toBe('three333')
+  })
+
   it('keeps the release that was serving after a rollback, though a newer one exists', () => {
     const base = sandbox()
     // `bad222` went out last and was rolled back, so `good111` is live and older.
     deployed(base, ['old000', 'good111', 'bad222'], 'good111')
 
-    redeploy(base, 'fix333', 2)
+    redeploy(base, 'fix333', DEFAULT_KEEP_RELEASES)
 
     expect(readdirSync(join(base, 'releases')).sort()).toEqual(['bad222', 'fix333', 'good111'])
     expect(bash(buildRollbackPlanScript(releasePaths(base, 'unused'))).stdout).toContain('would roll back from fix333 to good111')
