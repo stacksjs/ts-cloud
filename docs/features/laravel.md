@@ -157,8 +157,9 @@ the secret name with `--ssh-key-secret <name>`.
 
 Every deploy clones into `releases/<id>`, links the shared `storage`/`.env`,
 runs the deploy script, then atomically flips `current`. A failed step leaves
-the previous release serving. The last `keepReleases` (default 4) are retained
-for rollback.
+the previous release serving. The newest `keepReleases` (default 2: the live one
+and the one before it) are retained. The live release and the one a rollback
+goes to are never removed.
 
 ## SSL certificates
 

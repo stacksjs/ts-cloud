@@ -17,8 +17,8 @@ import type { SharedPathEntry } from '@ts-cloud/core'
 /** Paths that are always shared across releases (Forge shares `.env` implicitly). */
 export const DEFAULT_SHARED_PATHS: readonly string[] = ['storage', '.env']
 
-/** Default number of past releases to retain for rollback. */
-export const DEFAULT_KEEP_RELEASES = 4
+/** Default number of releases to retain: the live one and the one before it. */
+export const DEFAULT_KEEP_RELEASES = 2
 
 /** Number of per-deploy output logs to keep on the box. */
 export const DEFAULT_KEEP_DEPLOY_LOGS = 20

@@ -1712,8 +1712,9 @@ export interface SiteConfig {
   sharedPaths?: SharedPathEntry[]
 
   /**
-   * Number of past releases to retain on the box for rollback.
-   * @default 4
+   * Number of releases to retain on the box, the live one included. The release
+   * a rollback goes to is always kept.
+   * @default 2
    */
   keepReleases?: number
 
