@@ -10,11 +10,13 @@ import {
   buildEnsureReleaseLayout,
   buildLinkSharedPaths,
   buildPruneReleases,
+  buildRetireSupersededFailedInstances,
   buildRollbackScript,
   buildSiteOwnerGuard,
   DEFAULT_SHARED_PATHS,
   deployHistoryPath,
   deployLogPath,
+  previousReleasePath,
   releasePaths,
   siteOwnerPath,
 } from '../../src/drivers/shared/releases'
@@ -272,5 +274,238 @@ describe('buildDisableStaleInstances', () => {
 
   it('does not rely on list-unit-files, which lists no instances', () => {
     expect(buildDisableStaleInstances('app-main', 'app-main@x.service')).not.toContain('list-unit-files')
+  })
+})
+
+describe('buildRetireSupersededFailedInstances (#278, stacks#3702)', () => {
+  interface FakeUnit {
+    activeState: string
+    subState?: string
+    unitFileState?: string
+    mainPid: number
+    workingDirectory?: string
+  }
+
+  function runRetire(options: {
+    unitBase?: string
+    currentId: string | null
+    previousId?: string | null
+    retainedDirs?: string[]
+    units: Record<string, FakeUnit>
+  }) {
+    const unitBase = options.unitBase ?? 'smakelo-api'
+    const root = mkdtempSync(join(tmpdir(), 'ts-cloud-retire-failed-'))
+    const base = join(root, 'site')
+    const bin = join(root, 'bin')
+    mkdirSync(join(base, 'releases'), { recursive: true })
+    mkdirSync(join(base, '.ts-cloud'), { recursive: true })
+    mkdirSync(bin, { recursive: true })
+
+    for (const dir of options.retainedDirs ?? [])
+      mkdirSync(join(base, 'releases', dir), { recursive: true })
+
+    if (options.currentId) {
+      mkdirSync(join(base, 'releases', options.currentId), { recursive: true })
+      symlinkSync(join(base, 'releases', options.currentId), join(base, 'current'))
+    }
+    if (options.previousId)
+      writeFileSync(previousReleasePath(base), `${options.previousId}\n`)
+
+    const resolvedUnits: Record<string, FakeUnit> = {}
+    for (const [name, info] of Object.entries(options.units)) {
+      resolvedUnits[name] = {
+        ...info,
+        workingDirectory: info.workingDirectory?.replaceAll('__RELEASES__', join(base, 'releases')),
+      }
+    }
+
+    const stateFile = join(root, 'units.json')
+    const callsFile = join(root, 'reset-calls')
+    writeFileSync(stateFile, JSON.stringify(resolvedUnits))
+
+    const fakeSystemctl = `#!/usr/bin/env bun
+import { appendFileSync, readFileSync } from 'node:fs'
+const units = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+const args = process.argv.slice(2)
+const cmd = args[0]
+if (cmd === 'list-units') {
+  const pattern = args[args.length - 1]
+  const prefix = pattern.split('*')[0]
+  const suffix = pattern.split('*')[1] || ''
+  for (const [name, info] of Object.entries(units)) {
+    if (info.activeState === 'failed' && name.startsWith(prefix) && name.endsWith(suffix)) {
+      console.log(\`\${name} loaded failed failed\`)
+    }
+  }
+  process.exit(0)
+}
+if (cmd === 'show') {
+  const unit = args[args.length - 1]
+  const info = units[unit]
+  if (!info) process.exit(0)
+  console.log(\`ActiveState=\${info.activeState}\`)
+  console.log(\`SubState=\${info.subState ?? ''}\`)
+  console.log(\`UnitFileState=\${info.unitFileState ?? ''}\`)
+  console.log(\`MainPID=\${info.mainPid}\`)
+  console.log(\`WorkingDirectory=\${info.workingDirectory ?? ''}\`)
+  process.exit(0)
+}
+if (cmd === 'reset-failed') {
+  const unit = args[args.length - 1]
+  appendFileSync(${JSON.stringify(callsFile)}, \`\${unit}\\n\`)
+  process.exit(0)
+}
+`
+    writeFileSync(join(bin, 'systemctl'), fakeSystemctl, { mode: 0o755 })
+
+    const script = ['set -euo pipefail', ...buildRetireSupersededFailedInstances(releasePaths(base, options.currentId ?? 'rel'), unitBase)].join('\n')
+    const result = Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', script], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    })
+    const calls = existsSync(callsFile)
+      ? readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).sort()
+      : []
+    const stderr = result.stderr.toString()
+    rmSync(root, { recursive: true, force: true })
+    return { exitCode: result.exitCode, calls, stderr, script }
+  }
+
+  it('retires only stale failed disabled MainPID=0 instances whose release directory is pruned', () => {
+    const { exitCode, calls, script } = runRetire({
+      currentId: 'rel-live',
+      previousId: 'rel-prev',
+      retainedDirs: ['rel-retained'],
+      units: {
+        'smakelo-api@rel-live.service': {
+          activeState: 'active',
+          subState: 'running',
+          unitFileState: 'enabled',
+          mainPid: 4242,
+          workingDirectory: '__RELEASES__/rel-live',
+        },
+        // Eligible: pruned dir, failed, disabled, MainPID=0, matching WorkingDirectory
+        'smakelo-api@rel-stale-1.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-stale-1',
+        },
+        'smakelo-api@rel-stale-2.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-stale-2/',
+        },
+        // Must NOT reset: previous-release rollback target
+        'smakelo-api@rel-prev.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-prev',
+        },
+        // Must NOT reset: release dir still retained on disk
+        'smakelo-api@rel-retained.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-retained',
+        },
+        // Must NOT reset: still enabled
+        'smakelo-api@rel-enabled.service': {
+          activeState: 'failed',
+          unitFileState: 'enabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-enabled',
+        },
+        // Must NOT reset: non-zero MainPID
+        'smakelo-api@rel-pid.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 999,
+          workingDirectory: '__RELEASES__/rel-pid',
+        },
+        // Must NOT reset: WorkingDirectory does not match site release dir
+        'smakelo-api@rel-wrong-wd.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '/var/www/other-site/releases/rel-wrong-wd',
+        },
+        // Must NOT reset: different template family
+        'other-app@rel-other.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-other',
+        },
+        // Must NOT reset: bare template
+        'smakelo-api@.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/',
+        },
+      },
+    })
+
+    expect(exitCode).toBe(0)
+    expect(calls).toEqual([
+      'smakelo-api@rel-stale-1.service',
+      'smakelo-api@rel-stale-2.service',
+    ])
+    // Preserves systemd journal evidence (never vacuums or deletes logs).
+    expect(script).not.toContain('journalctl')
+  })
+
+  it('resets nothing when the current release unit is not confirmed active/running with MainPID > 0', () => {
+    const failedCurrent = runRetire({
+      currentId: 'rel-live',
+      units: {
+        'smakelo-api@rel-live.service': {
+          activeState: 'failed',
+          subState: 'failed',
+          unitFileState: 'enabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-live',
+        },
+        'smakelo-api@rel-stale.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-stale',
+        },
+      },
+    })
+    expect(failedCurrent.exitCode).toBe(0)
+    expect(failedCurrent.calls).toEqual([])
+
+    const zeroPidCurrent = runRetire({
+      currentId: 'rel-live',
+      units: {
+        'smakelo-api@rel-live.service': {
+          activeState: 'active',
+          subState: 'running',
+          unitFileState: 'enabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-live',
+        },
+        'smakelo-api@rel-stale.service': {
+          activeState: 'failed',
+          unitFileState: 'disabled',
+          mainPid: 0,
+          workingDirectory: '__RELEASES__/rel-stale',
+        },
+      },
+    })
+    expect(zeroPidCurrent.exitCode).toBe(0)
+    expect(zeroPidCurrent.calls).toEqual([])
+  })
+
+  it('wires failed-instance retirement into buildPruneReleases only when unitBase is supplied', () => {
+    const withoutUnit = buildPruneReleases(paths, 4).join('\n')
+    const withUnit = buildPruneReleases(paths, 4, { unitBase: 'smakelo-api' }).join('\n')
+    expect(withoutUnit).not.toContain('reset-failed')
+    expect(withUnit).toContain('systemctl reset-failed -- "$TS_CLOUD_U"')
+    expect(withUnit).toContain('smakelo-api@*.service')
   })
 })

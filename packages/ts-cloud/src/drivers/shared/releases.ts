@@ -731,21 +731,128 @@ export function buildRollbackScript(paths: ReleasePaths, options: { to?: string;
   ]
 }
 
+export interface PruneReleasesOptions {
+  /**
+   * Systemd template base (e.g. `smakelo-api` for `smakelo-api@<id>.service`).
+   * When set, pruning also retires stale failed templated systemd instances
+   * whose release directory has been pruned and superseded by a confirmed
+   * running current release (stacksjs/ts-cloud#278, stacksjs/stacks#3702).
+   */
+  unitBase?: string
+}
+
+/**
+ * Retire stale failed templated systemd instances (`<unitBase>@<id>.service`)
+ * belonging to pruned, superseded releases without masking active, enabled,
+ * current, rollback, retained, or unrelated units, and without touching
+ * systemd journal evidence.
+ *
+ * Only calls `systemctl reset-failed -- <unit>` when ALL of these hold:
+ *  1. `current` resolves inside `releases/` and `<unitBase>@<currentId>.service`
+ *     is confirmed `ActiveState=active`, `SubState=running`, `MainPID > 0`.
+ *  2. The candidate unit matches `<unitBase>@<releaseId>.service` (never the
+ *     bare template or another family), is `ActiveState=failed`,
+ *     `UnitFileState=disabled`, and `MainPID=0`.
+ *  3. `<releaseId>` is neither `current`, nor `.ts-cloud/previous-release`, nor
+ *     any retained entry under `releases/`, and its `WorkingDirectory` matches
+ *     `<site>/releases/<releaseId>`.
+ */
+export function buildRetireSupersededFailedInstances(paths: ReleasePaths, unitBase: string): string[] {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(unitBase))
+    throw new Error('Invalid systemd unit base')
+  const prevFile = previousReleasePath(paths.base)
+  return [
+    'if command -v systemctl >/dev/null 2>&1; then',
+    `  TS_CLOUD_CURRENT=$(readlink -f ${paths.current} 2>/dev/null || true)`,
+    `  TS_CLOUD_RELEASES_REAL=$(readlink -f ${paths.releases} 2>/dev/null || echo ${paths.releases})`,
+    '  if [ -n "$TS_CLOUD_CURRENT" ] && [ -d "$TS_CLOUD_CURRENT" ]; then',
+    `    case "$TS_CLOUD_CURRENT" in`,
+    `      "${paths.releases}/"*|"$TS_CLOUD_RELEASES_REAL/"*)`,
+    '        TS_CLOUD_CURRENT_ID=$(basename "$TS_CLOUD_CURRENT")',
+    `        TS_CLOUD_ACTIVE_UNIT="${unitBase}@\${TS_CLOUD_CURRENT_ID}.service"`,
+    '        TS_CLOUD_ACTIVE_STATE=""',
+    '        TS_CLOUD_ACTIVE_SUB=""',
+    '        TS_CLOUD_ACTIVE_PID=""',
+    '        while IFS="=" read -r TS_CLOUD_K TS_CLOUD_V; do',
+    '          case "$TS_CLOUD_K" in',
+    '            ActiveState) TS_CLOUD_ACTIVE_STATE="$TS_CLOUD_V" ;;',
+    '            SubState) TS_CLOUD_ACTIVE_SUB="$TS_CLOUD_V" ;;',
+    '            MainPID) TS_CLOUD_ACTIVE_PID="$TS_CLOUD_V" ;;',
+    '          esac',
+    '        done < <(systemctl show -p ActiveState -p SubState -p MainPID -- "$TS_CLOUD_ACTIVE_UNIT" 2>/dev/null || true)',
+    '        TS_CLOUD_ACTIVE_OK=0',
+    '        case "$TS_CLOUD_ACTIVE_PID" in',
+    '          ""|*[!0-9]*) ;;',
+    '          *) if [ "$TS_CLOUD_ACTIVE_STATE" = "active" ] && [ "$TS_CLOUD_ACTIVE_SUB" = "running" ] && [ "$TS_CLOUD_ACTIVE_PID" -gt 0 ]; then TS_CLOUD_ACTIVE_OK=1; fi ;;',
+    '        esac',
+    '        if [ "$TS_CLOUD_ACTIVE_OK" -eq 1 ]; then',
+    '          TS_CLOUD_PREV_ID=""',
+    `          if [ -f ${prevFile} ]; then TS_CLOUD_PREV_ID=$(tr -d '[:space:]' < ${prevFile} 2>/dev/null || true); fi`,
+    '          while read -r TS_CLOUD_U _; do',
+    '            [ -n "$TS_CLOUD_U" ] || continue',
+    '            case "$TS_CLOUD_U" in',
+    `              "${unitBase}@.service") continue ;;`,
+    `              "${unitBase}@"*.service) ;;`,
+    '              *) continue ;;',
+    '            esac',
+    `            TS_CLOUD_CAND_ID="\${TS_CLOUD_U#${unitBase}@}"`,
+    '            TS_CLOUD_CAND_ID="${TS_CLOUD_CAND_ID%.service}"',
+    '            case "$TS_CLOUD_CAND_ID" in ""|*/*) continue ;; esac',
+    '            [ "$TS_CLOUD_CAND_ID" != "$TS_CLOUD_CURRENT_ID" ] || continue',
+    '            [ -z "$TS_CLOUD_PREV_ID" ] || [ "$TS_CLOUD_CAND_ID" != "$TS_CLOUD_PREV_ID" ] || continue',
+    `            [ ! -e "${paths.releases}/$TS_CLOUD_CAND_ID" ] && [ ! -L "${paths.releases}/$TS_CLOUD_CAND_ID" ] || continue`,
+    '            [ ! -e "$TS_CLOUD_RELEASES_REAL/$TS_CLOUD_CAND_ID" ] && [ ! -L "$TS_CLOUD_RELEASES_REAL/$TS_CLOUD_CAND_ID" ] || continue',
+    '            TS_CLOUD_ST=""',
+    '            TS_CLOUD_UFS=""',
+    '            TS_CLOUD_PID=""',
+    '            TS_CLOUD_WD=""',
+    '            while IFS="=" read -r TS_CLOUD_K TS_CLOUD_V; do',
+    '              case "$TS_CLOUD_K" in',
+    '                ActiveState) TS_CLOUD_ST="$TS_CLOUD_V" ;;',
+    '                UnitFileState) TS_CLOUD_UFS="$TS_CLOUD_V" ;;',
+    '                MainPID) TS_CLOUD_PID="$TS_CLOUD_V" ;;',
+    '                WorkingDirectory) TS_CLOUD_WD="${TS_CLOUD_V%/}" ;;',
+    '              esac',
+    '            done < <(systemctl show -p ActiveState -p UnitFileState -p MainPID -p WorkingDirectory -- "$TS_CLOUD_U" 2>/dev/null || true)',
+    '            [ "$TS_CLOUD_ST" = "failed" ] || continue',
+    '            [ "$TS_CLOUD_UFS" = "disabled" ] || continue',
+    '            [ "$TS_CLOUD_PID" = "0" ] || continue',
+    `            if [ "$TS_CLOUD_WD" = "${paths.releases}/$TS_CLOUD_CAND_ID" ] || [ "$TS_CLOUD_WD" = "$TS_CLOUD_RELEASES_REAL/$TS_CLOUD_CAND_ID" ]; then`,
+    '              systemctl reset-failed -- "$TS_CLOUD_U" 2>/dev/null || true',
+    '            fi',
+    `          done < <(systemctl list-units --plain --no-legend --no-pager --type=service --state=failed -- "${unitBase}@*.service" 2>/dev/null || true)`,
+    '        fi',
+    '        ;;',
+    '    esac',
+    '  fi',
+    'fi',
+  ]
+}
+
 /**
  * Remove all but the newest `keep` releases (by mtime). `current` always points
  * at the newest, so it is never pruned. The live commit's other folder is not
  * counted: {@link buildRemoveTwinRelease} removes it once it is out of use.
+ *
+ * When `options.unitBase` is given (templated zero-downtime sites), also
+ * retires stale failed systemd instances belonging to pruned releases via
+ * {@link buildRetireSupersededFailedInstances}.
  */
-export function buildPruneReleases(paths: ReleasePaths, keep: number = DEFAULT_KEEP_RELEASES): string[] {
+export function buildPruneReleases(
+  paths: ReleasePaths,
+  keep: number = DEFAULT_KEEP_RELEASES,
+  options: PruneReleasesOptions = {},
+): string[] {
   const n = Math.max(1, keep)
   return [
     // Never delete whatever `current` resolves to, even if an older release's
-    // mtime got bumped — losing the live release would take the site down.
+    // mtime got bumped - losing the live release would take the site down.
     `TS_CLOUD_CURRENT=$(readlink -f ${paths.current} 2>/dev/null || true)`,
     // ls -1dt: dirs newest-first; keep the newest N; delete the rest except current.
     `ls -1dt ${paths.releases}/*/ 2>/dev/null | sed 's#/$##' | { grep -Fxv -- "\${TS_CLOUD_TWIN:-}" || true; } | tail -n +${n + 1} | while read -r TS_CLOUD_OLD; do`,
     '  [ "$(readlink -f "$TS_CLOUD_OLD")" = "$TS_CLOUD_CURRENT" ] || rm -rf "$TS_CLOUD_OLD"',
     'done',
+    ...(options.unitBase ? buildRetireSupersededFailedInstances(paths, options.unitBase) : []),
   ]
 }
 

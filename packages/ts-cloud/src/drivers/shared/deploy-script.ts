@@ -981,7 +981,7 @@ export function buildSiteDeployScript(options: BuildSiteDeployScriptOptions): st
       ...buildSliceReconcile(instance),
       ...buildZeroDowntimeCutover({ paths, unitBase, releaseId: SELECTED_RELEASE_ID, port, healthCheckPath: gatePath, healthGateSeconds }),
       ...postActivateCommands,
-      ...buildPruneReleases(paths, keepReleases),
+      ...buildPruneReleases(paths, keepReleases, { unitBase }),
       ...buildRemoveTwinRelease(paths),
       // The deploy gate proves this release came up. Nothing after today
       // proves it is still answering, which is what the timer below is for.

@@ -363,8 +363,11 @@ describe('buildSiteDeployScript (zero-downtime cutover, ported sites)', () => {
 
   it('prunes old releases after promotion', () => {
     const script = buildSiteDeployScript(opts)
-    expect(script.join('\n')).toContain('mv -Tf /var/www/web/current.tmp /var/www/web/current')
+    const joined = script.join('\n')
+    expect(joined).toContain('mv -Tf /var/www/web/current.tmp /var/www/web/current')
     expect(script.some((l) => l.includes('rm -rf "$TS_CLOUD_OLD"'))).toBe(true)
+    expect(joined).toContain('systemctl reset-failed -- "$TS_CLOUD_U"')
+    expect(joined).toContain('my-app-web@*.service')
   })
 
   it('guards the unit prune grep so an empty match list cannot fail the deploy under set -euo pipefail', () => {
